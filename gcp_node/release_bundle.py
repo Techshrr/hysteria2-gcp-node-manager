@@ -25,7 +25,7 @@ REQUIRED = frozenset({
     'gcp_node/__init__.py', 'gcp_node/accounting.py', 'gcp_node/release.py',
     'gcp_node/sampling.py', 'gcp_node/state_store.py', 'gcp_node/release_bundle.py',
     'gcp_node/discovery.py', 'gcp_node/reconcile.py', 'gcp_node/signature.py',
-    'gcp_node/release_build.py',
+    'gcp_node/release_build.py', 'gcp_node/release_stage.py',
     'usage-meter-config.json.example',
 })
 _SHA256 = re.compile(r'[0-9a-f]{64}\Z')

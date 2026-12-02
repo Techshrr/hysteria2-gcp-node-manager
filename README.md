@@ -1,12 +1,12 @@
-# Hysteria 2 一键部署与管理脚本
+# Hysteria 2 GCP Node Manager
 
-> **独立研发状态（2026-12-02）**：本仓库以 `yys9253462-gif/hysteria2-installer` 为基线创建，正在开发独立的 GCP 优化版。原版 594 个文件保持不变；新增 GCP 模块尚未接入安装器、门户、自动更新或流量停用流程。**不要在生产节点安装或升级本仓库版本。** 下方安装命令仍指向上游仓库，只用于说明原版安装方式，不代表本仓库已有独立安装包。
+> **独立研发状态：尚未发布。** 本项目基于 MIT 上游独立研发，目标是完整保留多协议、用户管理、证书、API 等能力并增加 GCP 专属流量与费用保护。现有安装器和门户的产品源码来源已在开发分支切换至本仓库，但私有发布包、升级事务、GCP 运行时集成及真实环境验收尚未完成。禁止在生产节点安装、刷新或升级开发版本。
 
 [![GitHub License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu%20%7C%20CentOS-success.svg)](#)
 [![Hysteria Version](https://img.shields.io/badge/Hysteria-v2.x-orange.svg)](https://v2.hysteria.network/)
 
-**Hysteria 2** 官方服务端一键部署脚本，自带 Web 控制台、多用户管理与集群接入，针对高丢包与 UDP QoS 环境做了优化。
+基于 **Hysteria 2** 官方服务端的独立节点管理项目，保留上游 Web 控制台、多用户管理与集群接入，针对高丢包与 UDP QoS 环境做了优化。
 
 ## ✨ 功能
 
@@ -23,15 +23,15 @@
 - **集群节点**：内置 REST API，可接入 Teyir 控制台或发卡商城，支持整机流量超额停用 / 恢复。
 - **安全下载**：所有核心都从官方发布下载并校验 SHA256；面板与脚本更新先锁定到具体 commit 并逐文件核对，失败不会覆盖现有版本，更新后健康检查不过会自动回滚。
 
-## 🚀 安装
+## 安装与发布（开发阶段）
 
-以 `root` 运行：
+**本项目尚无可用于生产的一键安装命令。** 私有仓库不能依赖公开 raw/CDN 地址；不使用上游安装入口，不把长期 GitHub 写权限令牌放在节点上。
 
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/yys9253462-gif/hysteria2-installer/main/install.sh)
-```
+独立发布设计：固定提交构建 ZIP 和清单，使用离线签名密钥签署清单；节点从独立可信渠道获得验证器、公钥及其固定指纹，先验签，再逐文件验 SHA-256。只在完整验收后的正式发布流程中执行安装或升级。
 
-> `raw.githubusercontent.com` 有几分钟 CDN 缓存，刚更新过的话稍等再执行。
+开发者可使用 `python3 -m gcp_node.release_stage --help` 查看已实现的本地签名包暂存接口。该接口只验证及暂存，不启动安装、不修改系统服务；尚无正式签名密钥或正式安装包。详见 [架构说明](docs/architecture/gcp-accounting-foundation.md)。
+
+下方原版命令参数、菜单和 API 保留为兼容性研发参考，**不是当前开发版本的部署说明**。
 
 ### 免交互安装
 
@@ -111,7 +111,7 @@ AmneziaWG 的底层工具是 `hy2-awgctl`（`peer-add`、`peer-del`、`qr`、`cl
 接入需要门户地址、门户用户名 / 密码、API Key，可从以下任一处获取：菜单「显示接入 Teyir 控制台的信息」、网页里的接入卡片，或节点上运行 `panel-join.py`：
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/yys9253462-gif/hysteria2-installer/main/panel-join.py
+# 从经过验证的独立发布包中取得 panel-join.py（尚未发布）
 python3 panel-join.py                    # 只打印
 PANEL_ADMIN_TOKEN=<JWT> python3 panel-join.py --register --panel https://你的控制台地址
 ```

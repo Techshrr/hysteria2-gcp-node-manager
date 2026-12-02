@@ -309,7 +309,9 @@ def user_id_shareable(user_id):
 
 
 # 面板自更新与 AWG 资源的来源仓库（模块级：resolve_update_ref 也要用）。
-AWG_REPO = 'yys9253462-gif/hysteria2-installer'
+# Legacy variable name: this identifies the product source repository.
+# AWG binary artifacts are independently sourced by awgctl.sh.
+AWG_REPO = 'Techshrr/hysteria2-gcp-node-manager'
 
 # 节点门户的版本号（2026-10-04 加）。
 #
