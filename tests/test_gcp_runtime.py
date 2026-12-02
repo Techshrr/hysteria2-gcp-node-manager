@@ -19,7 +19,8 @@ TIER = NetworkTierStatus(123, 'test-project', 'us-west1-b', 'node-one',
 
 
 def sample(tx, timestamp=1000):
-    return Sample(timestamp, BOOT, (('ens4', 2, tx),))
+    monotonic_ns = 100_000_000_000 + (timestamp - 1000) * 1_000_000_000
+    return Sample(timestamp, BOOT, (('ens4', 2, tx),), monotonic_ns)
 
 
 def make_config(limit=100, enabled=True):

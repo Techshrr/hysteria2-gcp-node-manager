@@ -20,8 +20,10 @@ def ts(text):
 T = ts('2026-12-02T13:00:00+00:00')
 
 
-def sample(t=T, tx=100, boot=BOOT, index=2):
-    return Sample(t, boot, (('ens4', index, tx),))
+def sample(t=T, tx=100, boot=BOOT, index=2, mono_ns=None):
+    if mono_ns is None:
+        mono_ns = 100_000_000_000 + (t - T) * 1_000_000_000
+    return Sample(t, boot, (('ens4', index, tx),), mono_ns)
 
 
 class SamplingTests(unittest.TestCase):
@@ -38,6 +40,29 @@ class SamplingTests(unittest.TestCase):
         self.assertEqual(nxt.advance(nxt.sample), nxt)
         self.assertTrue(nxt.advance(sample(T, 100)).ledger.uncertain)
         self.assertTrue(nxt.advance(sample(T+1, 150)).ledger.uncertain)
+
+    def test_wall_clock_forward_jump_cannot_reset_monthly_ledger(self):
+        start = CycleState(sample(), CycleLedger(80))
+        next_month = ts('2027-01-01T08:00:00+00:00')
+        jumped = sample(next_month, 120, mono_ns=101_000_000_000)
+        state = start.advance(jumped)
+        self.assertTrue(state.ledger.uncertain)
+        self.assertEqual(state.ledger.raw_tx, 80)
+        self.assertEqual(state.sample, jumped)
+        self.assertEqual(state.cycle, '2027-01')
+        self.assertTrue(state.ledger.should_trip())
+
+    def test_wall_clock_backward_jump_latches_uncertainty(self):
+        start = CycleState(sample(), CycleLedger(80))
+        state = start.advance(sample(T-60, 120, mono_ns=101_000_000_000))
+        self.assertTrue(state.ledger.uncertain)
+        self.assertEqual(state.ledger.raw_tx, 80)
+
+    def test_same_wall_second_can_advance_with_monotonic_clock(self):
+        start = CycleState(sample(), CycleLedger(80))
+        state = start.advance(sample(T, 120, mono_ns=105_000_000_000))
+        self.assertFalse(state.ledger.uncertain)
+        self.assertEqual(state.ledger.raw_tx, 100)
 
     def test_boundary_assigns_full_delta_to_new_cycle(self):
         t = ts('2027-01-01T08:00:00+00:00')
@@ -60,8 +85,8 @@ class SamplingTests(unittest.TestCase):
         self.assertTrue(state.ledger.should_trip())
 
     def test_multiple_interfaces_no_negative_cancellation(self):
-        old = Sample(T, BOOT, (('ens4', 2, 100), ('ens5', 3, 100)))
-        new = Sample(T+1, BOOT, (('ens4', 2, 1), ('ens5', 3, 150)))
+        old = Sample(T, BOOT, (('ens4', 2, 100), ('ens5', 3, 100)), 100_000_000_000)
+        new = Sample(T+1, BOOT, (('ens4', 2, 1), ('ens5', 3, 150)), 101_000_000_000)
         state = CycleState(old, CycleLedger()).advance(new)
         self.assertEqual(state.ledger.raw_tx, 50)
         self.assertTrue(state.ledger.uncertain)
@@ -75,7 +100,8 @@ class SamplingTests(unittest.TestCase):
             (nic/'statistics').mkdir(parents=True)
             (nic/'ifindex').write_text('2\n')
             (nic/'statistics'/'tx_bytes').write_text('100\n')
-            args = dict(sys_net=root, boot_file=boot, clock=lambda:T)
+            args = dict(sys_net=root, boot_file=boot, clock=lambda:T,
+                        monotonic_clock=lambda:100_000_000_000)
             self.assertEqual(read_sample(['ens4'], **args), sample())
             for names in ([], ['..'], ['lo'], ['ens4','ens4'], ['a/b']):
                 with self.assertRaises(ValueError):

@@ -2,7 +2,7 @@
 
 Related: #1, #2. Upstream baseline: `yys9253462-gif/hysteria2-installer` at `4215ab8984ea1705fdcfcfa66433e1b88ae0b1d4` (Portal 2.78).
 
-This is an independent product foundation, not an upstream portal patch. The upstream baseline files remain byte-for-byte unchanged. The independent code is not yet wired into installation, portal updates, UI, service startup or quota enforcement. Do not deploy it to the existing production node.
+This is an independent product foundation, not an upstream portal patch. The upstream baseline files remain byte-for-byte unchanged. The GCP runtime is now wired into the authenticated portal UI, API and 5-second fail-closed quota worker; it is opt-in and protects only the selected instance-local physical TX counters. It does not classify billable SKUs, deduct Google-service candidate traffic or report billing-account remaining allowance. The signed fresh-host handoff is experimental; a production-grade product updater, migration path and rollback transaction are still incomplete. Do not deploy it to the existing production node.
 
 ## Google Cloud billing facts that shape the design
 
@@ -26,7 +26,7 @@ Official references:
 ### Accounting and collection
 
 - `accounting.py`: exact integer-byte ledger. Raw TX remains the protective total; candidate bytes never reduce it. The 195 GiB default is a local conservative threshold, not a promise that a billing account cannot incur charges.
-- `sampling.py`: read-only Linux `/sys/class/net/<iface>/statistics/tx_bytes` sampling using an explicit interface allowlist, ifindex and boot ID continuity, and Pacific-time monthly cycle keys. A delta crossing a cycle boundary is charged wholly to the new cycle (conservative overcount). Reboot, interface replacement, counter rollback or clock rollback latches uncertainty.
+- `sampling.py`: read-only Linux `/sys/class/net/<iface>/statistics/tx_bytes` sampling using an explicit interface allowlist, ifindex, boot ID and same-boot monotonic-clock continuity, with Pacific-time monthly cycle keys. A delta crossing a verified cycle boundary is charged wholly to the new cycle (conservative overcount). Reboot, interface replacement, counter rollback, wall-clock rollback or a material wall/monotonic clock jump latches uncertainty; a clock jump cannot silently reset the monthly ledger.
 - `state_store.py`: private mode-0700 state directory, mode-0600 files, non-blocking process lock, bounded strict JSON, atomic replace and fsync. Missing/corrupt state never creates a zero baseline. Collector exceptions latch uncertainty; lock/load/save failures propagate so a future enforcement adapter must fail closed.
 
 The TX counter is intentionally not represented as exact billable bytes: it can include traffic that is not billed as Standard Tier internet egress and excludes account usage from other projects or VMs. The explicit interface list and full account scope must be configured/verified before enforcement is considered.
@@ -43,14 +43,15 @@ The Compute Engine read-only instance API is called only when `read_network_tier
 
 - `release_build.py` builds a deterministic unsigned bundle from a full immutable Git commit and regular Git blobs only.
 - `release_bundle.py` verifies a bounded manifest and ZIP without extracting or executing files.
-- `signature.py` verifies Ed25519 signatures against an out-of-band pinned public-key digest using OpenSSL. No production signing key is present. These modules are not connected to the existing updater or installer.
+- `signature.py` verifies Ed25519 signatures against an out-of-band pinned public-key digest using OpenSSL.
+- `release_stage.py` verifies and stages a complete package without execution. `release_install.py` has an experimental fresh-host handoff that invokes the product installer only after signature and host checks. No production signing key or published signed release exists; an in-place product updater, data migration and tested rollback transaction remain open.
 
 ## CI validation
 
 - Focused GCP workflow: `python3 -m unittest discover -s tests -p 'test_gcp_*.py' -v`, Python module AST parse, real immutable-commit unsigned bundle build, and a read-only live sysfs sampling smoke test.
 - The inherited upstream CI runs the full shell / portal / certificate / AmneziaWG / Python regression suite.
-- On commit `eb7418f948f80886865a77de0301b1b8c1dc40f0`, the focused suite passed 47/47 tests and the inherited upstream suite passed 2,764 tests (2 skipped). These results do not cover later commits until CI reruns.
-- No live GCP billing API, Standard Tier change, actual egress enforcement, installer upgrade, UI integration, or production deployment has been tested.
+- On commit `c8749597d5e969118068ea388529ba253178702c`, the inherited full regression suite passed 2,799 tests (2 skipped); the GCP foundation workflow passed its 80-test focused suite and 6 additional installer/release regression tests. These CI results do not constitute a real GCP billing reconciliation or a real host installation test.
+- The portal UI, authenticated configuration API, startup worker and fail-closed suspension adapter are wired in code and covered by focused integration/regression checks. The production installer/updater, migration/rollback, metadata isolation on a disposable Linux host, live GCP SKU reconciliation and production deployment remain unverified.
 
 ## Proxy egress / metadata isolation audit
 

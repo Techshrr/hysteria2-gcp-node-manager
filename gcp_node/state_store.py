@@ -57,21 +57,23 @@ class StateStore:
         if len(data) > MAX_STATE:
             raise ValueError('state exceeds size limit')
         obj = json.loads(data, object_pairs_hook=_unique_object)
-        if type(obj) is not dict or set(obj) != {'schema', 'sample', 'ledger'} or type(obj['schema']) is not int or obj['schema'] != 1:
+        if type(obj) is not dict or set(obj) != {'schema', 'sample', 'ledger'} or type(obj['schema']) is not int or obj['schema'] != 2:
             raise ValueError('unsupported state schema')
         sample, ledger = obj['sample'], obj['ledger']
-        if type(sample) is not dict or set(sample) != {'timestamp', 'boot_id', 'interfaces'}:
+        if type(sample) is not dict or set(sample) != {'timestamp', 'boot_id', 'interfaces', 'monotonic_ns'}:
             raise ValueError('invalid sample schema')
         if type(ledger) is not dict or set(ledger) != {'raw_tx', 'candidate_tx', 'uncertain'}:
             raise ValueError('invalid ledger schema')
         if type(sample['interfaces']) is not list or any(type(r) is not list for r in sample['interfaces']):
             raise ValueError('invalid interface schema')
-        return CycleState(Sample(sample['timestamp'], sample['boot_id'], tuple(tuple(r) for r in sample['interfaces'])), CycleLedger(**ledger))
+        return CycleState(Sample(sample['timestamp'], sample['boot_id'],
+                                 tuple(tuple(r) for r in sample['interfaces']),
+                                 sample['monotonic_ns']), CycleLedger(**ledger))
 
     def save(self, state):
         if not isinstance(state, CycleState):
             raise ValueError('invalid cycle state')
-        payload = json.dumps({'schema': 1, 'sample': vars(state.sample), 'ledger': vars(state.ledger)}, sort_keys=True, separators=(',', ':')).encode('ascii')
+        payload = json.dumps({'schema': 2, 'sample': vars(state.sample), 'ledger': vars(state.ledger)}, sort_keys=True, separators=(',', ':')).encode('ascii')
         if len(payload) > MAX_STATE:
             raise ValueError('state exceeds size limit')
         fd, temp = tempfile.mkstemp(prefix='.ledger-', dir=self.directory)

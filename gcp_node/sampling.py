@@ -27,9 +27,12 @@ class Sample:
     timestamp: int
     boot_id: str
     interfaces: tuple  # sorted (name, ifindex, tx_bytes) tuples
+    monotonic_ns: int  # same-boot clock used to detect wall-clock jumps
 
     def __post_init__(self):
         cycle_key(self.timestamp)
+        if _bytes(self.monotonic_ns, 'monotonic_ns') == 0:
+            raise ValueError('monotonic_ns must be positive')
         if not isinstance(self.boot_id, str) or not _BOOT.fullmatch(self.boot_id):
             raise ValueError('invalid boot identity')
         if type(self.interfaces) is not tuple or not self.interfaces:
@@ -60,7 +63,8 @@ def _number(path):
     return int(value)
 
 
-def read_sample(names, *, sys_net=Path('/sys/class/net'), boot_file=Path('/proc/sys/kernel/random/boot_id'), clock=time.time):
+def read_sample(names, *, sys_net=Path('/sys/class/net'), boot_file=Path('/proc/sys/kernel/random/boot_id'),
+                clock=time.time, monotonic_clock=time.monotonic_ns):
     """Explicit interface allowlist; fail on unstable identity or missing data."""
     if not isinstance(names, (list, tuple)) or not names:
         raise ValueError('configure at least one egress interface')
@@ -79,7 +83,9 @@ def read_sample(names, *, sys_net=Path('/sys/class/net'), boot_file=Path('/proc/
         rows.append((name, index, tx))
     if boot != boot_file.read_text(encoding='ascii').strip():
         raise RuntimeError('boot changed during sample')
-    return Sample(int(clock()), boot, tuple(rows))
+    timestamp = int(clock())
+    monotonic_ns = int(monotonic_clock())
+    return Sample(timestamp, boot, tuple(rows), monotonic_ns)
 
 
 @dataclass(frozen=True)
@@ -109,12 +115,25 @@ class CycleState:
         previous = self.sample
         if current.timestamp < previous.timestamp:
             return self.failed()
-        if current.timestamp == previous.timestamp:
-            return self if current == previous else self.failed()
+        if current == previous:
+            return self
+        # A reboot or interface replacement breaks continuity regardless of the
+        # wall clock. Keep the old protective total and latch uncertainty.
+        if current.boot_id != previous.boot_id or current.identity != previous.identity:
+            return CycleState(current, self.ledger.mark_uncertain())
+        monotonic_delta_ns = current.monotonic_ns - previous.monotonic_ns
+        if monotonic_delta_ns <= 0:
+            return CycleState(current, self.ledger.mark_uncertain())
+        wall_delta = current.timestamp - previous.timestamp
+        monotonic_delta = monotonic_delta_ns / 1_000_000_000
+        # Integer wall timestamps can differ by up to one second from the
+        # monotonic interval. Allow a small NTP adjustment, but never let a
+        # large forward jump silently roll the monthly ledger into a new cycle.
+        tolerance = max(30.0, monotonic_delta * 0.001)
+        if abs(wall_delta - monotonic_delta) > tolerance:
+            return CycleState(current, self.ledger.mark_uncertain())
         next_cycle = cycle_key(current.timestamp)
         ledger = self.ledger if next_cycle == self.cycle else CycleLedger(uncertain=self.ledger.uncertain)
-        if current.boot_id != previous.boot_id or current.identity != previous.identity:
-            return CycleState(current, ledger.mark_uncertain())
         deltas = [new[2] - old[2] for old, new in zip(previous.interfaces, current.interfaces)]
         if any(delta < 0 for delta in deltas):
             return CycleState(current, ledger.mark_uncertain().observe(sum(max(0, d) for d in deltas)))
