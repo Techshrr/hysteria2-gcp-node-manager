@@ -14,14 +14,12 @@ set -u
 #   否则脚本改了文件清单、测试却还按旧的跑，测试就失去意义了）
 PORTAL_FILES="$(sed -n 's/^PORTAL_FILES="\(.*\)"$/\1/p' install.sh | head -1)"
 METER_FILES="$(sed -n 's/^METER_FILES="\(.*\)"$/\1/p' install.sh | head -1)"
-PRODUCT_REPO="$(sed -n 's/^PRODUCT_REPO="\(.*\)"$/\1/p' install.sh | head -1)"
-if [[ -z "$PORTAL_FILES" || -z "$METER_FILES" || -z "$PRODUCT_REPO" ]]; then
+if [[ -z "$PORTAL_FILES" || -z "$METER_FILES" ]]; then
     echo "❌ 没能从 install.sh 里读到 PORTAL_FILES / METER_FILES" >&2
     exit 2
 fi
 echo "（从 install.sh 读到 PORTAL_FILES = $PORTAL_FILES）"
 echo "（从 install.sh 读到 METER_FILES  = $METER_FILES）"
-echo "（从 install.sh 读到 PRODUCT_REPO = $PRODUCT_REPO）"
 echo
 
 # 门户取文件现在还要比对对象哈希身份（2026-10-27），这三个辅助函数一并摘出来。
@@ -59,7 +57,7 @@ ok()  { PASS=$((PASS+1)); echo "  ✅ $*"; }
 bad() { FAIL=$((FAIL+1)); echo "  ❌ $*"; }
 
 echo "=== 1) 三源全部不可达时：报错 + 中止 + 不留半成品 ==="
-export PRODUCT_REPO="this-repo-does-not-exist-nyaa/nope"
+export AWG_REPO="this-repo-does-not-exist-nyaa/nope"
 rm -f "$HY2_DIR"/portal.py "$HY2_DIR"/portal_assets.py
 out=$(portal_ensure_py 2>&1); rc=$?
 [[ $rc -ne 0 ]] && ok "返回非零（rc=$rc）" || bad "竟然返回 0"
@@ -118,7 +116,7 @@ rm -rf "$_probe"
 
 echo
 echo "=== 5) 🔴 报错必须区分「网络拉取失败」与「校验不通过」（不能一律说请检查网络）==="
-export PRODUCT_REPO="yys9253462-gif/hysteria2-installer"
+export AWG_REPO="yys9253462-gif/hysteria2-installer"
 errdir="$(mktemp -d)"
 # 把 portal_files_ok 临时替换成永远失败，以模拟"取回但校验不过"
 _real_ok="$(declare -f portal_files_ok)"
@@ -135,17 +133,17 @@ for _s in "GitHub API" "jsDelivr" "raw.githubusercontent"; do
 done
 # 对照组：源不可达时不能被标成校验类失败
 PORTAL_FETCH_ALL_VERIFY_FAILED=99
-export PRODUCT_REPO="this-repo-does-not-exist-nyaa/nope"
+export AWG_REPO="this-repo-does-not-exist-nyaa/nope"
 portal_fetch_py "$errdir" >/dev/null 2>&1
 [[ "$PORTAL_FETCH_ALL_VERIFY_FAILED" == "0" ]] \
     && ok "网络不可达时被正确归类为网络类（未被误判成校验问题）" \
     || bad "网络不可达却标成校验失败，会把排查带偏"
-export PRODUCT_REPO="yys9253462-gif/hysteria2-installer"
+export AWG_REPO="yys9253462-gif/hysteria2-installer"
 rm -rf "$errdir"
 
 echo
 echo "=== 6) 正常路径：全部文件都取回、通过校验、能协同工作 ==="
-export PRODUCT_REPO="yys9253462-gif/hysteria2-installer"
+export AWG_REPO="yys9253462-gif/hysteria2-installer"
 if out=$(portal_ensure_py 2>&1); then
     ok "获取成功"
     for f in portal.py portal_assets.py; do
