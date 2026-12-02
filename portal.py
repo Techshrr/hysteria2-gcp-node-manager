@@ -3631,6 +3631,51 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
       <div class="nq-msg" id="nq-msg" role="status" aria-live="polite"></div>
     </div>
 
+    <!-- GCP Standard Tier 本机原始出站保护（独立于通用节点流量限额） -->
+    <section class="gcp-quota-card" id="gcp-quota-card">
+      <div class="gcp-head">
+        <div class="gcp-head-copy">
+          <div class="gcp-title-row">
+            <h3>☁️ Google Cloud Standard Tier 出站保护</h3>
+            <span class="gcp-pill" id="gcp-status-pill">未配置</span>
+          </div>
+          <p>可选功能。只统计明确选择的 GCP 物理出口网卡 TX，并在达到本机上限或计量不确定时触发代理熔断。</p>
+        </div>
+        <button class="nq-ghost-btn" type="button" id="btn-gcp-refresh">🔄 刷新</button>
+      </div>
+      <div class="gcp-stats">
+        <div class="gcp-stat"><span>本机已用 TX</span><strong id="gcp-used">—</strong></div>
+        <div class="gcp-stat"><span>本机上限</span><strong id="gcp-limit">195 GiB</strong></div>
+        <div class="gcp-stat"><span>本机剩余</span><strong id="gcp-remaining">—</strong></div>
+        <div class="gcp-stat"><span>网络等级</span><strong id="gcp-tier">未检查</strong></div>
+      </div>
+      <div class="gcp-progress-track"><div class="gcp-progress-fill" id="gcp-progress-bar" style="width:0%"></div></div>
+      <div class="gcp-meta" id="gcp-meta">尚未检查 Compute Engine 身份与网络等级。</div>
+      <details class="gcp-settings">
+        <summary>配置与操作</summary>
+        <div class="gcp-form-grid">
+          <div class="gcp-field">
+            <label for="gcp-interfaces">物理出口网卡（逗号分隔）</label>
+            <input id="gcp-interfaces" type="text" autocomplete="off" spellcheck="false" placeholder="例如 ens4">
+            <small>只能选择当前默认路由识别到的物理出口接口；不会统计 WARP / AWG / Docker 隧道接口。</small>
+          </div>
+          <div class="gcp-field">
+            <label for="gcp-limit-gib">本机原始 TX 上限（GiB）</label>
+            <input id="gcp-limit-gib" type="number" min="1" max="1024" step="1" value="195">
+            <small>默认 195 GiB，留出安全余量；达到上限会停用全部对外代理服务。</small>
+          </div>
+        </div>
+        <p class="gcp-warning">重要：这是单台实例的原始出站 TX 保护，不是 GCP 账单账户剩余额度。它不会自动扣除 Google 服务的候选免费流量，也不能代替账单 SKU 对账；账单账户额度可能由多个项目共同消耗。</p>
+        <div class="gcp-actions">
+          <button class="button" type="button" id="btn-gcp-check">检查 GCP 身份与网络等级</button>
+          <button class="button primary" type="button" id="btn-gcp-enable">启用本机保护</button>
+          <button class="nq-ghost-btn" type="button" id="btn-gcp-disable">关闭保护</button>
+          <button class="button danger" type="button" id="btn-gcp-reset">显式重置账本</button>
+        </div>
+        <div class="gcp-msg" id="gcp-msg" role="status" aria-live="polite"></div>
+      </details>
+    </section>
+
     <!-- 手动添加用户卡片 (结构化字段 + 随机生成辅助) -->
 
 
