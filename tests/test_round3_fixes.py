@@ -61,7 +61,9 @@ class SuspensionResumeTest(unittest.TestCase):
             ok = not (cmd[1] == 'start' and cmd[2] in failing)
             return SimpleNamespace(returncode=0 if ok else 1, stdout='active\n')
         env = {'data': data, 'data_lock': threading.RLock(), 'save_data': mock.Mock(),
-               're': re, 'subprocess': SimpleNamespace(run=run), 'time': time,
+               're': re, 'subprocess': SimpleNamespace(run=run, SubprocessError=subprocess.SubprocessError), 'time': time,
+               'TRAFFIC_SUSPEND_REASONS': portal.TRAFFIC_SUSPEND_REASONS,
+               '_log_ignored': mock.Mock(),
                'copy': copy, 'AtomicWriteDurabilityError': portal.AtomicWriteDurabilityError,
                'TRAFFIC_SUSPEND_UNITS': ('hysteria-server', 'xray', 'gost', 'amneziawg-server'),
                '_unit_active': lambda unit: True,

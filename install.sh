@@ -4641,7 +4641,7 @@ portal_ensure_py() {
     fi
     # 与 do_upgrade 的整包事务相同：备齐旧文件后才替换，失败恢复内容和模式。
     # 备份使用唯一目录并保留，避免同秒重试覆盖上一次可恢复的包。
-    if ! python3 -I - "$dest_dir" "$stage" $PORTAL_FILES $METER_FILES <<'PYINSTALLBUNDLE'
+    if ! python3 -I - "$dest_dir" "$stage" $_deploy_files <<'PYINSTALLBUNDLE'
 import fcntl, os, pathlib, shutil, sys, tempfile
 
 dest, stage = map(pathlib.Path, sys.argv[1:3])

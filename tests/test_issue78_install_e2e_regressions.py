@@ -108,9 +108,10 @@ def _read_portal_bundle_files(src: str):
     """直接从 install.sh 读取门户与计量文件清单，避免测试脚手架硬编码漂移。"""
     m_portal = re.search(r'^PORTAL_FILES="([^"]+)"', src, re.M)
     m_meter = re.search(r'^METER_FILES="([^"]+)"', src, re.M)
-    if not m_portal or not m_meter:
-        raise AssertionError('无法从 install.sh 解析 PORTAL_FILES 或 METER_FILES')
-    return m_portal.group(1).split() + m_meter.group(1).split()
+    m_gcp = re.search(r'^GCP_FILES="([^"]+)"', src, re.M)
+    if not m_portal or not m_meter or not m_gcp:
+        raise AssertionError('无法从 install.sh 解析 PORTAL_FILES、METER_FILES 或 GCP_FILES')
+    return m_portal.group(1).split() + m_meter.group(1).split() + m_gcp.group(1).split()
 
 
 def _with_bash_path(env: dict):
@@ -229,6 +230,7 @@ class Issue78InstallE2ERegressionsTests(unittest.TestCase):
         systemd_dir.mkdir(parents=True, exist_ok=True)
 
         for fname in _read_portal_bundle_files(self.install_src):
+            (src_dir / fname).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(REPO / fname, src_dir / fname)
 
         defs = _read_install_defs()
@@ -276,6 +278,7 @@ class Issue78InstallE2ERegressionsTests(unittest.TestCase):
         script = f'''#!/usr/bin/env bash
 set -eo pipefail
 export HY2_CORE_OPERATION_LOCK="{lock_file}"
+export HY2_PRODUCT_BUNDLE_ONLY=1
 source "{defs_path.as_posix()}"
 
 HY2_DIR="{hy2_dir.as_posix()}"
@@ -329,6 +332,10 @@ printf 'E2E_SUMMARY listen=%s sub=%s local=%s key=%s\\n' "$LISTEN_PORT" "$HY2_SU
             env=env,
             timeout=90,
         )
+        if proc.returncode == 0:
+            for fname in _read_portal_bundle_files(self.install_src):
+                with self.subTest(installed_file=fname):
+                    self.assertEqual((hy2_dir / fname).read_bytes(), (REPO / fname).read_bytes())
         return (
             proc.returncode,
             proc.stdout.decode('utf-8', errors='replace'),

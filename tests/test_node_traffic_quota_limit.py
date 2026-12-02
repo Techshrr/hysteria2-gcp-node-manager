@@ -634,9 +634,9 @@ class HardTripAntiReviveAndReasonsCoexistenceTests(unittest.TestCase):
 
     def test_worker_has_5s_interval_and_immortal_guard_without_swallowing_exit_signals(self):
         """守护线程源码必须每 5 秒轮询、永生兜底 BaseException，且显式透传 SystemExit/KeyboardInterrupt。"""
-        start = PORTAL_SRC.index('    def node_traffic_quota_worker():')
-        end = PORTAL_SRC.index('        # 每个来源使用实际采样间隔计算速率', start)
-        body = PORTAL_SRC[start:end]
+        node = next(n for n in ast.walk(PORTAL_TREE)
+                    if isinstance(n, ast.FunctionDef) and n.name == 'node_traffic_quota_worker')
+        body = ast.get_source_segment(PORTAL_SRC, node)
         self.assertIn('time.sleep(5)', body)
         self.assertIn('except (SystemExit, KeyboardInterrupt):', body)
         self.assertIn('except BaseException as exc:', body)

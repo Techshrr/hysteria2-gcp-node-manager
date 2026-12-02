@@ -71,6 +71,33 @@ except ImportError as _e:      # pragma: no cover - 只在部署缺文件时触�
         '修复：重新执行一次安装 / 更新（bash install.sh install 或门户里的「更新」）。' % _e
     ) from _e
 
+# Optional GCP runtime: legacy portal bundles remain usable without it;
+# an existing GCP configuration is handled fail-closed by the quota worker.
+try:
+    from gcp_node.accounting import GIB as _GCP_GIB
+    from gcp_node.compute_api import read_network_tier as _gcp_read_network_tier
+    from gcp_node.discovery import discover as _gcp_discover
+    from gcp_node.runtime import (
+        build_config as _gcp_build_config,
+        default_config as _gcp_default_config,
+        ensure_private_directory as _gcp_ensure_private_directory,
+        identity_matches as _gcp_identity_matches,
+        initialize_state as _gcp_initialize_state,
+        load_config as _gcp_load_config,
+        poll_once as _gcp_poll_once,
+        quota_status as _gcp_quota_status,
+        read_status as _gcp_read_status,
+        reset_state as _gcp_reset_state,
+        save_config as _gcp_save_config,
+        validate_config as _gcp_validate_config,
+    )
+    from gcp_node.state_store import StateStore as _GCPStateStore
+    _GCP_RUNTIME_AVAILABLE = True
+    _GCP_RUNTIME_IMPORT_ERROR = ''
+except Exception as _gcp_import_exc:
+    _GCP_RUNTIME_AVAILABLE = False
+    _GCP_RUNTIME_IMPORT_ERROR = type(_gcp_import_exc).__name__
+
 # ---- GitHub API token（可选，2026-10-28）----
 #
 # GitHub 匿名 API 每个公网 IP 每小时只有 60 次，同机其它程序（实测 tokyo 上的
@@ -10789,30 +10816,6 @@ def serve(path):
     portal_path = Path(path)
     GCP_QUOTA_CONFIG_PATH = portal_path.parent / 'gcp-node-manager.json'
     GCP_QUOTA_STATE_DIR = portal_path.parent / 'gcp-node-manager-state'
-    try:
-        from gcp_node.accounting import GIB as _GCP_GIB
-        from gcp_node.compute_api import read_network_tier as _gcp_read_network_tier
-        from gcp_node.discovery import discover as _gcp_discover
-        from gcp_node.runtime import (
-            build_config as _gcp_build_config,
-            default_config as _gcp_default_config,
-            ensure_private_directory as _gcp_ensure_private_directory,
-            identity_matches as _gcp_identity_matches,
-            initialize_state as _gcp_initialize_state,
-            load_config as _gcp_load_config,
-            poll_once as _gcp_poll_once,
-            quota_status as _gcp_quota_status,
-            read_status as _gcp_read_status,
-            reset_state as _gcp_reset_state,
-            save_config as _gcp_save_config,
-            validate_config as _gcp_validate_config,
-        )
-        from gcp_node.state_store import StateStore as _GCPStateStore
-        _GCP_RUNTIME_AVAILABLE = True
-        _GCP_RUNTIME_IMPORT_ERROR = ''
-    except Exception as _gcp_import_exc:
-        _GCP_RUNTIME_AVAILABLE = False
-        _GCP_RUNTIME_IMPORT_ERROR = type(_gcp_import_exc).__name__
     if portal_path.is_symlink():
         raise OSError('portal.json 不允许为符号链接')
     if portal_path.lstat().st_size > 8 * 1024 * 1024:
