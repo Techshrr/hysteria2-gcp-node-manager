@@ -14,16 +14,13 @@ from .release_bundle import MAX_ARCHIVE, MAX_MANIFEST
 from .release_stage import read_regular, stage_release
 
 EXISTING_PATHS = (
-    # Product configuration and persistent network add-ons.
     '/etc/hysteria', '/etc/amnezia/amneziawg', '/etc/wireguard/wgcf.conf',
-    # Known executable locations (package-managed or manually installed).
     '/usr/bin/hysteria', '/usr/local/bin/hysteria', '/usr/local/sbin/hysteria',
     '/usr/bin/hy2-awgctl', '/usr/local/bin/hy2-awgctl',
     '/usr/bin/xray', '/usr/local/bin/xray',
     '/usr/bin/sing-box', '/usr/local/bin/sing-box',
     '/usr/bin/gost', '/usr/local/bin/gost',
     '/usr/bin/amneziawg', '/usr/local/bin/amneziawg',
-    # Unit files and enablement links: deleting /etc/hysteria alone is not enough.
     '/etc/systemd/system/hysteria.service',
     '/etc/systemd/system/hysteria-server.service',
     '/etc/systemd/system/hysteria-portal.service',

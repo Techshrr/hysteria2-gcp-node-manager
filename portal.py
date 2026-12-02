@@ -311,7 +311,33 @@ def user_id_shareable(user_id):
 # 面板自更新与 AWG 资源的来源仓库（模块级：resolve_update_ref 也要用）。
 # Legacy variable name: this identifies the product source repository.
 # AWG binary artifacts are independently sourced by awgctl.sh.
-AWG_REPO = 'Techshrr/hysteria2-gcp-node-manager'
+PRODUCT_REPO = 'Techshrr/hysteria2-gcp-node-manager'
+
+GOST_SELFCHECK_PATH = Path('/usr/local/lib/hy2-gost-selfcheck')
+
+GOST_UNIT_CONTENT = (
+    '[Unit]\n'
+    'Description=GOST Proxy Service (SOCKS5/HTTP/HTTPS inbound)\n'
+    'After=network-online.target\n'
+    'Wants=network-online.target\n'
+    '\n'
+    '[Service]\n'
+    'Type=simple\n'
+    'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
+    '# 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件\n'
+    'ExecReload=/bin/kill -HUP $MAINPID\n'
+    'Restart=always\n'
+    'RestartSec=3\n'
+    'LimitNOFILE=65535\n'
+    '# cgroup-BPF egress/ingress guard block metadata/link-local and private IPv6\n'
+    '# destinations even when an arbitrary hostname resolves to these addresses.\n'
+    'IPAddressDeny=169.254.0.0/16 fc00::/7\n'
+    '# 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败\n'
+    'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix() + '\n'
+    '\n'
+    '[Install]\n'
+    'WantedBy=multi-user.target\n'
+)
 
 # 节点门户的版本号（2026-10-04 加）。
 #
@@ -1965,7 +1991,7 @@ def resolve_update_ref(ref):
         raise ValueError('Invalid immutable ref')
     value = ''
     try:
-        req = urllib.request.Request('https://api.github.com/repos/' + AWG_REPO + '/commits/main',
+        req = urllib.request.Request('https://api.github.com/repos/' + PRODUCT_REPO + '/commits/main',
                                      headers={'User-Agent': 'hysteria2-installer'})
         with urllib.request.urlopen(req, timeout=8) as response:
             payload = json.loads(_read_bounded_bytes(response).decode('utf-8', 'replace'))
@@ -1980,7 +2006,7 @@ def resolve_update_ref(ref):
         # （jsDelivr 的 resolved 接口对分支返回 null，不能用作回退。）
         try:
             req = urllib.request.Request(
-                'https://github.com/' + AWG_REPO + '/commits/main.atom',
+                'https://github.com/' + PRODUCT_REPO + '/commits/main.atom',
                 headers={'User-Agent': 'hysteria2-installer'})
             with urllib.request.urlopen(req, timeout=8) as response:
                 feed = _read_bounded_bytes(response).decode('utf-8', 'replace')
@@ -11715,7 +11741,11 @@ def serve(path):
 
         cfg = {'services': services,
                'bypasses': [{'name': GOST_PRIVATE_BYPASS,
-                             'matchers': list(PRIVATE_REJECT_RULES) + ['localhost', '*.localhost']}]}
+                             'matchers': list(PRIVATE_REJECT_RULES) + [
+                                 'localhost', '*.localhost',
+                                 'metadata.google.internal', 'metadata.google.internal.',
+                                 'metadata.goog', 'metadata.goog.', '*.google.internal',
+                             ]}]}
         # gost.yml 里有代理账号密码，与 portal.json 同样必须一创建就是 0600。
         atomic_write_private(
             gost_cfg_path,
@@ -11808,7 +11838,7 @@ def serve(path):
             return dict(cached_data) if isinstance(cached_data, dict) else cached_data
         try:
             req = urllib.request.Request(
-                'https://api.github.com/repos/' + AWG_REPO + '/contents/?ref=main',
+                'https://api.github.com/repos/' + PRODUCT_REPO + '/contents/?ref=main',
                 headers={'User-Agent': 'Mozilla/5.0',
                          'Accept': 'application/vnd.github+json'})
             with urllib.request.urlopen(req, timeout=8) as resp:
@@ -12057,7 +12087,6 @@ def serve(path):
     # 写成独立脚本文件 (/usr/local/lib/hy2-gost-selfcheck) 而不是塞进 unit 的
     # ExecStartPost 一行里, 是因为后者要嵌套四层引号 (systemd -> sh -c -> python3 -c
     # -> JSON), 极难读也极易写错. 独立文件把复杂度降到一层.
-    GOST_SELFCHECK_PATH = Path('/usr/local/lib/hy2-gost-selfcheck')
     GOST_SELFCHECK_SCRIPT = '''#!/usr/bin/env python3
 """确认 /etc/hysteria/gost.yml 里声明监听的服务端口都真的在监听.
 
@@ -12140,27 +12169,6 @@ if __name__ == '__main__':
     sys.exit(main())
 '''
 
-    GOST_UNIT_CONTENT = (
-        '[Unit]\n'
-        'Description=GOST Proxy Service (SOCKS5/HTTP/HTTPS inbound)\n'
-        'After=network-online.target\n'
-        'Wants=network-online.target\n'
-        '\n'
-        '[Service]\n'
-        'Type=simple\n'
-        'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
-        '# 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件\n'
-        'ExecReload=/bin/kill -HUP $MAINPID\n'
-        'Restart=always\n'
-        'RestartSec=3\n'
-        'LimitNOFILE=65535\n'
-        '# 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败\n'
-        'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix() + '\n'
-        '\n'
-        '[Install]\n'
-        'WantedBy=multi-user.target\n'
-    )
-
     def awg_read_json(path, default):
         try:
             p = Path(path)
@@ -12205,11 +12213,11 @@ if __name__ == '__main__':
         if expect_blob is not None and (not isinstance(expect_blob, str) or not re.fullmatch(r"[0-9a-f]{40}", expect_blob)):
             raise ValueError("invalid expected blob sha")
         sources = [
-            ('https://api.github.com/repos/' + AWG_REPO + '/contents/' + filename + '?ref=' + ref,
+            ('https://api.github.com/repos/' + PRODUCT_REPO + '/contents/' + filename + '?ref=' + ref,
              {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/vnd.github.raw'}),
-            ('https://cdn.jsdelivr.net/gh/' + AWG_REPO + '@' + ref + '/' + filename,
+            ('https://cdn.jsdelivr.net/gh/' + PRODUCT_REPO + '@' + ref + '/' + filename,
              {'User-Agent': 'Mozilla/5.0'}),
-            ('https://raw.githubusercontent.com/' + AWG_REPO + '/' + ref + '/' + filename,
+            ('https://raw.githubusercontent.com/' + PRODUCT_REPO + '/' + ref + '/' + filename,
              {'User-Agent': 'Mozilla/5.0'}),
         ]
         for url, headers in sources:
@@ -12263,7 +12271,7 @@ if __name__ == '__main__':
         if not isinstance(ref, str) or (ref != 'main' and not re.fullmatch(r'[0-9a-f]{40}', ref)):
             return None
         try:
-            url = ('https://api.github.com/repos/' + AWG_REPO + '/contents/'
+            url = ('https://api.github.com/repos/' + PRODUCT_REPO + '/contents/'
                    + filename + '?ref=' + ref)
             req = urllib.request.Request(url, headers={
                 'User-Agent': 'Mozilla/5.0',

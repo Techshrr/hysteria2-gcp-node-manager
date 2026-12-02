@@ -33,10 +33,11 @@ The TX counter is intentionally not represented as exact billable bytes: it can 
 
 ### GCP discovery and billing reconciliation
 
-- `discovery.py` is opt-in and read-only. It verifies Compute Engine identity using a fixed allowlist of metadata paths and never requests service-account tokens. It deliberately reports `network_tier=None`: network tier is a Compute Engine API field, not one of the metadata fields queried here. Reading it later requires a separate least-privilege `compute.instances.get` integration.
+- `discovery.py` is opt-in and read-only. It verifies Compute Engine identity using a fixed allowlist of metadata paths, including the instance name needed for the resource API. It never requests service-account tokens and deliberately reports `network_tier=None`.
+- `compute_api.py` is a separate explicit opt-in read-only integration. It requests an in-memory OAuth token scoped to `compute.readonly`, then calls only the fixed Compute Engine `instances.get` endpoint for the discovered project/zone/instance. It validates resource identity and reports only `accessConfigs[].networkTier` / `ipv6AccessConfigs[].networkTier`; absent or mixed values are not guessed. It does not change a VM, create credentials, persist tokens, infer free-tier eligibility or enable billing APIs. The attached service account must independently have only the required `compute.instances.get` permission and an appropriate `compute.readonly` scope; insufficient scope/IAM fails closed.
 - `reconcile.py` accepts a bounded, normalized three-column CSV grouped by exact SKU ID and unit. Unknown SKUs, negative adjustments, or missing Standard Tier rows prevent a remaining-allowance estimate. The caller must pass the allowance explicitly and confirm that the export covers the correct billing account, usage month, SKU set and required project/region scope. This is still a manual assertion, not authenticated billing integration. Results never alter the local ledger.
 
-No Google API is called, no billing data is fetched automatically, and no traffic is exempted.
+The Compute Engine read-only instance API is called only when `read_network_tier()` is explicitly invoked. No Cloud Billing API is called, no billing data is fetched automatically, and no traffic is exempted.
 
 ### Release integrity
 
@@ -51,6 +52,22 @@ No Google API is called, no billing data is fetched automatically, and no traffi
 - On commit `eb7418f948f80886865a77de0301b1b8c1dc40f0`, the focused suite passed 47/47 tests and the inherited upstream suite passed 2,764 tests (2 skipped). These results do not cover later commits until CI reruns.
 - No live GCP billing API, Standard Tier change, actual egress enforcement, installer upgrade, UI integration, or production deployment has been tested.
 
+## Proxy egress / metadata isolation audit
+
+- Hysteria 2 legacy ACL rules reject `169.254.0.0/16` and `fc00::/7`. Hysteria's documented server behavior resolves domain destinations before matching IP rules, so the metadata IPv4 endpoint `169.254.169.254` and IPv6-only endpoint `fd20:ce::254` are covered for domain requests as well as literal IPs.
+- Xray-managed Reality, VMess and VLESS Encryption use `IPIfNonMatch` plus a blackhole route for the same private/link-local ranges. sing-box AnyTLS and TUIC apply a `resolve` route action before the `ip_cidr` reject rule.
+- GOST's built-in bypass matches literal destination addresses and domain strings, but its documentation explicitly states that CIDR rules do not resolve a domain to an IP for matching. The config explicitly blocks Google's documented metadata hostnames (`metadata.google.internal`, `metadata.goog`) and retains IPv4/IPv6 link-local/private CIDRs. The GOST systemd unit now additionally applies `IPAddressDeny=169.254.0.0/16 fc00::/7`, a cgroup-BPF address filter intended to cover arbitrary hostnames after resolution, and both installer and portal unit writers are regression-locked to the same policy. This is a code-level mitigation only: supported kernel/cgroup/systemd behavior and an actual DNS-rebinding connection attempt still require a disposable Linux integration test. Do not claim complete GOST SSRF isolation or production readiness until that test passes.
+- Google documents the metadata server at `169.254.169.254` and, for IPv6-only instances, `fd20:ce::254`; both are sensitive because metadata requests do not require a separate authorization token at the HTTP transport layer, and OAuth access tokens can be retrieved from the metadata service.
+
+References: [Hysteria 2 ACL domain/IP matching](https://hysteria.network/docs/advanced/ACL/), [GOST bypass matching limitations](https://v3.gost.run/en/concepts/bypass/), [Google metadata endpoints](https://docs.cloud.google.com/compute/docs/metadata/querying-metadata).
+
 ## Release boundary
 
 Keep the MIT license and notices. Preserve all upstream features. Do not point the original updater at the private repository by blind string replacement. Product releases, Hysteria core, AWG artifacts and upstream portal updates must have distinct source identities and integrity policies. Never place a repository-wide write token on a node. Installer and update integration require separate review, rollback design and end-to-end tests.
+
+
+## Product source identity separation
+
+- PRODUCT_REPO is the private product source used by installer and portal for product-owned portal/controller files.
+- awgctl.sh retains AWG_REPO as its independent upstream AmneziaWG binary-release source for backward-compatible operator overrides. It is not the product source.
+- Hysteria, Xray, sing-box, GOST, WARP and wireproxy binaries retain their respective upstream release sources and checksum policies. A product release must never silently redirect these dependency downloads to the private product repository.

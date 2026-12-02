@@ -18,6 +18,11 @@ class FreshInstallTests(unittest.TestCase):
             check_fresh_host(root=root, uid=0)
             with self.assertRaises(PermissionError):
                 check_fresh_host(root=root, uid=1000)
+            (root/'usr/local/bin').mkdir(parents=True)
+            (root/'usr/local/bin/xray').write_text('existing core')
+            with self.assertRaisesRegex(ValueError, 'existing'):
+                check_fresh_host(root=root, uid=0)
+            (root/'usr/local/bin/xray').unlink()
             (root/'etc/hysteria').symlink_to('missing')
             with self.assertRaisesRegex(ValueError, 'existing'):
                 check_fresh_host(root=root, uid=0)
@@ -111,3 +116,16 @@ awg_fetch_ctl() { touch "$PWD/network-attempt"; return 1; }
 
 if __name__ == '__main__':
     unittest.main()
+
+
+
+class ProductSourceSeparationTests(unittest.TestCase):
+    def test_product_source_is_distinct_from_awg_binary_release_source(self):
+        install = (ROOT/'install.sh').read_text(encoding='utf-8')
+        portal = (ROOT/'portal.py').read_text(encoding='utf-8')
+        awg = (ROOT/'awgctl.sh').read_text(encoding='utf-8')
+        self.assertIn('PRODUCT_REPO="Techshrr/hysteria2-gcp-node-manager"', install)
+        self.assertIn("PRODUCT_REPO = 'Techshrr/hysteria2-gcp-node-manager'", portal)
+        self.assertNotIn('AWG_REPO="Techshrr/hysteria2-gcp-node-manager"', install)
+        self.assertNotIn("AWG_REPO = 'Techshrr/hysteria2-gcp-node-manager'", portal)
+        self.assertIn('AWG_REPO="${AWG_REPO:-yys9253462-gif/hysteria2-installer}"', awg)
