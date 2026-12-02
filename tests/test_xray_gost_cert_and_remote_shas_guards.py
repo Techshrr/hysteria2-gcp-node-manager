@@ -190,6 +190,8 @@ class XrayGostCertAndRemoteShasGuardTests(unittest.TestCase):
             'json': json,
             '_log_ignored': lambda *args: None,
         }
+        # Preserve the isolated legacy repository override expected by this guard.
+        ns['_product_repository'] = lambda: ns['AWG_REPO']
         exec(compile(src, str(PORTAL_PATH), 'exec'), ns)
         shas = ns['_remote_root_shas']()
         self.assertIsInstance(shas, dict)

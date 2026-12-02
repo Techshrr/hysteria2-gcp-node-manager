@@ -231,6 +231,8 @@ class TestPortalAccessGostTrafficCacheAndSelfcheckGuards(unittest.TestCase):
             'json': json,
             '_log_ignored': lambda *a, **kw: None,
         }
+        # _remote_root_shas is extracted in isolation, so inject its module helper.
+        env['_product_repository'] = lambda: env['AWG_REPO']
         fn = _load_nested('_remote_root_shas', env)
         res = fn()
         self.assertEqual(fetch_count[0], 1, '系统时钟回拨时必须失效陈旧缓存并重新拉取')

@@ -24,6 +24,8 @@ def load():
            'urllib': type('U', (), {'request': request_module}),
            'AWG_REPO': 'owner/repo', '_ver_cache': cache,
            '_log_ignored': lambda *a: None}
+    # Mirror the module-level repository resolver used by the production function.
+    env['_product_repository'] = lambda: env['AWG_REPO']
     exec(compile(ast.Module(body=[copy.deepcopy(fn)], type_ignores=[]),
                  '<remote-shas>', 'exec'), env)
     return env, cache
