@@ -9,7 +9,7 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/gcp-accounting-foundation]
   pull_request:
     branches: [main]
   workflow_dispatch:

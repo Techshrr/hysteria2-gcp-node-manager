@@ -4570,6 +4570,10 @@ portal_ensure_py() {
     fi
 
     if [[ -z "$srcdir" ]]; then
+        if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == "1" ]]; then
+            log_err "独立签名发布包缺少门户文件，拒绝回退到网络源码。"
+            return 1
+        fi
         tmpdir="$(umask 077; mktemp -d)"
         local _fetch_rc=0
         portal_fetch_py "$tmpdir" || _fetch_rc=$?
@@ -6237,6 +6241,10 @@ awg_ensure_ctl() {
     fi
 
     if [[ -z "$src" ]]; then
+        if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == "1" ]]; then
+            log_err "独立签名发布包缺少 awgctl.sh，拒绝回退到网络源码。"
+            return 1
+        fi
         tmp="$(umask 077; mktemp)" || return 1
         local _fetch_rc=0
         awg_fetch_ctl "$tmp" || _fetch_rc=$?
