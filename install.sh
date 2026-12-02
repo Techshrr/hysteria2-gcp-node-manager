@@ -6094,9 +6094,9 @@ ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
-# cgroup-BPF egress/ingress guard: block metadata/link-local and private IPv6
-# destinations even when an arbitrary hostname resolves to these addresses.
-IPAddressDeny=169.254.0.0/16 fc00::/7
+# cgroup-BPF egress/ingress guard: block loopback, private, metadata and link-local targets.
+# GOST uses the explicit public resolver above; it must not need metadata DNS.
+IPAddressDeny=127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 0.0.0.0/8 ::1/128 fc00::/7 fe80::/10
 # 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败
 ExecStartPost=/usr/local/lib/hy2-gost-selfcheck
 

@@ -365,9 +365,9 @@ GOST_UNIT_CONTENT = (
     'Restart=always\n'
     'RestartSec=3\n'
     'LimitNOFILE=65535\n'
-    '# cgroup-BPF egress/ingress guard: block metadata/link-local and private IPv6\n'
-    '# destinations even when an arbitrary hostname resolves to these addresses.\n'
-    'IPAddressDeny=169.254.0.0/16 fc00::/7\n'
+    '# cgroup-BPF egress/ingress guard: block loopback, private, metadata and link-local targets.\n'
+    '# GOST uses the explicit public resolver above; it must not need metadata DNS.\n'
+    'IPAddressDeny=' + GOST_SYSTEMD_IP_DENY + '\n'
     '# 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败\n'
     'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix() + '\n'
     '\n'
@@ -954,6 +954,12 @@ XRAY_PRIVATE_REJECT_IPS = [c for c in PRIVATE_REJECT_RULES]
 # GOST 的 bypass 匹配的是请求里的目标地址，不做解析后检查：解析到内网的域名
 # 仍能穿过，这一点弱于 Xray 的 IPIfNonMatch，SE 实测确认。
 GOST_PRIVATE_BYPASS = 'hy2-private-guard'
+# GOST must not use the GCE metadata DNS address: the service is deliberately
+# denied access to link-local ranges at the systemd cgroup boundary. Pin its
+# resolver to literal public DNS IPs so lookups work without opening metadata.
+GOST_PUBLIC_RESOLVER = 'hy2-public-resolver'
+GOST_PUBLIC_DNS = ('8.8.8.8', '8.8.4.4')
+GOST_SYSTEMD_IP_DENY = ' '.join(PRIVATE_REJECT_RULES)
 XRAY_BLOCK_OUTBOUND_TAG = 'block-private'
 
 
@@ -11867,6 +11873,7 @@ def serve(path):
                     },
                     'listener': {'type': 'tcp'},
                     'bypass': GOST_PRIVATE_BYPASS,
+                    'resolver': GOST_PUBLIC_RESOLVER,
                 }
                 if ptype == 'https':
                     # 证书不可用时只跳过这一条（2026-11-03 修）：旧实现在这里抛异常，
@@ -11883,6 +11890,8 @@ def serve(path):
             gost_written_ports[:] = [int(s['addr'].lstrip(':')) for s in services]
 
         cfg = {'services': services,
+               'resolvers': [{'name': GOST_PUBLIC_RESOLVER,
+                              'nameservers': [{'addr': addr} for addr in GOST_PUBLIC_DNS]}],
                'bypasses': [{'name': GOST_PRIVATE_BYPASS,
                              'matchers': list(PRIVATE_REJECT_RULES) + [
                                  'localhost', '*.localhost',
@@ -12157,7 +12166,8 @@ def serve(path):
             return
         needed = ('ExecReload=/bin/kill -HUP $MAINPID',
                   '-R 30s',
-                  'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix())
+                  'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix(),
+                  'IPAddressDeny=' + GOST_SYSTEMD_IP_DENY)
         # ExecStartPost 指向的脚本必须真的在（2026-11-13 修）：脚本不在时 systemd 把每次启动都判为
         # 失败并停掉 gost，入站代理全部不可用。旧实现单元齐全就返回、不管脚本被删；写脚本失败也
         # 悄悄吞掉，照样换上引用它的新单元。

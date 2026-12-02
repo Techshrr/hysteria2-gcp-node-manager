@@ -72,3 +72,9 @@ Keep the MIT license and notices. Preserve all upstream features. Do not point t
 - PRODUCT_REPO is the private product source used by installer and portal for product-owned portal/controller files.
 - awgctl.sh retains AWG_REPO as its independent upstream AmneziaWG binary-release source for backward-compatible operator overrides. It is not the product source.
 - Hysteria, Xray, sing-box, GOST, WARP and wireproxy binaries retain their respective upstream release sources and checksum policies. A product release must never silently redirect these dependency downloads to the private product repository.
+
+
+## 上游网络隔离审计补充
+
+- GOST 的域名 bypass 规则不能单独作为 DNS rebinding 防线。GOST 服务改为显式使用固定公共 DNS IP，并由 systemd cgroup `IPAddressDeny` 覆盖 loopback、RFC1918、CGNAT、link-local 与 IPv6 私有/链路本地网段；不通过放行 metadata IP 来恢复 DNS。
+- GOST 的 DNS 查询仍计入物理 TX 账本，不声明为免费流量。此项避免屏蔽 GCE metadata DNS 后导致 GOST 无法解析外部域名；仍需在隔离 GCE Linux 主机上验证实际 GOST 版本解析行为与 systemd cgroup 过滤效果。

@@ -179,6 +179,8 @@ class TestPortalAccessGostTrafficCacheAndSelfcheckGuards(unittest.TestCase):
                 'data': data,
                 'proxy_services': portal.proxy_services,
                 'GOST_PRIVATE_BYPASS': portal.GOST_PRIVATE_BYPASS,
+                'GOST_PUBLIC_RESOLVER': portal.GOST_PUBLIC_RESOLVER,
+                'GOST_PUBLIC_DNS': portal.GOST_PUBLIC_DNS,
                 'PRIVATE_REJECT_RULES': portal.PRIVATE_REJECT_RULES,
                 'gost_written_ports': gost_written_ports,
                 'gost_tls_paths': lambda _p: ('/c.pem', '/k.pem'),
@@ -191,6 +193,9 @@ class TestPortalAccessGostTrafficCacheAndSelfcheckGuards(unittest.TestCase):
 
         svcs = written['cfg']['services']
         self.assertEqual([s['addr'] for s in svcs], [':1080', ':2080'])
+        self.assertEqual([s['resolver'] for s in svcs], [portal.GOST_PUBLIC_RESOLVER] * 2)
+        self.assertEqual(written['cfg']['resolvers'][0]['nameservers'],
+                         [{'addr': addr} for addr in portal.GOST_PUBLIC_DNS])
         self.assertEqual(gost_written_ports, [1080, 2080])
 
     def test_remote_root_shas_handles_clock_rollback_and_validates_sha_hex(self):
