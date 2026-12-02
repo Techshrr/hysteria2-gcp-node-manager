@@ -76,8 +76,8 @@ class ReconciliationTests(unittest.TestCase):
         report = self.parse(f'{STANDARD},GiBy,1.5\n{GOOGLE},GiB,8.25\n')
         self.assertEqual(report.standard_bytes, 3*GIB//2)
         self.assertEqual(report.google_service_bytes, 33*GIB//4)
-        self.assertIsNone(report.reported_remaining())
-        self.assertEqual(report.reported_remaining(scope_confirmed=True), 200*GIB-3*GIB//2)
+        self.assertIsNone(report.reported_remaining(200*GIB))
+        self.assertEqual(report.reported_remaining(200*GIB, scope_confirmed=True), 200*GIB-3*GIB//2)
         report = self.parse(f'{STANDARD},By,0.1\n{GOOGLE},By,0.9\n')
         self.assertEqual((report.standard_bytes, report.google_service_bytes), (1, 0))
 
@@ -86,9 +86,9 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(report.standard_bytes, 10*GIB)
         self.assertTrue(report.negative_adjustment)
         self.assertEqual(report.unknown_skus, ('FFFF-FFFF-FFFF',))
-        self.assertIsNone(report.reported_remaining(scope_confirmed=True))
-        self.assertIsNone(self.parse('').reported_remaining(scope_confirmed=True))
-        self.assertIsNone(self.parse(f'{GOOGLE},GiB,1\n').reported_remaining(scope_confirmed=True))
+        self.assertIsNone(report.reported_remaining(200*GIB, scope_confirmed=True))
+        self.assertIsNone(self.parse('').reported_remaining(200*GIB, scope_confirmed=True))
+        self.assertIsNone(self.parse(f'{GOOGLE},GiB,1\n').reported_remaining(200*GIB, scope_confirmed=True))
 
     def test_cost_only_report_not_accepted(self):
         with self.assertRaises(ValueError):

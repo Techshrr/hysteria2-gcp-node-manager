@@ -29,7 +29,7 @@ class UsageReport:
     rows: int
     standard_seen: bool
 
-    def reported_remaining(self, allowance_bytes=200 * GIB, *, scope_confirmed=False):
+    def reported_remaining(self, allowance_bytes, *, scope_confirmed=False):
         """Informational only; None if classification or corrections are unclear."""
         allowance = _bytes(allowance_bytes, 'allowance_bytes')
         if scope_confirmed is not True or self.unknown_skus or self.negative_adjustment or not self.standard_seen:

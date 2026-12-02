@@ -104,7 +104,7 @@ def poll(store, collect):
         previous = store.load()
         try:
             state = previous.advance(collect())
-        except (OSError, ValueError, RuntimeError, OverflowError):
+        except Exception:
             state = previous.failed()
         store.save(state)
         return state

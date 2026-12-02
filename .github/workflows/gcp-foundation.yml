@@ -12,10 +12,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: gcp-foundation-\${{ github.workflow }}-\${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   isolated-tests:
     name: GCP accounting and release tests
@@ -47,3 +43,17 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 -m unittest discover -s tests -p 'test_gcp_*.py' -v
+
+      - name: Read-only Linux sysfs sampling smoke
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 - <<'PY'
+          import os
+          from gcp_node.sampling import read_sample
+          names = sorted(name for name in os.listdir('/sys/class/net') if name != 'lo')
+          if not names:
+              raise SystemExit('runner has no non-loopback network interface')
+          sample = read_sample(names)
+          print(f'Read-only sample succeeded: {sample.identity}; TX bytes are collected, not enforced.')
+          PY

@@ -165,6 +165,9 @@ class StoreTests(unittest.TestCase):
             def broken():
                 raise OSError('test')
             self.assertTrue(poll(store, broken).ledger.should_trip())
+            def type_error():
+                raise TypeError('collector bug')
+            self.assertTrue(poll(store, type_error).ledger.should_trip())
             with store.locked():
                 self.assertTrue(store.load().ledger.uncertain)
             self.assertTrue(poll(store, lambda: sample(T+2, 120)).ledger.should_trip())
