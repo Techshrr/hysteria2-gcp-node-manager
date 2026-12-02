@@ -4290,6 +4290,8 @@ PORTAL_FILES="portal.py portal_assets.py"
 # 计量文件的版本号写进文件名（-20261007-v1）是有意的：
 # 改内容时换文件名，让 portal 的 spec_from_file_location 换模块而不是复用旧实例。
 METER_FILES="usage-meter-core-20261007-v1.py usage-meter-readers-20261007-v1.py usage-meter-runtime-20261007-v1.py usage-meter-xray-config-20261007-v1.py"
+# 独立 GCP 运行时包：签名产品包必须完整携带并与门户同版本部署。
+GCP_FILES="gcp_node/__init__.py gcp_node/accounting.py gcp_node/runtime.py gcp_node/release.py gcp_node/sampling.py gcp_node/state_store.py gcp_node/release_bundle.py gcp_node/discovery.py gcp_node/compute_api.py gcp_node/reconcile.py gcp_node/signature.py gcp_node/release_build.py gcp_node/release_stage.py gcp_node/release_install.py"
 
 # 校验一组门户文件是否完整可用（关键标记 + Python 语法编译）
 portal_files_ok() {
@@ -4301,6 +4303,10 @@ portal_files_ok() {
     for m in $METER_FILES; do
         [[ -s "${dir}/${m}" ]] || return 1
     done
+    # 新版产品包若包含 gcp_node，则必须完整；签名包模式下禁止缺包降级。
+    if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == "1" || -d "${dir}/gcp_node" ]]; then
+        for m in $GCP_FILES; do [[ -s "${dir}/${m}" ]] || return 1; done
+    fi
     # 语法正确不代表兼容：CDN 旧缓存可能把新面板与旧计量模块混装。
     for m in usage-meter-core-20261007-v1.py usage-meter-runtime-20261007-v1.py; do
         grep -q '^ACCOUNTING_REVISION = "2026-10-12-real-usage-v2"$' "${dir}/${m}" || return 1
@@ -4315,6 +4321,9 @@ portal_files_ok() {
     for f in $PORTAL_FILES $METER_FILES; do
         _pylist+=("${dir}/${f}")
     done
+    if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == "1" || -d "${dir}/gcp_node" ]]; then
+        for f in $GCP_FILES; do _pylist+=("${dir}/${f}"); done
+    fi
     python3 -c '
 import ast, sys
 for p in sys.argv[1:]:
@@ -4563,7 +4572,7 @@ portal_ensure_py() {
         dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || dir=""
         if [[ -n "$dir" && -f "${dir}/portal.py" && -f "${dir}/portal_assets.py" ]]; then
             local _m _all_present=1
-            for _m in $METER_FILES; do
+            for _m in $METER_FILES $GCP_FILES; do
                 [[ -s "${dir}/${_m}" ]] || { _all_present=0; break; }
             done
             [[ "$_all_present" == "1" ]] && srcdir="$dir"
@@ -4614,8 +4623,10 @@ portal_ensure_py() {
     if ! stage="$(umask 077; mktemp -d "${dest_dir}/.portal-bundle-XXXXXX")"; then
         return 1
     fi
-    for m in $PORTAL_FILES $METER_FILES; do
-        if ! install -m 0644 "${srcdir}/${m}" "${stage}/${m}"; then
+    local _deploy_files="$PORTAL_FILES $METER_FILES"
+    [[ -d "${srcdir}/gcp_node" ]] && _deploy_files+=" $GCP_FILES"
+    for m in $_deploy_files; do
+        if ! install -D -m 0644 "${srcdir}/${m}" "${stage}/${m}"; then
             log_err "暂存门户文件 ${m} 失败，原文件未改动"
             rm -rf "$stage"
             [[ -n "$tmpdir" ]] && rm -rf "$tmpdir"
@@ -4651,10 +4662,12 @@ backup = pathlib.Path(tempfile.mkdtemp(prefix='portal-bundle-', dir=backup_root)
 existing = {f: (dest / f).exists() for f in files}
 for f in files:
     if existing[f]:
+        (backup / f).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         shutil.copy2(dest / f, backup / f)
 written = []
 try:
     for f in files:
+        (dest / f).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.replace(stage / f, dest / f)
         written.append(f)
     try:
@@ -4670,6 +4683,7 @@ except Exception:
         try:
             if existing[f]:
                 restore = stage / f
+                restore.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 shutil.copy2(backup / f, restore)
                 os.replace(restore, dest / f)
             else:
@@ -4689,7 +4703,7 @@ PYINSTALLBUNDLE
     [[ -n "$tmpdir" ]] && rm -rf "$tmpdir"
     # 安装流程先只取包（见 generate_server_config），计量配置等 config.yaml 写完再做。
     if [[ "${PORTAL_BUNDLE_ONLY:-0}" == "1" ]]; then
-        log_info "门户程序已就位: ${dest_dir}/portal.py + portal_assets.py + 计量模块"
+        log_info "门户程序已就位: ${dest_dir}/portal.py + portal_assets.py + 计量模块 + gcp_node"
         return 0
     fi
     portal_write_meter_config "$dest_dir"
