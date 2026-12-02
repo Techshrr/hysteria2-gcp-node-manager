@@ -3567,6 +3567,11 @@ if [[ "$TARGET" == "core" ]]; then
     fi
     rm -f "$ROLLBACK_FILE"
 elif [[ "$TARGET" == "portal" ]]; then
+    # A legacy six-file update must never mix a signed GCP installation with main.
+    if [[ -e "$HY2_DIR/gcp_node" || -L "$HY2_DIR/gcp_node" || -e "$HY2_DIR/gcp-node-manager.json" || -L "$HY2_DIR/gcp-node-manager.json" ]]; then
+        echo "独立 GCP 安装需要完整签名发布包；旧版在线门户更新已禁用。" >&2
+        exit 1
+    fi
     # 从主仓库拉取最新 portal.py 并重启 portal 服务。
     # ⚠️ 不能只用 raw.githubusercontent.com：它有 CDN 缓存，push 后数分钟仍返回旧内容，
     # 而且不把查询串算进缓存键（加 ?cb=<时间戳> 无效）。按 API → jsDelivr → raw 回退。
@@ -4580,7 +4585,7 @@ portal_ensure_py() {
     fi
 
     if [[ -z "$srcdir" ]]; then
-        if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == "1" ]]; then
+        if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == "1" || -e "$dest_dir/gcp_node" || -L "$dest_dir/gcp_node" || -e "$dest_dir/gcp-node-manager.json" || -L "$dest_dir/gcp-node-manager.json" ]]; then
             log_err "独立签名发布包缺少门户文件，拒绝回退到网络源码。"
             return 1
         fi
@@ -4654,6 +4659,19 @@ try:
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit('另一个门户更新正在发布或验证，请稍后重试')
+# Validate destination paths before copying backups or publishing any file.
+# The nested package must never traverse a pre-existing symlink.
+if dest.is_symlink() or not dest.is_dir():
+    sys.exit('门户目录必须是真实目录')
+for f in files:
+    target = dest / f
+    for parent in target.parents:
+        if parent == dest:
+            break
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            sys.exit('门户包目录路径不安全: ' + f)
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        sys.exit('门户包文件路径不安全: ' + f)
 backup_root = dest / 'backups'
 if backup_root.is_symlink():
     sys.exit('门户备份目录不允许为符号链接')
