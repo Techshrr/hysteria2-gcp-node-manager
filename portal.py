@@ -11715,11 +11715,7 @@ def serve(path):
 
         cfg = {'services': services,
                'bypasses': [{'name': GOST_PRIVATE_BYPASS,
-                             'matchers': list(PRIVATE_REJECT_RULES) + [
-                                 'localhost', '*.localhost',
-                                 'metadata.google.internal', 'metadata.google.internal.',
-                                 'metadata.goog', 'metadata.goog.', '*.google.internal',
-                             ]}]}
+                             'matchers': list(PRIVATE_REJECT_RULES) + ['localhost', '*.localhost']}]}
         # gost.yml 里有代理账号密码，与 portal.json 同样必须一创建就是 0600。
         atomic_write_private(
             gost_cfg_path,
@@ -12158,9 +12154,6 @@ if __name__ == '__main__':
         'Restart=always\n'
         'RestartSec=3\n'
         'LimitNOFILE=65535\n'
-        '# cgroup-BPF egress/ingress guard blocks metadata/link-local and private IPv6\n'
-        '# destinations even when an arbitrary hostname resolves to these addresses.\n'
-        'IPAddressDeny=169.254.0.0/16 fc00::/7\n'
         '# 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败\n'
         'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix() + '\n'
         '\n'

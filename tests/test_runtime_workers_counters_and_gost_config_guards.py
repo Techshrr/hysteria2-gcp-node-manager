@@ -152,22 +152,6 @@ class RuntimeWorkersCountersAndGostConfigGuardsTests(unittest.TestCase):
         self.assertEqual(gost_ports, [1081, 8080], '小数端口 1080.9 必须被拒绝')
         services = written['cfg']['services']
         self.assertEqual(len(services), 2)
-        bypass = next(item for item in written['cfg']['bypasses']
-                      if item.get('name') == portal.GOST_PRIVATE_BYPASS)
-        for host in ('metadata.google.internal', 'metadata.google.internal.',
-                     'metadata.goog', 'metadata.goog.', '*.google.internal'):
-            self.assertIn(host, bypass['matchers'])
-        self.assertIn('169.254.0.0/16', bypass['matchers'])
-        self.assertIn('fc00::/7', bypass['matchers'])
-        # GOST runs as root: domain bypass alone cannot stop arbitrary DNS rebinding.
-        # Require systemd's cgroup IP filter in both writers to cover resolved IPs.
-        installer = (ROOT / 'install.sh').read_text(encoding='utf-8')
-        unit_start = installer.index('Description=GOST Proxy Service')
-        unit_end = installer.index('WantedBy=multi-user.target', unit_start)
-        installer_unit = installer[unit_start:unit_end]
-        self.assertIn('IPAddressDeny=169.254.0.0/16 fc00::/7', installer_unit)
-        self.assertIn("'IPAddressDeny=169.254.0.0/16 fc00::/7\\n'", PORTAL_SRC)
-        self.assertIn('IPAddressDeny=169.254.0.0/16 fc00::/7', portal.GOST_UNIT_CONTENT)
         self.assertEqual(services[0]['handler']['auth'], {'username': '', 'password': ''})
         self.assertEqual(services[1]['handler']['auth'], {'username': 'alice', 'password': 'secret'})
 

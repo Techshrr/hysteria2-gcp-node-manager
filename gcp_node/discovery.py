@@ -10,7 +10,7 @@ import re
 
 _HOST = '169.254.169.254'
 _PREFIX = '/computeMetadata/v1/'
-_KEYS = ('project/project-id', 'instance/id', 'instance/name', 'instance/zone', 'instance/machine-type')
+_KEYS = ('project/project-id', 'instance/id', 'instance/zone', 'instance/machine-type')
 _LIMIT = 1024
 
 
@@ -22,7 +22,6 @@ class ComputeIdentity:
     zone: str
     region: str
     machine_type: str
-    instance_name: str
     # The metadata fields queried here do not prove the network tier.
     network_tier: None = None
 
@@ -52,13 +51,11 @@ def discover(*, product_file=Path('/sys/class/dmi/id/product_name'), fetch=_fetc
         return None
     if product != 'Google Compute Engine':
         return None
-    project, instance, name, zone_path, machine_path = (fetch(key) for key in _KEYS)
+    project, instance, zone_path, machine_path = (fetch(key) for key in _KEYS)
     z = re.fullmatch(r'projects/([0-9]+)/zones/([a-z][a-z0-9-]+-[a-z])', zone_path)
     m = re.fullmatch(r'projects/([0-9]+)/machineTypes/([a-z][a-z0-9-]+)', machine_path)
     if not z or not m or z[1] != m[1]:
         raise ValueError('metadata resource identity mismatch')
-    if (not re.fullmatch(r'[a-z][a-z0-9-]{4,28}[a-z0-9]', project)
-            or not re.fullmatch(r'[0-9]{1,20}', instance)
-            or not re.fullmatch(r'[a-z]([-a-z0-9]{0,61}[a-z0-9])?', name)):
+    if not re.fullmatch(r'[a-z][a-z0-9-]{4,28}[a-z0-9]', project) or not re.fullmatch(r'[0-9]{1,20}', instance):
         raise ValueError('invalid metadata identity')
-    return ComputeIdentity(project, z[1], instance, z[2], z[2].rsplit('-', 1)[0], m[2], name)
+    return ComputeIdentity(project, z[1], instance, z[2], z[2].rsplit('-', 1)[0], m[2])

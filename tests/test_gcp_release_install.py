@@ -18,6 +18,11 @@ class FreshInstallTests(unittest.TestCase):
             check_fresh_host(root=root, uid=0)
             with self.assertRaises(PermissionError):
                 check_fresh_host(root=root, uid=1000)
+            (root/'usr/local/bin').mkdir(parents=True)
+            (root/'usr/local/bin/xray').write_text('existing core')
+            with self.assertRaisesRegex(ValueError, 'existing'):
+                check_fresh_host(root=root, uid=0)
+            (root/'usr/local/bin/xray').unlink()
             (root/'etc/hysteria').symlink_to('missing')
             with self.assertRaisesRegex(ValueError, 'existing'):
                 check_fresh_host(root=root, uid=0)
