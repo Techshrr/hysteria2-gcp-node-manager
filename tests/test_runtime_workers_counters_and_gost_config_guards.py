@@ -152,6 +152,13 @@ class RuntimeWorkersCountersAndGostConfigGuardsTests(unittest.TestCase):
         self.assertEqual(gost_ports, [1081, 8080], '小数端口 1080.9 必须被拒绝')
         services = written['cfg']['services']
         self.assertEqual(len(services), 2)
+        bypass = next(item for item in written['cfg']['bypasses']
+                      if item.get('name') == portal.GOST_PRIVATE_BYPASS)
+        for host in ('metadata.google.internal', 'metadata.google.internal.',
+                     'metadata.goog', 'metadata.goog.', '*.google.internal'):
+            self.assertIn(host, bypass['matchers'])
+        self.assertIn('169.254.0.0/16', bypass['matchers'])
+        self.assertIn('fc00::/7', bypass['matchers'])
         self.assertEqual(services[0]['handler']['auth'], {'username': '', 'password': ''})
         self.assertEqual(services[1]['handler']['auth'], {'username': 'alice', 'password': 'secret'})
 

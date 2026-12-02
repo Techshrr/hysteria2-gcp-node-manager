@@ -52,6 +52,15 @@ The Compute Engine read-only instance API is called only when `read_network_tier
 - On commit `eb7418f948f80886865a77de0301b1b8c1dc40f0`, the focused suite passed 47/47 tests and the inherited upstream suite passed 2,764 tests (2 skipped). These results do not cover later commits until CI reruns.
 - No live GCP billing API, Standard Tier change, actual egress enforcement, installer upgrade, UI integration, or production deployment has been tested.
 
+## Proxy egress / metadata isolation audit
+
+- Hysteria 2 legacy ACL rules reject `169.254.0.0/16` and `fc00::/7`. Hysteria's documented server behavior resolves domain destinations before matching IP rules, so the metadata IPv4 endpoint `169.254.169.254` and IPv6-only endpoint `fd20:ce::254` are covered for domain requests as well as literal IPs.
+- Xray-managed Reality, VMess and VLESS Encryption use `IPIfNonMatch` plus a blackhole route for the same private/link-local ranges. sing-box AnyTLS and TUIC apply a `resolve` route action before the `ip_cidr` reject rule.
+- GOST's built-in bypass matches literal destination addresses and domain strings, but its documentation explicitly states that CIDR rules do not resolve a domain to an IP for matching. The config now explicitly blocks Google's documented metadata hostnames (`metadata.google.internal`, `metadata.goog`) and retains IPv4/IPv6 link-local/private CIDRs. This closes the obvious hostname path but **does not** prove protection against an arbitrary DNS-rebinding domain resolving to a metadata IP. A process-level egress guard remains an open security requirement; do not claim complete GOST SSRF isolation or production readiness until it is implemented and tested.
+- Google documents the metadata server at `169.254.169.254` and, for IPv6-only instances, `fd20:ce::254`; both are sensitive because metadata requests do not require a separate authorization token at the HTTP transport layer, and OAuth access tokens can be retrieved from the metadata service.
+
+References: [Hysteria 2 ACL domain/IP matching](https://hysteria.network/docs/advanced/ACL/), [GOST bypass matching limitations](https://v3.gost.run/en/concepts/bypass/), [Google metadata endpoints](https://docs.cloud.google.com/compute/docs/metadata/querying-metadata).
+
 ## Release boundary
 
 Keep the MIT license and notices. Preserve all upstream features. Do not point the original updater at the private repository by blind string replacement. Product releases, Hysteria core, AWG artifacts and upstream portal updates must have distinct source identities and integrity policies. Never place a repository-wide write token on a node. Installer and update integration require separate review, rollback design and end-to-end tests.

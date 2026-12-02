@@ -11715,7 +11715,11 @@ def serve(path):
 
         cfg = {'services': services,
                'bypasses': [{'name': GOST_PRIVATE_BYPASS,
-                             'matchers': list(PRIVATE_REJECT_RULES) + ['localhost', '*.localhost']}]}
+                             'matchers': list(PRIVATE_REJECT_RULES) + [
+                                 'localhost', '*.localhost',
+                                 'metadata.google.internal', 'metadata.google.internal.',
+                                 'metadata.goog', 'metadata.goog.', '*.google.internal',
+                             ]}]}
         # gost.yml 里有代理账号密码，与 portal.json 同样必须一创建就是 0600。
         atomic_write_private(
             gost_cfg_path,
