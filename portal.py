@@ -312,6 +312,15 @@ def user_id_shareable(user_id):
 # Legacy variable name: this identifies the product source repository.
 # AWG binary artifacts are independently sourced by awgctl.sh.
 PRODUCT_REPO = 'Techshrr/hysteria2-gcp-node-manager'
+# Deprecated compatibility alias; AWG binary releases remain configured in awgctl.sh.
+AWG_REPO = PRODUCT_REPO
+
+
+def _product_repository():
+    legacy = globals().get('AWG_REPO')
+    if isinstance(legacy, str) and legacy and legacy != PRODUCT_REPO:
+        return legacy
+    return PRODUCT_REPO
 
 GOST_SELFCHECK_PATH = Path('/usr/local/lib/hy2-gost-selfcheck')
 
@@ -329,7 +338,7 @@ GOST_UNIT_CONTENT = (
     'Restart=always\n'
     'RestartSec=3\n'
     'LimitNOFILE=65535\n'
-    '# cgroup-BPF egress/ingress guard block metadata/link-local and private IPv6\n'
+    '# cgroup-BPF egress/ingress guard: block metadata/link-local and private IPv6\n'
     '# destinations even when an arbitrary hostname resolves to these addresses.\n'
     'IPAddressDeny=169.254.0.0/16 fc00::/7\n'
     '# 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败\n'
@@ -1991,7 +2000,7 @@ def resolve_update_ref(ref):
         raise ValueError('Invalid immutable ref')
     value = ''
     try:
-        req = urllib.request.Request('https://api.github.com/repos/' + PRODUCT_REPO + '/commits/main',
+        req = urllib.request.Request('https://api.github.com/repos/' + _product_repository() + '/commits/main',
                                      headers={'User-Agent': 'hysteria2-installer'})
         with urllib.request.urlopen(req, timeout=8) as response:
             payload = json.loads(_read_bounded_bytes(response).decode('utf-8', 'replace'))
@@ -2006,7 +2015,7 @@ def resolve_update_ref(ref):
         # （jsDelivr 的 resolved 接口对分支返回 null，不能用作回退。）
         try:
             req = urllib.request.Request(
-                'https://github.com/' + PRODUCT_REPO + '/commits/main.atom',
+                'https://github.com/' + _product_repository() + '/commits/main.atom',
                 headers={'User-Agent': 'hysteria2-installer'})
             with urllib.request.urlopen(req, timeout=8) as response:
                 feed = _read_bounded_bytes(response).decode('utf-8', 'replace')
@@ -11838,7 +11847,7 @@ def serve(path):
             return dict(cached_data) if isinstance(cached_data, dict) else cached_data
         try:
             req = urllib.request.Request(
-                'https://api.github.com/repos/' + PRODUCT_REPO + '/contents/?ref=main',
+                'https://api.github.com/repos/' + _product_repository() + '/contents/?ref=main',
                 headers={'User-Agent': 'Mozilla/5.0',
                          'Accept': 'application/vnd.github+json'})
             with urllib.request.urlopen(req, timeout=8) as resp:
@@ -12213,11 +12222,11 @@ if __name__ == '__main__':
         if expect_blob is not None and (not isinstance(expect_blob, str) or not re.fullmatch(r"[0-9a-f]{40}", expect_blob)):
             raise ValueError("invalid expected blob sha")
         sources = [
-            ('https://api.github.com/repos/' + PRODUCT_REPO + '/contents/' + filename + '?ref=' + ref,
+            ('https://api.github.com/repos/' + _product_repository() + '/contents/' + filename + '?ref=' + ref,
              {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/vnd.github.raw'}),
-            ('https://cdn.jsdelivr.net/gh/' + PRODUCT_REPO + '@' + ref + '/' + filename,
+            ('https://cdn.jsdelivr.net/gh/' + _product_repository() + '@' + ref + '/' + filename,
              {'User-Agent': 'Mozilla/5.0'}),
-            ('https://raw.githubusercontent.com/' + PRODUCT_REPO + '/' + ref + '/' + filename,
+            ('https://raw.githubusercontent.com/' + _product_repository() + '/' + ref + '/' + filename,
              {'User-Agent': 'Mozilla/5.0'}),
         ]
         for url, headers in sources:
@@ -12271,7 +12280,7 @@ if __name__ == '__main__':
         if not isinstance(ref, str) or (ref != 'main' and not re.fullmatch(r'[0-9a-f]{40}', ref)):
             return None
         try:
-            url = ('https://api.github.com/repos/' + PRODUCT_REPO + '/contents/'
+            url = ('https://api.github.com/repos/' + _product_repository() + '/contents/'
                    + filename + '?ref=' + ref)
             req = urllib.request.Request(url, headers={
                 'User-Agent': 'Mozilla/5.0',

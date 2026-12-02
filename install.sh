@@ -4356,11 +4356,12 @@ portal_fetch_files() {
 # 两个官方源都取不到时返回 1 —— 调用方必须闭环拒放。
 portal_remote_blob_shas() {
     local ref="${1:-}" json="" tarball="" out=""
+    local repo="${PRODUCT_REPO:-${AWG_REPO:-}}"
     trap 'trap - RETURN; rm -f "${json:-}" "${tarball:-}"' RETURN
     [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || return 1
     json="$(umask 077; mktemp)" || return 1
     if curl -fsSL --max-time 20 --max-filesize 4194304 -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${PRODUCT_REPO}/contents/?ref=${ref}" -o "$json" 2>/dev/null; then
+            "https://api.github.com/repos/${repo}/contents/?ref=${ref}" -o "$json" 2>/dev/null; then
         out="$(python3 -I -c '
 import json, re, sys
 try:
@@ -4393,7 +4394,7 @@ print("\n".join(rows))
     # 拉取固定提交源码归档包并在内存中计算对象哈希，不落盘解压、不信任第三方镜像。
     tarball="$(umask 077; mktemp)" || return 1
     if ! curl -fsSL --max-time 30 --max-filesize 16777216 \
-            "https://github.com/${PRODUCT_REPO}/archive/${ref}.tar.gz" -o "$tarball" 2>/dev/null; then
+            "https://github.com/${repo}/archive/${ref}.tar.gz" -o "$tarball" 2>/dev/null; then
         rm -f "$tarball"
         return 1
     fi
@@ -4464,7 +4465,7 @@ PORTAL_FETCH_ALL_VERIFY_FAILED=0
 
 portal_fetch_py() {
     local dir="$1"
-    local repo="${PRODUCT_REPO}"
+    local repo="${PRODUCT_REPO:-${AWG_REPO:-}}"
     local name base mode why m
     PORTAL_FETCH_ERR=""
     PORTAL_FETCH_FILES_ERR=""
@@ -6146,6 +6147,7 @@ EOF
 #    注意 blob sha 与「文件 sha1」不同，必须带 blob 头才算得对。
 awg_fetch_ctl() {
     local out="$1"
+    local repo="${PRODUCT_REPO:-${AWG_REPO:-}}"
     local ref expected blob tmp="" staged=""
     if [[ -z "$out" || -L "$out" || -L "$(dirname "$out")" ]]; then
         log_err "awgctl.sh 目标路径无效或为符号链接，已拒绝写入: ${out}"
@@ -6154,7 +6156,7 @@ awg_fetch_ctl() {
     trap 'trap - RETURN; [[ -n "${tmp:-}" ]] && rm -f -- "$tmp"; [[ -n "${staged:-}" ]] && rm -f -- "$staged"' RETURN
 
     # 只解析一次，三个源都读同一快照；解析失败就放弃，绝不回退到浮动 main。
-    ref="$(curl -fsSL --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${PRODUCT_REPO}/commits/main" 2>/dev/null |
+    ref="$(curl -fsSL --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${repo}/commits/main" 2>/dev/null |
         python3 -I -c 'import json,re,sys
 obj=json.load(sys.stdin)
 s=obj.get("sha","") if isinstance(obj, dict) else ""
@@ -6166,7 +6168,7 @@ assert isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s); print(s)' 2>/dev/
 
     # 预期 blob 身份：走 contents API 的 JSON（只回一个 sha，不用下载内容）。
     expected="$(curl -fsSL --max-time 15 --max-filesize 2097152 -H "Accept: application/vnd.github+json" \
-        "https://api.github.com/repos/${PRODUCT_REPO}/contents/awgctl.sh?ref=${ref}" 2>/dev/null |
+        "https://api.github.com/repos/${repo}/contents/awgctl.sh?ref=${ref}" 2>/dev/null |
         python3 -I -c 'import json,re,sys
 obj=json.load(sys.stdin)
 s=obj.get("sha","") if isinstance(obj, dict) else ""
@@ -6178,9 +6180,9 @@ assert isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s); print(s)' 2>/dev/
 
     tmp="$(umask 077; mktemp)" || return 1
     local -a sources=(
-        "https://api.github.com/repos/${PRODUCT_REPO}/contents/awgctl.sh?ref=${ref}"
-        "https://cdn.jsdelivr.net/gh/${PRODUCT_REPO}@${ref}/awgctl.sh"
-        "https://raw.githubusercontent.com/${PRODUCT_REPO}/${ref}/awgctl.sh"
+        "https://api.github.com/repos/${repo}/contents/awgctl.sh?ref=${ref}"
+        "https://cdn.jsdelivr.net/gh/${repo}@${ref}/awgctl.sh"
+        "https://raw.githubusercontent.com/${repo}/${ref}/awgctl.sh"
     )
     local url got
     for url in "${sources[@]}"; do
