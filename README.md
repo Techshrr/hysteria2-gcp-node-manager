@@ -1,5 +1,7 @@
 # Hysteria 2 一键部署与管理脚本
 
+> **独立研发状态（2026-12-02）**：本仓库以 `yys9253462-gif/hysteria2-installer` 为基线创建，正在开发独立的 GCP 优化版。原版 594 个文件保持不变；新增 GCP 模块尚未接入安装器、门户、自动更新或流量停用流程。**不要在生产节点安装或升级本仓库版本。** 下方安装命令仍指向上游仓库，只用于说明原版安装方式，不代表本仓库已有独立安装包。
+
 [![GitHub License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu%20%7C%20CentOS-success.svg)](#)
 [![Hysteria Version](https://img.shields.io/badge/Hysteria-v2.x-orange.svg)](https://v2.hysteria.network/)

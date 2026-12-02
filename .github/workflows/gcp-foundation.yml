@@ -44,6 +44,20 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 -m unittest discover -s tests -p 'test_gcp_*.py' -v
 
+      - name: Build real unsigned release bundle from this immutable checkout
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          from gcp_node.release import PRODUCT_VERSION
+          from gcp_node.release_build import build_from_commit
+          commit = subprocess.run(['git', 'rev-parse', 'HEAD'], check=True, text=True,
+                                  stdout=subprocess.PIPE).stdout.strip()
+          manifest, archive = build_from_commit('.', commit, PRODUCT_VERSION)
+          print(f'Unsigned bundle build verified: commit={commit}; manifest={len(manifest)} bytes; archive={len(archive)} bytes')
+          PY
+
       - name: Read-only Linux sysfs sampling smoke
         env:
           PYTHONDONTWRITEBYTECODE: "1"
