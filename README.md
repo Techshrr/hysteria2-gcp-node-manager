@@ -57,6 +57,7 @@ HY2_CERT_TYPE=3 HY2_DOMAIN=hy2.example.com HY2_EMAIL=me@example.com bash install
 | `HY2_LOG_LEVEL` | Hysteria 日志级别：`debug` / `info`（默认）/ `warn` / `error` |
 | `HY2_ALLOW_CUSTOM_CORE_REPLACE` | `1` 允许用官方核心覆盖当前的定制核心（默认拒绝，避免丢掉定制补丁） |
 | `HY2_NODE_MODE` | 只接受留空或 `2`（商城版）；单机私密模式已移除 |
+| `HY2_PRODUCT_BUNDLE_ONLY` | 内部安全开关，由独立签名发布器自动设置为 `1`；用户不得手工设置。启用后门户或 AWG 控制脚本缺失会直接失败，不回退到网络源码 |
 
 ### 用域名申请证书
 
