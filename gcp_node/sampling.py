@@ -1,0 +1,121 @@
+"""Read-only Linux TX sampling and conservative cycle transitions.
+
+No route changes, classification, service control or implicit baseline creation.
+A collector failure must be latched by the caller before further enforcement.
+"""
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+import re
+import time
+
+from .accounting import CycleLedger, _bytes
+
+PACIFIC = ZoneInfo('America/Los_Angeles')
+_IFACE = re.compile(r'[A-Za-z0-9_.-]{1,15}\Z')
+_BOOT = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z')
+
+
+def cycle_key(timestamp):
+    _bytes(timestamp, 'timestamp')
+    return datetime.fromtimestamp(timestamp, timezone.utc).astimezone(PACIFIC).strftime('%Y-%m')
+
+
+@dataclass(frozen=True)
+class Sample:
+    timestamp: int
+    boot_id: str
+    interfaces: tuple  # sorted (name, ifindex, tx_bytes) tuples
+
+    def __post_init__(self):
+        cycle_key(self.timestamp)
+        if not isinstance(self.boot_id, str) or not _BOOT.fullmatch(self.boot_id):
+            raise ValueError('invalid boot identity')
+        if type(self.interfaces) is not tuple or not self.interfaces:
+            raise ValueError('interfaces must be a nonempty tuple')
+        names = []
+        for row in self.interfaces:
+            if type(row) is not tuple or len(row) != 3:
+                raise ValueError('invalid interface row')
+            name, index, tx = row
+            if not isinstance(name, str) or not _IFACE.fullmatch(name) or name in ('.', '..', 'lo'):
+                raise ValueError('invalid interface name')
+            if _bytes(index, 'ifindex') == 0:
+                raise ValueError('ifindex must be positive')
+            _bytes(tx, 'tx_bytes')
+            names.append(name)
+        if names != sorted(set(names)):
+            raise ValueError('interfaces must be unique and sorted')
+
+    @property
+    def identity(self):
+        return tuple((name, index) for name, index, _ in self.interfaces)
+
+
+def _number(path):
+    value = path.read_text(encoding='ascii').strip()
+    if not re.fullmatch(r'[0-9]+', value):
+        raise ValueError('invalid counter')
+    return int(value)
+
+
+def read_sample(names, *, sys_net=Path('/sys/class/net'), boot_file=Path('/proc/sys/kernel/random/boot_id'), clock=time.time):
+    """Explicit interface allowlist; fail on unstable identity or missing data."""
+    if not isinstance(names, (list, tuple)) or not names:
+        raise ValueError('configure at least one egress interface')
+    if any(not isinstance(n, str) or not _IFACE.fullmatch(n) or n in ('.', '..', 'lo') for n in names):
+        raise ValueError('invalid interface name')
+    if len(set(names)) != len(names):
+        raise ValueError('duplicate interface')
+    boot = boot_file.read_text(encoding='ascii').strip()
+    rows = []
+    for name in sorted(names):
+        root = sys_net / name
+        index = _number(root / 'ifindex')
+        tx = _number(root / 'statistics' / 'tx_bytes')
+        if index != _number(root / 'ifindex'):
+            raise RuntimeError('interface changed during sample')
+        rows.append((name, index, tx))
+    if boot != boot_file.read_text(encoding='ascii').strip():
+        raise RuntimeError('boot changed during sample')
+    return Sample(int(clock()), boot, tuple(rows))
+
+
+@dataclass(frozen=True)
+class CycleState:
+    sample: Sample
+    ledger: CycleLedger
+
+    def __post_init__(self):
+        if not isinstance(self.sample, Sample) or not isinstance(self.ledger, CycleLedger):
+            raise ValueError('invalid cycle state')
+
+    @property
+    def cycle(self):
+        return cycle_key(self.sample.timestamp)
+
+    def failed(self):
+        return replace(self, ledger=self.ledger.mark_uncertain())
+
+    def advance(self, current):
+        """Advance once; ambiguity latches uncertainty, never reduces protection.
+
+        A delta spanning a month boundary is assigned to the new cycle in full.
+        Reboot or interface replacement loses continuity and requires review.
+        """
+        if not isinstance(current, Sample):
+            raise ValueError('invalid sample')
+        previous = self.sample
+        if current.timestamp < previous.timestamp:
+            return self.failed()
+        if current.timestamp == previous.timestamp:
+            return self if current == previous else self.failed()
+        next_cycle = cycle_key(current.timestamp)
+        ledger = self.ledger if next_cycle == self.cycle else CycleLedger(uncertain=self.ledger.uncertain)
+        if current.boot_id != previous.boot_id or current.identity != previous.identity:
+            return CycleState(current, ledger.mark_uncertain())
+        deltas = [new[2] - old[2] for old, new in zip(previous.interfaces, current.interfaces)]
+        if any(delta < 0 for delta in deltas):
+            return CycleState(current, ledger.mark_uncertain().observe(sum(max(0, d) for d in deltas)))
+        return CycleState(current, ledger.observe(sum(deltas)))
