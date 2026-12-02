@@ -14730,15 +14730,16 @@ if __name__ == '__main__':
                     return self.reply_json(200, {'ok': True, 'reality_online': outcome})
 
                 if target == 'portal':
+                    ref = form.get('ref', ['main'])[0]
+                    if ref != 'main' and not re.fullmatch(r'[0-9a-f]{40}', ref):
+                        return self.reply_json(400, {'ok': False, 'error': '更新版本标识不合法（仅支持 main 或 40 位提交哈希）'})
+                    # Validate request input before touching installation paths.
                     # Legacy six-file self-update cannot safely update an independent GCP bundle.
                     # Keep official core upgrades separate; do not fetch or write any product file.
                     if any(os.path.lexists(PORTAL_SELF.parent / name)
                            for name in ('gcp_node', 'gcp-node-manager.json')):
                         return self.reply_json(409, {'ok': False, 'error':
                             '独立 GCP 安装需要完整签名发布包；旧版在线门户更新已禁用。'})
-                    ref = form.get('ref', ['main'])[0]
-                    if ref != 'main' and not re.fullmatch(r'[0-9a-f]{40}', ref):
-                        return self.reply_json(400, {'ok': False, 'error': '更新版本标识不合法（仅支持 main 或 40 位提交哈希）'})
                     try:
                         update_lock_fd = portal_update_process_lock(PORTAL_SELF.parent)
                     except BlockingIOError:
