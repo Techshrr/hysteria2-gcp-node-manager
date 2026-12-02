@@ -22,7 +22,7 @@ REQUIRED = frozenset({
     'panel-join.py', 'fix_cert_chain.sh', 'alpine2debian.sh', 'reinstall-debian13.sh',
     'usage-meter-core-20261007-v1.py', 'usage-meter-readers-20261007-v1.py',
     'usage-meter-runtime-20261007-v1.py', 'usage-meter-xray-config-20261007-v1.py',
-    'gcp_node/__init__.py', 'gcp_node/accounting.py', 'gcp_node/release.py',
+    'gcp_node/__init__.py', 'gcp_node/accounting.py', 'gcp_node/runtime.py', 'gcp_node/release.py',
     'gcp_node/sampling.py', 'gcp_node/state_store.py', 'gcp_node/release_bundle.py',
     'gcp_node/discovery.py', 'gcp_node/compute_api.py', 'gcp_node/reconcile.py', 'gcp_node/signature.py',
     'gcp_node/release_build.py', 'gcp_node/release_stage.py', 'gcp_node/release_install.py',

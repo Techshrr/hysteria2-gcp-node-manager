@@ -1,0 +1,156 @@
+from pathlib import Path
+import tempfile
+import unittest
+
+from gcp_node.accounting import CycleLedger
+from gcp_node.compute_api import NetworkTierStatus
+from gcp_node.discovery import ComputeIdentity
+from gcp_node.sampling import Sample
+from gcp_node.runtime import (
+    build_config, default_config, ensure_private_directory, initialize_state,
+    load_config, poll_once, quota_status, read_status, reset_state, save_config,
+)
+
+BOOT = '01234567-0123-0123-0123-0123456789ab'
+IDENTITY = ComputeIdentity('test-project', '123', '12345678', 'us-west1-b',
+                           'us-west1', 'e2-micro', 'node-one')
+TIER = NetworkTierStatus(123, 'test-project', 'us-west1-b', 'node-one',
+                         '12345678', ('STANDARD',), 'verified')
+
+
+def sample(tx, timestamp=1000):
+    return Sample(timestamp, BOOT, (('ens4', 2, tx),))
+
+
+def make_config(limit=100, enabled=True):
+    return build_config(IDENTITY, TIER, ['ens4'], limit_bytes=limit, enabled=enabled)
+
+
+class GcpRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.config_dir = self.root / 'config'
+        self.config_dir.mkdir(mode=0o700)
+        self.state_dir = self.root / 'state'
+        ensure_private_directory(self.state_dir)
+        self.config_path = self.config_dir / 'gcp.json'
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_build_config_requires_verified_standard_tier(self):
+        premium = NetworkTierStatus(123, 'test-project', 'us-west1-b', 'node-one',
+                                    '12345678', ('PREMIUM',), 'verified')
+        mixed = NetworkTierStatus(123, 'test-project', 'us-west1-b', 'node-one',
+                                  '12345678', ('PREMIUM', 'STANDARD'), 'mixed')
+        for tier in (premium, mixed):
+            with self.subTest(tier=tier):
+                config = build_config(IDENTITY, tier, ['ens4'], limit_bytes=100)
+                self.assertFalse(config['enabled'])
+                with self.assertRaises(ValueError):
+                    build_config(IDENTITY, tier, ['ens4'], limit_bytes=100, enabled=True)
+        with self.assertRaises(ValueError):
+            build_config(IDENTITY, TIER, ['ens4'], limit_bytes=100, enabled=True)
+
+    def test_config_roundtrip_and_private_permissions(self):
+        config = make_config(enabled=False)
+        save_config(self.config_path, config)
+        self.assertEqual(load_config(self.config_path), config)
+        self.assertEqual(self.config_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(default_config()['limit_bytes'], 195 * 1024 ** 3)
+
+    def test_config_rejects_symlink_duplicate_fields_and_unsafe_directory(self):
+        config = make_config(enabled=False)
+        save_config(self.config_path, config)
+        target = self.root / 'target'
+        target.write_text('untouched')
+        self.config_path.unlink()
+        self.config_path.symlink_to(target)
+        with self.assertRaises(OSError):
+            load_config(self.config_path)
+        self.config_path.unlink()
+        self.config_path.write_text('{"schema":1,"schema":1}')
+        self.config_path.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            load_config(self.config_path)
+        self.config_path.unlink()
+        self.config_dir.chmod(0o755)
+        with self.assertRaises(ValueError):
+            save_config(self.config_path, config)
+
+    def test_initialize_baseline_and_poll_trip(self):
+        config = make_config(limit=10)
+        save_config(self.config_path, config)
+        baseline = initialize_state(config, self.state_dir, sample_reader=lambda names: sample(100))
+        self.assertEqual(baseline.ledger, CycleLedger())
+        self.assertEqual(read_status(self.config_path, self.state_dir)['status'], 'monitoring')
+        trips = []
+        state = poll_once(self.config_path, self.state_dir, trips.append,
+                          sample_reader=lambda names: sample(110, 1001))
+        self.assertEqual(state.ledger.raw_tx, 10)
+        self.assertEqual(trips, [True])
+        status = read_status(self.config_path, self.state_dir)
+        self.assertEqual(status['used_bytes'], 10)
+        self.assertEqual(status['remaining_bytes'], 0)
+
+    def test_collector_error_latches_uncertainty_and_trips(self):
+        config = make_config()
+        save_config(self.config_path, config)
+        initialize_state(config, self.state_dir, sample_reader=lambda names: sample(100))
+        trips = []
+        state = poll_once(self.config_path, self.state_dir, trips.append,
+                          sample_reader=lambda names: (_ for _ in ()).throw(OSError('sysfs failed')))
+        self.assertTrue(state.ledger.uncertain)
+        self.assertEqual(trips, [True])
+
+    def test_identity_mismatch_latches_uncertainty(self):
+        config = make_config()
+        save_config(self.config_path, config)
+        initialize_state(config, self.state_dir, sample_reader=lambda names: sample(100))
+        other = ComputeIdentity('other-project', '123', '12345678', 'us-west1-b',
+                                'us-west1', 'e2-micro', 'node-one')
+        trips = []
+        state = poll_once(self.config_path, self.state_dir, trips.append,
+                          sample_reader=lambda names: sample(110, 1001),
+                          identity_reader=lambda: other)
+        self.assertTrue(state.ledger.uncertain)
+        self.assertEqual(trips, [True])
+
+    def test_missing_baseline_fails_closed_without_zero_initialization(self):
+        config = make_config()
+        save_config(self.config_path, config)
+        trips = []
+        with self.assertRaises(FileNotFoundError):
+            poll_once(self.config_path, self.state_dir, trips.append,
+                      sample_reader=lambda names: sample(100))
+        self.assertEqual(trips, [True])
+        self.assertFalse((self.state_dir / 'ledger.json').exists())
+
+    def test_duplicate_baseline_is_not_silently_reset(self):
+        config = make_config()
+        initialize_state(config, self.state_dir, sample_reader=lambda names: sample(100))
+        with self.assertRaises(FileExistsError):
+            initialize_state(config, self.state_dir, sample_reader=lambda names: sample(200))
+
+    def test_missing_state_is_not_reported_as_zero_usage(self):
+        config = make_config()
+        save_config(self.config_path, config)
+        status = read_status(self.config_path, self.state_dir)
+        self.assertEqual(status['status'], 'baseline_required')
+        self.assertIsNone(status['used_bytes'])
+        self.assertTrue(status['tripped'])
+
+    def test_manual_reset_requires_explicit_confirmation(self):
+        config = make_config()
+        state = initialize_state(config, self.state_dir, sample_reader=lambda names: sample(100))
+        with self.assertRaises(PermissionError):
+            reset_state(config, self.state_dir, sample_reader=lambda names: sample(200))
+        reset = reset_state(config, self.state_dir, confirmed=True,
+                            sample_reader=lambda names: sample(200, 1001))
+        self.assertEqual(reset.ledger, CycleLedger())
+        self.assertEqual(reset.sample.tx_bytes if hasattr(reset.sample, 'tx_bytes') else reset.sample.interfaces[0][2], 200)
+
+
+if __name__ == '__main__':
+    unittest.main()
