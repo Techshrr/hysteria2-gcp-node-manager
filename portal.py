@@ -5920,7 +5920,7 @@ def legacy_used_bytes(data, uid):
 
 
 TRAFFIC_SUSPEND_UNIT_RE = re.compile(r'^[a-z0-9][a-z0-9@._-]{0,127}$')
-TRAFFIC_SUSPEND_REASONS = ('controller', 'local_quota')
+TRAFFIC_SUSPEND_REASONS = ('controller', 'local_quota', 'gcp_quota')
 
 # 节点总流量限额与自动硬熔断（防云服务器超量计费）常量与纯函数引擎。
 NODE_TRAFFIC_QUOTA_MODES = ('iface_tx', 'users_total', 'iface_both')
@@ -6229,7 +6229,7 @@ def suspend_state(data):
         deduped_reasons = []
         if isinstance(raw_reasons, list):
             for r in raw_reasons:
-                if r in ('controller', 'local_quota') and r not in deduped_reasons:
+                if r in TRAFFIC_SUSPEND_REASONS and r not in deduped_reasons:
                     deduped_reasons.append(r)
         if deduped_reasons:
             clean['reasons'] = deduped_reasons
@@ -10742,6 +10742,32 @@ def persist_interrupted_core_job(portal_path, data):
 
 def serve(path):
     portal_path = Path(path)
+    GCP_QUOTA_CONFIG_PATH = portal_path.parent / 'gcp-node-manager.json'
+    GCP_QUOTA_STATE_DIR = portal_path.parent / 'gcp-node-manager-state'
+    try:
+        from gcp_node.accounting import GIB as _GCP_GIB
+        from gcp_node.compute_api import read_network_tier as _gcp_read_network_tier
+        from gcp_node.discovery import discover as _gcp_discover
+        from gcp_node.runtime import (
+            build_config as _gcp_build_config,
+            default_config as _gcp_default_config,
+            ensure_private_directory as _gcp_ensure_private_directory,
+            identity_matches as _gcp_identity_matches,
+            initialize_state as _gcp_initialize_state,
+            load_config as _gcp_load_config,
+            poll_once as _gcp_poll_once,
+            quota_status as _gcp_quota_status,
+            read_status as _gcp_read_status,
+            reset_state as _gcp_reset_state,
+            save_config as _gcp_save_config,
+            validate_config as _gcp_validate_config,
+        )
+        from gcp_node.state_store import StateStore as _GCPStateStore
+        _GCP_RUNTIME_AVAILABLE = True
+        _GCP_RUNTIME_IMPORT_ERROR = ''
+    except Exception as _gcp_import_exc:
+        _GCP_RUNTIME_AVAILABLE = False
+        _GCP_RUNTIME_IMPORT_ERROR = type(_gcp_import_exc).__name__
     if portal_path.is_symlink():
         raise OSError('portal.json 不允许为符号链接')
     if portal_path.lstat().st_size > 8 * 1024 * 1024:
@@ -11147,7 +11173,7 @@ def serve(path):
     _suspend_call_ctx = {'reason': 'controller'}
 
     def set_traffic_suspension(suspend, reason='controller'):
-        use_reason = reason if reason in ('controller', 'local_quota') else 'controller'
+        use_reason = reason if reason in TRAFFIC_SUSPEND_REASONS else 'controller'
         with traffic_suspend_lock:
             prev_reason = _suspend_call_ctx['reason']
             _suspend_call_ctx['reason'] = use_reason
@@ -11161,7 +11187,7 @@ def serve(path):
             _reason = _suspend_call_ctx['reason']
         except NameError:
             _reason = 'controller'
-        if _reason not in ('controller', 'local_quota'):
+        if _reason not in TRAFFIC_SUSPEND_REASONS:
             _reason = 'controller'
         with data_lock:
             # 状态被写成 7 / 字符串时 `dict(...)` 抛异常，超额停用直接 500，
@@ -11172,7 +11198,7 @@ def serve(path):
             _cur_reasons = []
             if isinstance(_raw_reasons, list):
                 for _r in _raw_reasons:
-                    if _r in ('controller', 'local_quota') and _r not in _cur_reasons:
+                    if _r in TRAFFIC_SUSPEND_REASONS and _r not in _cur_reasons:
                         _cur_reasons.append(_r)
             if not _cur_reasons:
                 _cur_reasons = ['controller']
@@ -11282,6 +11308,45 @@ def serve(path):
                     pass
             raise
         return new_state, results
+
+    _gcp_identity_cache = {'at': 0.0, 'value': None}
+
+    def _gcp_worker_identity():
+        if not _GCP_RUNTIME_AVAILABLE:
+            raise RuntimeError('GCP runtime unavailable')
+        mono = time.monotonic()
+        identity = _gcp_identity_cache['value']
+        if identity is None or not (0 <= mono - _gcp_identity_cache['at'] < 60):
+            identity = _gcp_discover()
+            _gcp_identity_cache['at'] = mono
+            _gcp_identity_cache['value'] = identity
+        if identity is None:
+            raise RuntimeError('Compute Engine identity unavailable')
+        config = _gcp_load_config(GCP_QUOTA_CONFIG_PATH)
+        checked = config['tier_checked_at']
+        wall = int(time.time())
+        if checked <= 0 or wall < checked or wall - checked >= 21600:
+            tier = _gcp_read_network_tier(identity)
+            if tier.status != 'verified' or tier.tiers != ('STANDARD',):
+                raise RuntimeError('Compute Engine Standard Tier verification failed')
+            refreshed = dict(config)
+            refreshed['tier_checked_at'] = tier.checked_at
+            _gcp_save_config(GCP_QUOTA_CONFIG_PATH, refreshed)
+        return identity
+
+    def _gcp_apply_suspension(tripped):
+        with data_lock:
+            current = suspend_state(data)
+            reasons = suspend_reasons(current)
+        active = 'gcp_quota' in reasons
+        if tripped and not active:
+            set_traffic_suspension(True, reason='gcp_quota')
+        elif not tripped and active:
+            set_traffic_suspension(False, reason='gcp_quota')
+        elif tripped and active:
+            revived = [unit for unit in TRAFFIC_SUSPEND_UNITS if _unit_active(unit)]
+            if revived:
+                set_traffic_suspension(True, reason='gcp_quota')
 
     # 计量每 5 秒对每个来源采样一次。若每次都整份落盘（portal.json 含整页 HTML，
     # 几百 KB 起步），一天要写好几 GB，且写盘期间一直占着 /auth 也要的 data_lock。
@@ -11431,7 +11496,28 @@ def serve(path):
                 print('[quota] 节点总流量限额守护线程捕获异常继续下一轮: ' + type(exc).__name__, file=sys.stderr)
             time.sleep(5)
 
-        # 每个来源使用实际采样间隔计算速率，不能把 5 秒增量除以固定 3 秒。
+    def gcp_traffic_quota_worker():
+        """独立 5 秒守护：配置存在即执行；状态损坏、采样失败或身份变化一律熔断。"""
+        while True:
+            try:
+                if os.path.lexists(GCP_QUOTA_CONFIG_PATH):
+                    if not _GCP_RUNTIME_AVAILABLE:
+                        raise RuntimeError('GCP runtime import failed: ' + _GCP_RUNTIME_IMPORT_ERROR)
+                    _gcp_poll_once(
+                        GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR, _gcp_apply_suspension,
+                        identity_reader=_gcp_worker_identity)
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except Exception as exc:
+                if os.path.lexists(GCP_QUOTA_CONFIG_PATH):
+                    try:
+                        _gcp_apply_suspension(True)
+                    except Exception:
+                        pass
+                    print('[gcp-quota] guard failed closed: ' + type(exc).__name__, file=sys.stderr)
+            time.sleep(5)
+
+    # 每个来源使用实际采样间隔计算速率，不能把 5 秒增量除以固定 3 秒。
     SPEED_WINDOW_SECONDS = 15
 
     def _meter_speed_sample(uid, tx, rx, elapsed, source):
@@ -14504,6 +14590,9 @@ if __name__ == '__main__':
 
             if self.path == prefix + 'outbounds/probe':
                 return self._ob_probe()
+
+            if self.path == prefix + 'gcp-traffic-quota':
+                return self._h_post_gcp_traffic_quota(prefix)
 
             if self.path == prefix + 'node-traffic-quota':
                 return self._h_post_node_traffic_quota(prefix)
@@ -19242,6 +19331,9 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             if subpath == 'traffic-speed':
                 return self._h_get_traffic_speed(subpath)
 
+            if subpath.split('?', 1)[0] == 'gcp-traffic-quota':
+                return self._h_get_gcp_traffic_quota(subpath)
+
             if subpath.split('?', 1)[0] == 'node-traffic-quota':
                 return self._h_get_node_traffic_quota(subpath)
 
@@ -19721,6 +19813,203 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     live_counters=_live_counters, users_map=_users_map)
 
             return self.reply_json(200, _resp_payload)
+
+        def _h_get_gcp_traffic_quota(self, subpath):
+            """Return authenticated GCP guard status; never query billing or metadata on GET."""
+            if not self.is_authenticated():
+                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+            if not _GCP_RUNTIME_AVAILABLE:
+                return self.reply_json(503, {'ok': False, 'error': 'GCP runtime unavailable'})
+            try:
+                if os.path.lexists(GCP_QUOTA_CONFIG_PATH):
+                    status = (_gcp_read_status(GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR)
+                              if _gcp_load_config(GCP_QUOTA_CONFIG_PATH)['enabled']
+                              else _gcp_quota_status(_gcp_load_config(GCP_QUOTA_CONFIG_PATH)))
+                else:
+                    status = _gcp_quota_status(_gcp_default_config())
+                with data_lock:
+                    reasons = suspend_reasons(suspend_state(data))
+                status['suspended'] = 'gcp_quota' in reasons
+                status['available_interfaces'] = node_default_ifaces()
+                status['account_scope'] = 'instance_local_only'
+                status['billing_account_remaining_bytes'] = None
+                status['candidate_exempt_bytes'] = None
+                status['verified_billing_bytes'] = None
+                status['warning'] = '本机原始 TX 保护，不代表账单账户剩余额度；未扣除任何候选免费流量。'
+                return self.reply_json(200, {'ok': True, 'quota': status})
+            except Exception as exc:
+                return self.reply_json(503, {'ok': False, 'error': 'GCP guard status unavailable: ' + type(exc).__name__})
+
+        def _h_post_gcp_traffic_quota(self, prefix):
+            """Configure, verify or explicitly reset the opt-in GCP egress guard."""
+            if not self.is_authenticated():
+                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+            if not _GCP_RUNTIME_AVAILABLE:
+                return self.reply_json(503, {'ok': False, 'error': 'GCP runtime unavailable'})
+            try:
+                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
+                if _cl_vals is not None:
+                    if len(_cl_vals) > 1:
+                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
+                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
+                else:
+                    _raw_cl = self.headers.get('Content-Length', '0')
+                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
+                    _raw_cl = str(_raw_cl)
+                if not isinstance(_raw_cl, str):
+                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
+                _raw_cl = _raw_cl.strip()
+                if not _raw_cl or not _raw_cl.isascii() or not _raw_cl.isdigit() or len(_raw_cl) > 10:
+                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
+                length = int(_raw_cl)
+                if length > 65536:
+                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
+                raw_body = self.rfile.read(length).decode('utf-8', errors='strict') if length else ''
+            except Exception:
+                return self.reply_json(400, {'ok': False, 'error': '读取请求内容失败'})
+
+            ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            if ctype == 'application/json':
+                try:
+                    params = json.loads(raw_body) if raw_body.strip() else {}
+                except ValueError:
+                    return self.reply_json(400, {'ok': False, 'error': 'JSON 格式无效'})
+                if type(params) is not dict:
+                    return self.reply_json(400, {'ok': False, 'error': '请求体必须是 JSON 对象'})
+            else:
+                form = parse_qs(raw_body, keep_blank_values=True)
+                params = {key: (value[0] if value else '') for key, value in form.items()}
+            action = params.get('action')
+            if not isinstance(action, str) or action.strip().lower() not in ('check', 'enable', 'disable', 'reset'):
+                return self.reply_json(400, {'ok': False, 'error': '仅支持 check / enable / disable / reset'})
+            action = action.strip().lower()
+            if hasattr(self, '_extend_deadline'):
+                self._extend_deadline(120)
+
+            def _status_payload():
+                config = (_gcp_load_config(GCP_QUOTA_CONFIG_PATH)
+                          if os.path.lexists(GCP_QUOTA_CONFIG_PATH) else _gcp_default_config())
+                status = (_gcp_read_status(GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR)
+                          if config['enabled'] else _gcp_quota_status(config))
+                with data_lock:
+                    reasons = suspend_reasons(suspend_state(data))
+                status['suspended'] = 'gcp_quota' in reasons
+                status['available_interfaces'] = node_default_ifaces()
+                status['account_scope'] = 'instance_local_only'
+                status['billing_account_remaining_bytes'] = None
+                status['candidate_exempt_bytes'] = None
+                status['verified_billing_bytes'] = None
+                status['warning'] = '本机原始 TX 保护，不代表账单账户剩余额度；未扣除任何候选免费流量。'
+                return status
+
+            try:
+                config = (_gcp_load_config(GCP_QUOTA_CONFIG_PATH)
+                          if os.path.lexists(GCP_QUOTA_CONFIG_PATH) else _gcp_default_config())
+
+                if action == 'check':
+                    identity = _gcp_discover()
+                    if identity is None:
+                        return self.reply_json(400, {'ok': False, 'error': '当前主机不是已识别的 Compute Engine 实例'})
+                    tier = _gcp_read_network_tier(identity)
+                    candidate = _gcp_build_config(
+                        identity, tier, config['interfaces'],
+                        limit_bytes=config['limit_bytes'], enabled=False)
+                    if config['enabled']:
+                        if (not _gcp_identity_matches(identity, config['identity'])
+                                or candidate['network_tier'] != 'STANDARD'):
+                            _gcp_apply_suspension(True)
+                            return self.reply_json(409, {'ok': False,
+                                'error': '实例身份或 Standard Tier 验证发生变化；保护已熔断，请检查配置'})
+                        candidate['enabled'] = True
+                        _gcp_validate_config(candidate)
+                    _gcp_save_config(GCP_QUOTA_CONFIG_PATH, candidate)
+                    return self.reply_json(200, {'ok': True, 'quota': _status_payload(),
+                                                  'message': 'GCP 实例身份与网络等级检查完成'})
+
+                if action == 'enable':
+                    if config['network_tier'] != 'STANDARD' or config['identity'] is None:
+                        return self.reply_json(409, {'ok': False, 'error': '请先检查并确认 STANDARD 网络等级'})
+                    identity = _gcp_discover()
+                    if not _gcp_identity_matches(identity, config['identity']):
+                        _gcp_apply_suspension(True)
+                        return self.reply_json(409, {'ok': False, 'error': '当前实例身份与已验证身份不一致'})
+                    raw_interfaces = params.get('interfaces', '')
+                    if isinstance(raw_interfaces, list):
+                        interfaces = raw_interfaces
+                    elif isinstance(raw_interfaces, str):
+                        interfaces = [name.strip() for name in raw_interfaces.split(',') if name.strip()]
+                    else:
+                        return self.reply_json(400, {'ok': False, 'error': '接口列表格式不合法'})
+                    available = set(node_default_ifaces())
+                    if not interfaces or len(interfaces) > 8 or len(set(interfaces)) != len(interfaces):
+                        return self.reply_json(400, {'ok': False, 'error': '必须选择 1 至 8 个不重复的物理出口接口'})
+                    if not set(interfaces).issubset(available):
+                        return self.reply_json(400, {'ok': False, 'error': '只能选择当前默认路由识别到的物理出口接口'})
+                    raw_limit = params.get('limit_gib', str(config['limit_bytes'] // _GCP_GIB))
+                    if isinstance(raw_limit, bool):
+                        return self.reply_json(400, {'ok': False, 'error': '限额必须为 1 至 1024 的整数 GiB'})
+                    raw_limit = str(raw_limit).strip()
+                    if not raw_limit.isascii() or not raw_limit.isdigit() or not 1 <= int(raw_limit) <= 1024:
+                        return self.reply_json(400, {'ok': False, 'error': '限额必须为 1 至 1024 的整数 GiB'})
+                    candidate = dict(config)
+                    candidate.update({'enabled': True, 'interfaces': sorted(interfaces),
+                                      'limit_bytes': int(raw_limit) * _GCP_GIB})
+                    _gcp_validate_config(candidate)
+                    _gcp_ensure_private_directory(GCP_QUOTA_STATE_DIR)
+                    ledger_path = GCP_QUOTA_STATE_DIR / 'ledger.json'
+                    if os.path.lexists(ledger_path):
+                        store = _GCPStateStore(GCP_QUOTA_STATE_DIR)
+                        with store.locked():
+                            old_state = store.load()
+                        old_names = [row[0] for row in old_state.sample.interfaces]
+                        if old_names != candidate['interfaces']:
+                            return self.reply_json(409, {'ok': False,
+                                'error': '已存在的账本使用不同接口；必须先显式重置，不能自动建立新基线'})
+                    else:
+                        _gcp_initialize_state(candidate, GCP_QUOTA_STATE_DIR)
+                    _gcp_save_config(GCP_QUOTA_CONFIG_PATH, candidate)
+                    status = _status_payload()
+                    _gcp_apply_suspension(bool(status.get('tripped')))
+                    return self.reply_json(200, {'ok': True, 'quota': _status_payload(),
+                                                  'message': 'GCP 本机原始 TX 保护已启用'})
+
+                if action == 'disable':
+                    if not config['enabled']:
+                        return self.reply_json(200, {'ok': True, 'quota': _status_payload(), 'message': '保护已关闭'})
+                    status = _status_payload()
+                    if status.get('tripped') or status.get('suspended'):
+                        return self.reply_json(409, {'ok': False,
+                            'error': '保护已熔断或状态不确定；不能通过关闭功能解除停服，请先检查并显式重置'})
+                    candidate = dict(config)
+                    candidate['enabled'] = False
+                    _gcp_save_config(GCP_QUOTA_CONFIG_PATH, candidate)
+                    return self.reply_json(200, {'ok': True, 'quota': _status_payload(), 'message': 'GCP 保护已关闭'})
+
+                if not config['enabled'] or config['network_tier'] != 'STANDARD':
+                    return self.reply_json(409, {'ok': False, 'error': '只有已启用且 Standard Tier 已验证的配置可以重置'})
+                confirmed = params.get('confirm_reset')
+                if confirmed not in (True, 'true', 'yes', 'RESET_GCP_USAGE'):
+                    return self.reply_json(400, {'ok': False, 'error': '缺少明确的流量账本重置确认'})
+                identity = _gcp_discover()
+                if not _gcp_identity_matches(identity, config['identity']):
+                    _gcp_apply_suspension(True)
+                    return self.reply_json(409, {'ok': False, 'error': '实例身份不一致，拒绝重置账本'})
+                tier = _gcp_read_network_tier(identity)
+                if tier.status != 'verified' or tier.tiers != ('STANDARD',):
+                    _gcp_apply_suspension(True)
+                    return self.reply_json(409, {'ok': False, 'error': 'Standard Tier 复核失败，拒绝重置账本'})
+                refreshed = dict(config)
+                refreshed['tier_checked_at'] = tier.checked_at
+                _gcp_save_config(GCP_QUOTA_CONFIG_PATH, refreshed)
+                _gcp_reset_state(refreshed, GCP_QUOTA_STATE_DIR, confirmed=True)
+                _gcp_apply_suspension(False)
+                return self.reply_json(200, {'ok': True, 'quota': _status_payload(),
+                                              'message': '本机原始 TX 账本已显式重置；其他停用原因不受影响'})
+            except PermissionError:
+                return self.reply_json(403, {'ok': False,
+                    'error': 'Compute Engine 只读 API 权限不足；需要 compute.readonly OAuth scope 与 compute.instances.get IAM 权限'})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False, 'error': 'GCP guard operation failed: ' + type(exc).__name__})
 
         def _h_get_node_traffic_quota(self, subpath):
             """GET <prefix>node-traffic-quota：返回节点总流量限额实时配置、用量与熔断状态（仅网页会话可访问）。"""
@@ -21186,7 +21475,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 and not any(_c.isspace() or ord(_c) < 32 for _c in _u.strip())
             ]
             _raw_reasons = _susp.get('reasons') if isinstance(_susp, dict) else None
-            if isinstance(_raw_reasons, list) and 'local_quota' in _raw_reasons:
+            if isinstance(_raw_reasons, list) and any(_r in ('local_quota', 'gcp_quota') for _r in _raw_reasons):
                 try:
                     for _tu in TRAFFIC_SUSPEND_UNITS:
                         if _tu not in _units and _unit_active(_tu):
@@ -21215,6 +21504,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
     threading.Thread(target=expiry_access_worker,name="portal-expiry-enforcer",daemon=True).start()
     threading.Thread(target=reality_iplimit_worker,name="portal-reality-iplimit",daemon=True).start()
     threading.Thread(target=node_traffic_quota_worker,name="portal-node-quota-enforcer",daemon=True).start()
+    threading.Thread(target=gcp_traffic_quota_worker,name="portal-gcp-quota-enforcer",daemon=True).start()
 
     # systemd 停止 / 重启 / 关机时先把内存里的计量落盘（2026-11-04 修）：计量每 60 秒
     # 才写一次，旧实现收到 SIGTERM 直接退出，最多丢一分钟流量；关机时 Hy2 / Xray
