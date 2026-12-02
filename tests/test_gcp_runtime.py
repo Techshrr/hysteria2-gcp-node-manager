@@ -50,8 +50,12 @@ class GcpRuntimeTests(unittest.TestCase):
                 self.assertFalse(config['enabled'])
                 with self.assertRaises(ValueError):
                     build_config(IDENTITY, tier, ['ens4'], limit_bytes=100, enabled=True)
+        valid = build_config(IDENTITY, TIER, ['ens4'], limit_bytes=100, enabled=True)
+        self.assertTrue(valid['enabled'])
+        wrong_identity = NetworkTierStatus(123, 'other-project', 'us-west1-b', 'node-one',
+                                           '12345678', ('STANDARD',), 'verified')
         with self.assertRaises(ValueError):
-            build_config(IDENTITY, TIER, ['ens4'], limit_bytes=100, enabled=True)
+            build_config(IDENTITY, wrong_identity, ['ens4'], limit_bytes=100, enabled=True)
 
     def test_config_roundtrip_and_private_permissions(self):
         config = make_config(enabled=False)
