@@ -159,6 +159,15 @@ class RuntimeWorkersCountersAndGostConfigGuardsTests(unittest.TestCase):
             self.assertIn(host, bypass['matchers'])
         self.assertIn('169.254.0.0/16', bypass['matchers'])
         self.assertIn('fc00::/7', bypass['matchers'])
+        # GOST runs as root: domain bypass alone cannot stop arbitrary DNS rebinding.
+        # Require systemd's cgroup IP filter in both writers to cover resolved IPs.
+        installer = (ROOT / 'install.sh').read_text(encoding='utf-8')
+        unit_start = installer.index('Description=GOST Proxy Service')
+        unit_end = installer.index('WantedBy=multi-user.target', unit_start)
+        installer_unit = installer[unit_start:unit_end]
+        self.assertIn('IPAddressDeny=169.254.0.0/16 fc00::/7', installer_unit)
+        self.assertIn("'IPAddressDeny=169.254.0.0/16 fc00::/7\\n'", PORTAL_SRC)
+        self.assertIn('IPAddressDeny=169.254.0.0/16 fc00::/7', portal.GOST_UNIT_CONTENT)
         self.assertEqual(services[0]['handler']['auth'], {'username': '', 'password': ''})
         self.assertEqual(services[1]['handler']['auth'], {'username': 'alice', 'password': 'secret'})
 
