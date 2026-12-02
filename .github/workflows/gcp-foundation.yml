@@ -1,0 +1,49 @@
+name: GCP foundation tests
+
+on:
+  push:
+    branches:
+      - feat/gcp-accounting-foundation
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gcp-foundation-\${{ github.workflow }}-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  isolated-tests:
+    name: GCP accounting and release tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Runtime versions
+        run: |
+          python3 --version
+          git --version
+          openssl version
+
+      - name: Compile independent modules
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 - <<'PY'
+          import ast
+          from pathlib import Path
+          for path in sorted(Path("gcp_node").glob("*.py")):
+              ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+          print("All independent Python modules parse successfully.")
+          PY
+
+      - name: Run focused regression suite
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests -p 'test_gcp_*.py' -v
