@@ -96,6 +96,13 @@ class SamplingTests(unittest.TestCase):
 
 
 class StoreTests(unittest.TestCase):
+    def test_lock_contention_fails_without_waiting(self):
+        with tempfile.TemporaryDirectory() as d:
+            with StateStore(d).locked():
+                with self.assertRaises(BlockingIOError):
+                    with StateStore(d).locked():
+                        self.fail('concurrent lock unexpectedly acquired')
+
     def test_roundtrip_permissions_and_missing(self):
         with tempfile.TemporaryDirectory() as d:
             store = StateStore(d)

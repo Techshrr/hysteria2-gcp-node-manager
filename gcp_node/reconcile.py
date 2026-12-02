@@ -27,11 +27,12 @@ class UsageReport:
     unknown_skus: tuple
     negative_adjustment: bool
     rows: int
+    standard_seen: bool
 
-    def reported_remaining(self, allowance_bytes=200 * GIB):
+    def reported_remaining(self, allowance_bytes=200 * GIB, *, scope_confirmed=False):
         """Informational only; None if classification or corrections are unclear."""
         allowance = _bytes(allowance_bytes, 'allowance_bytes')
-        if self.unknown_skus or self.negative_adjustment or not self.rows:
+        if scope_confirmed is not True or self.unknown_skus or self.negative_adjustment or not self.standard_seen:
             return None
         return max(0, allowance - self.standard_bytes)
 
@@ -68,6 +69,7 @@ def summarize_csv(payload, *, standard_skus, google_service_skus):
     seen = set()
     negative = False
     count = 0
+    standard_seen = False
     for row in reader:
         count += 1
         if count > MAX_ROWS or len(row) != 3:
@@ -83,6 +85,7 @@ def summarize_csv(payload, *, standard_skus, google_service_skus):
         value = Fraction(amount) * _UNITS[unit]
         negative |= value < 0
         if sku in standard:
+            standard_seen = True
             standard_total += max(Fraction(0), value)
         elif sku in google:
             google_total += max(Fraction(0), value)
@@ -91,4 +94,4 @@ def summarize_csv(payload, *, standard_skus, google_service_skus):
     # Conservative rounding: chargeable up, candidate Google service down.
     standard_bytes = -(-standard_total.numerator // standard_total.denominator)
     google_bytes = google_total.numerator // google_total.denominator
-    return UsageReport(standard_bytes, google_bytes, tuple(sorted(unknown)), negative, count)
+    return UsageReport(standard_bytes, google_bytes, tuple(sorted(unknown)), negative, count, standard_seen)

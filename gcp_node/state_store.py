@@ -38,7 +38,7 @@ class StateStore:
         fd = os.open(self.directory / 'ledger.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             self._check_file(fd)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             yield self
         finally:
             os.close(fd)
