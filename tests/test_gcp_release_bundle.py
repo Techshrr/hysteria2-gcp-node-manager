@@ -68,6 +68,11 @@ class ReleaseBundleTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verify(obj, archive)
 
+    def test_file_directory_collision(self):
+        obj, archive, _ = bundle(extra=[('extra', b'a'), ('EXTRA/child', b'b')])
+        with self.assertRaisesRegex(ValueError, 'collision'):
+            verify(obj, archive)
+
     def test_symlink(self):
         obj, archive, _ = bundle(symlink='portal.py')
         with self.assertRaisesRegex(ValueError, 'unsafe archive'):

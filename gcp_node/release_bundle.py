@@ -24,7 +24,8 @@ REQUIRED = frozenset({
     'usage-meter-runtime-20261007-v1.py', 'usage-meter-xray-config-20261007-v1.py',
     'gcp_node/__init__.py', 'gcp_node/accounting.py', 'gcp_node/release.py',
     'gcp_node/sampling.py', 'gcp_node/state_store.py', 'gcp_node/release_bundle.py',
-    'gcp_node/discovery.py', 'gcp_node/reconcile.py',
+    'gcp_node/discovery.py', 'gcp_node/reconcile.py', 'gcp_node/signature.py',
+    'usage-meter-config.json.example',
 })
 _SHA256 = re.compile(r'[0-9a-f]{64}\Z')
 _SHA1 = re.compile(r'[0-9a-f]{40}\Z')
@@ -86,7 +87,11 @@ def verify_bundle(manifest, archive, trusted_manifest_sha256, *, expected_versio
         if type(size) is not int or not 0 <= size <= MAX_FILE or not _matches(_SHA256, meta['sha256']):
             raise ValueError('invalid file size or digest')
         total += size
-    if total > MAX_TOTAL or len({p.casefold() for p in files}) != len(files):
+    folded = {p.casefold() for p in files}
+    if any('/'.join(p.split('/')[:i]).casefold() in folded
+           for p in files for i in range(1, len(p.split('/')))):
+        raise ValueError('file and directory path collision')
+    if total > MAX_TOTAL or len(folded) != len(files):
         raise ValueError('unsafe bundle file set')
     verified = {}
     with zipfile.ZipFile(io.BytesIO(archive)) as zf:
