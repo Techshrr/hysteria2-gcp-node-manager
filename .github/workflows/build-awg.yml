@@ -35,7 +35,7 @@ on:
       - 'awg-v*'
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   RELEASE_TAG: awg-binaries
@@ -208,6 +208,8 @@ jobs:
     name: 打包并发布
     needs: [go, tools]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # push 触发必定发布；手动触发时遵循 publish 开关（默认 true）
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
     steps:
