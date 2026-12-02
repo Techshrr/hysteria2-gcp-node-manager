@@ -54,3 +54,10 @@ No Google API is called, no billing data is fetched automatically, and no traffi
 ## Release boundary
 
 Keep the MIT license and notices. Preserve all upstream features. Do not point the original updater at the private repository by blind string replacement. Product releases, Hysteria core, AWG artifacts and upstream portal updates must have distinct source identities and integrity policies. Never place a repository-wide write token on a node. Installer and update integration require separate review, rollback design and end-to-end tests.
+
+
+## Product source identity separation
+
+- PRODUCT_REPO is the private product source used by installer and portal for product-owned portal/controller files.
+- awgctl.sh retains AWG_REPO as its independent upstream AmneziaWG binary-release source for backward-compatible operator overrides. It is not the product source.
+- Hysteria, Xray, sing-box, GOST, WARP and wireproxy binaries retain their respective upstream release sources and checksum policies. A product release must never silently redirect these dependency downloads to the private product repository.

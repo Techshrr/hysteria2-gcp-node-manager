@@ -311,7 +311,7 @@ def user_id_shareable(user_id):
 # 面板自更新与 AWG 资源的来源仓库（模块级：resolve_update_ref 也要用）。
 # Legacy variable name: this identifies the product source repository.
 # AWG binary artifacts are independently sourced by awgctl.sh.
-AWG_REPO = 'Techshrr/hysteria2-gcp-node-manager'
+PRODUCT_REPO = 'Techshrr/hysteria2-gcp-node-manager'
 
 # 节点门户的版本号（2026-10-04 加）。
 #
@@ -1965,7 +1965,7 @@ def resolve_update_ref(ref):
         raise ValueError('Invalid immutable ref')
     value = ''
     try:
-        req = urllib.request.Request('https://api.github.com/repos/' + AWG_REPO + '/commits/main',
+        req = urllib.request.Request('https://api.github.com/repos/' + PRODUCT_REPO + '/commits/main',
                                      headers={'User-Agent': 'hysteria2-installer'})
         with urllib.request.urlopen(req, timeout=8) as response:
             payload = json.loads(_read_bounded_bytes(response).decode('utf-8', 'replace'))
@@ -1980,7 +1980,7 @@ def resolve_update_ref(ref):
         # （jsDelivr 的 resolved 接口对分支返回 null，不能用作回退。）
         try:
             req = urllib.request.Request(
-                'https://github.com/' + AWG_REPO + '/commits/main.atom',
+                'https://github.com/' + PRODUCT_REPO + '/commits/main.atom',
                 headers={'User-Agent': 'hysteria2-installer'})
             with urllib.request.urlopen(req, timeout=8) as response:
                 feed = _read_bounded_bytes(response).decode('utf-8', 'replace')
@@ -11808,7 +11808,7 @@ def serve(path):
             return dict(cached_data) if isinstance(cached_data, dict) else cached_data
         try:
             req = urllib.request.Request(
-                'https://api.github.com/repos/' + AWG_REPO + '/contents/?ref=main',
+                'https://api.github.com/repos/' + PRODUCT_REPO + '/contents/?ref=main',
                 headers={'User-Agent': 'Mozilla/5.0',
                          'Accept': 'application/vnd.github+json'})
             with urllib.request.urlopen(req, timeout=8) as resp:
@@ -12205,11 +12205,11 @@ if __name__ == '__main__':
         if expect_blob is not None and (not isinstance(expect_blob, str) or not re.fullmatch(r"[0-9a-f]{40}", expect_blob)):
             raise ValueError("invalid expected blob sha")
         sources = [
-            ('https://api.github.com/repos/' + AWG_REPO + '/contents/' + filename + '?ref=' + ref,
+            ('https://api.github.com/repos/' + PRODUCT_REPO + '/contents/' + filename + '?ref=' + ref,
              {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/vnd.github.raw'}),
-            ('https://cdn.jsdelivr.net/gh/' + AWG_REPO + '@' + ref + '/' + filename,
+            ('https://cdn.jsdelivr.net/gh/' + PRODUCT_REPO + '@' + ref + '/' + filename,
              {'User-Agent': 'Mozilla/5.0'}),
-            ('https://raw.githubusercontent.com/' + AWG_REPO + '/' + ref + '/' + filename,
+            ('https://raw.githubusercontent.com/' + PRODUCT_REPO + '/' + ref + '/' + filename,
              {'User-Agent': 'Mozilla/5.0'}),
         ]
         for url, headers in sources:
@@ -12263,7 +12263,7 @@ if __name__ == '__main__':
         if not isinstance(ref, str) or (ref != 'main' and not re.fullmatch(r'[0-9a-f]{40}', ref)):
             return None
         try:
-            url = ('https://api.github.com/repos/' + AWG_REPO + '/contents/'
+            url = ('https://api.github.com/repos/' + PRODUCT_REPO + '/contents/'
                    + filename + '?ref=' + ref)
             req = urllib.request.Request(url, headers={
                 'User-Agent': 'Mozilla/5.0',

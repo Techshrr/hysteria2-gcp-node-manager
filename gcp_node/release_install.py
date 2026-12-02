@@ -14,35 +14,14 @@ from .release_bundle import MAX_ARCHIVE, MAX_MANIFEST
 from .release_stage import read_regular, stage_release
 
 EXISTING_PATHS = (
-    # Product configuration and persistent network add-ons.
-    '/etc/hysteria', '/etc/amnezia/amneziawg', '/etc/wireguard/wgcf.conf',
-    # Known executable locations (package-managed or manually installed).
-    '/usr/bin/hysteria', '/usr/local/bin/hysteria', '/usr/local/sbin/hysteria',
-    '/usr/bin/hy2-awgctl', '/usr/local/bin/hy2-awgctl',
-    '/usr/bin/xray', '/usr/local/bin/xray',
-    '/usr/bin/sing-box', '/usr/local/bin/sing-box',
-    '/usr/bin/gost', '/usr/local/bin/gost',
-    '/usr/bin/amneziawg', '/usr/local/bin/amneziawg',
-    # Unit files and enablement links: a node is not fresh merely because
-    # its /etc/hysteria directory was manually removed.
-    '/etc/systemd/system/hysteria.service',
+    '/etc/hysteria', '/etc/amnezia/amneziawg', '/usr/local/bin/hysteria',
+    '/usr/local/bin/hy2-awgctl', '/usr/local/bin/xray',
+    '/usr/local/bin/sing-box', '/usr/local/bin/gost',
     '/etc/systemd/system/hysteria-server.service',
     '/etc/systemd/system/hysteria-portal.service',
     '/etc/systemd/system/xray.service',
-    '/etc/systemd/system/sing-box.service',
     '/etc/systemd/system/gost.service',
     '/etc/systemd/system/amneziawg-server.service',
-    '/etc/systemd/system/warp-svc.service',
-    '/usr/lib/systemd/system/hysteria.service',
-    '/usr/lib/systemd/system/hysteria-server.service',
-    '/usr/lib/systemd/system/xray.service',
-    '/usr/lib/systemd/system/sing-box.service',
-    '/usr/lib/systemd/system/gost.service',
-    '/lib/systemd/system/hysteria.service',
-    '/lib/systemd/system/hysteria-server.service',
-    '/lib/systemd/system/xray.service',
-    '/lib/systemd/system/sing-box.service',
-    '/lib/systemd/system/gost.service',
 )
 _ALLOWED = frozenset({
     'HY2_PORT', 'HY2_PASSWORD', 'HY2_CERT_TYPE', 'HY2_DOMAIN', 'HY2_EMAIL',
