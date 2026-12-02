@@ -19880,7 +19880,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 status['billing_account_remaining_bytes'] = None
                 status['candidate_exempt_bytes'] = None
                 status['verified_billing_bytes'] = None
-                status['warning'] = '本机原始 TX 保护，不代表账单账户剩余额度；未扣除任何候选免费流量。'
+                status['warning'] = '本机原始 TX 保护，不代表 GCP 账单账户剩余额度；未扣除任何候选免费流量。'
                 return self.reply_json(200, {'ok': True, 'quota': status})
             except Exception as exc:
                 return self.reply_json(503, {'ok': False, 'error': 'GCP guard status unavailable: ' + type(exc).__name__})
@@ -19944,7 +19944,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 status['billing_account_remaining_bytes'] = None
                 status['candidate_exempt_bytes'] = None
                 status['verified_billing_bytes'] = None
-                status['warning'] = '本机原始 TX 保护，不代表账单账户剩余额度；未扣除任何候选免费流量。'
+                status['warning'] = '本机原始 TX 保护，不代表 GCP 账单账户剩余额度；未扣除任何候选免费流量。'
                 return status
 
             try:

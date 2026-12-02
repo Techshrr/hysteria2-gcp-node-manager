@@ -33,7 +33,7 @@ class GcpPortalIntegrationTests(unittest.TestCase):
         self.assertIn("prefix + 'gcp-traffic-quota'", source)
         self.assertIn("subpath.split('?', 1)[0] == 'gcp-traffic-quota'", source)
         self.assertIn("name=\"portal-gcp-quota-enforcer\"", source)
-        self.assertIn("'gcp_quota' for _r in _raw_reasons", source)
+        self.assertIn("any(_r in ('local_quota', 'gcp_quota') for _r in _raw_reasons)", source)
         self.assertIn("_gcp_poll_once(", source)
         self.assertIn("identity_reader=_gcp_worker_identity", source)
 
