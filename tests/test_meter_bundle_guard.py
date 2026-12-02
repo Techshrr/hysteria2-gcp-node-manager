@@ -38,7 +38,13 @@ class MeterBundleGuardTests(unittest.TestCase):
 
     def test_terminal_upgrade_is_all_or_nothing_when_cache_is_stale(self):
         source = (ROOT / 'install.sh').read_text(encoding='utf-8')
-        start = source.index('    REPO="yys9253462-gif/hysteria2-installer"', source.index('elif [[ "$TARGET" == "portal" ]]'))
+        # Extract the production branch independently of repository spelling,
+        # then assert the independent product identity before exercising it.
+        from gcp_node.release import PRODUCT_REPOSITORY
+        branch = source.index('elif [[ "$TARGET" == "portal" ]]')
+        start = source.index('    REPO="', branch)
+        assignment = source[start:source.index('\n', start)]
+        self.assertEqual(assignment, '    REPO="' + PRODUCT_REPOSITORY + '"')
         # 此测试仅验证真实下载/校验段；事务行为由 terminal transaction 测试执行。
         end = source.index('    if [[ "$_file_ok" == "1" ]]; then', start)
         block = source[start:end]
@@ -64,6 +70,7 @@ class MeterBundleGuardTests(unittest.TestCase):
                     entries.append('{"name":"%s","sha":"%s"}' % (name, blob))
                 listing = '[' + ','.join(entries) + ']'
                 stub = '''HY2_DIR="$PWD/target"
+PRODUCT_REPO="''' + PRODUCT_REPOSITORY + '''"
 LISTING=''' + '\'' + listing + '\'' + '''
 curl() {
   local url='' dest=''
@@ -75,6 +82,11 @@ curl() {
       *) shift;;
     esac
   done
+  # The fixture must reject upstream or unrelated source repositories.
+  case "$url" in
+    "https://api.github.com/repos/${PRODUCT_REPO}/"*|"https://raw.githubusercontent.com/${PRODUCT_REPO}/"*|"https://cdn.jsdelivr.net/gh/${PRODUCT_REPO}@"*) ;;
+    *) return 9 ;;
+  esac
   if [[ "$url" == */commits/main ]]; then
     printf '{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
     return
