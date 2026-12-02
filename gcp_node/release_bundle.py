@@ -24,6 +24,7 @@ REQUIRED = frozenset({
     'usage-meter-runtime-20261007-v1.py', 'usage-meter-xray-config-20261007-v1.py',
     'gcp_node/__init__.py', 'gcp_node/accounting.py', 'gcp_node/release.py',
     'gcp_node/sampling.py', 'gcp_node/state_store.py', 'gcp_node/release_bundle.py',
+    'gcp_node/discovery.py', 'gcp_node/reconcile.py',
 })
 _SHA256 = re.compile(r'[0-9a-f]{64}\Z')
 _SHA1 = re.compile(r'[0-9a-f]{40}\Z')
