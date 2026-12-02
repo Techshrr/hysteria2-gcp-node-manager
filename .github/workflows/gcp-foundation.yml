@@ -44,6 +44,11 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 -m unittest discover -s tests -p 'test_gcp_*.py' -v
 
+      - name: Product-owned installer and terminal upgrade regression
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests -p 'test_meter_bundle_guard.py' -v
+
       - name: Build real unsigned release bundle from this immutable checkout
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -71,3 +76,25 @@ jobs:
           sample = read_sample(names)
           print(f'Read-only sample succeeded: {sample.identity}; TX bytes are collected, not enforced.')
           PY
+
+      - name: End-to-end offline release build, sign and stage (ephemeral test key)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -m 700 "$work/builds" "$work/stages"
+          version="$(python3 -c 'from gcp_node.release import PRODUCT_VERSION; print(PRODUCT_VERSION)')"
+          artifact="$(python3 -m gcp_node.release_build --repo . --commit "$(git rev-parse HEAD)" --version "$version" --parent "$work/builds")"
+          openssl genpkey -algorithm ED25519 -out "$work/test-key.pem"
+          openssl pkey -in "$work/test-key.pem" -pubout -outform DER -out "$work/public.der"
+          openssl pkeyutl -sign -inkey "$work/test-key.pem" -rawin -in "$artifact/manifest.json" -out "$work/manifest.sig"
+          pin="$(sha256sum "$work/public.der" | cut -d ' ' -f 1)"
+          stage="$(python3 -m gcp_node.release_stage --manifest "$artifact/manifest.json" --archive "$artifact/bundle.zip" --signature "$work/manifest.sig" --public-key "$work/public.der" --key-sha256 "$pin" --version "$version" --parent "$work/stages")"
+          cmp "$stage/install.sh" install.sh
+          cmp "$stage/portal.py" portal.py
+          bash -n "$stage/install.sh"
+          test ! -x "$stage/install.sh"
+          echo "Verified independent release staged without executing installer."

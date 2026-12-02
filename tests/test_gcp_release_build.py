@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import hashlib
 
-from gcp_node.release_build import build_from_commit
+from gcp_node.release_build import build_from_commit, write_release
 from gcp_node.release_bundle import REQUIRED, verify_bundle
 
 
@@ -36,6 +36,32 @@ class ReleaseBuildTests(unittest.TestCase):
         manifest, archive = first
         result = verify_bundle(manifest, archive, hashlib.sha256(manifest).hexdigest(), expected_version='0.1.0.dev0')
         self.assertEqual(result['portal.py'], b'portal.py')
+
+    def test_artifact_output_unique_and_private(self):
+        parent = self.root/'output'
+        parent.mkdir(mode=0o700)
+        first = write_release(self.root, self.commit, '0.1.0.dev0', parent)
+        second = write_release(self.root, self.commit, '0.1.0.dev0', parent)
+        self.assertNotEqual(first, second)
+        self.assertEqual(first.stat().st_mode & 0o777, 0o700)
+        for name in ('manifest.json', 'bundle.zip'):
+            self.assertEqual((first/name).read_bytes(), (second/name).read_bytes())
+            self.assertEqual((first/name).stat().st_mode & 0o777, 0o600)
+        manifest, archive = ((first/name).read_bytes() for name in ('manifest.json', 'bundle.zip'))
+        verified = verify_bundle(manifest, archive, hashlib.sha256(manifest).hexdigest(), expected_version='0.1.0.dev0')
+        self.assertEqual(verified['portal.py'], b'portal.py')
+
+    def test_unsafe_artifact_output_rejected(self):
+        parent = self.root/'output'
+        parent.mkdir(mode=0o755)
+        with self.assertRaises(ValueError):
+            write_release(self.root, self.commit, '0.1.0.dev0', parent)
+        self.assertEqual(list(parent.iterdir()), [])
+        parent.chmod(0o700)
+        link = self.root/'link'
+        link.symlink_to(parent)
+        with self.assertRaises(ValueError):
+            write_release(self.root, self.commit, '0.1.0.dev0', link)
 
     def test_reject_mutable_ref(self):
         with self.assertRaises(ValueError):

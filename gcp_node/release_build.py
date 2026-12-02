@@ -3,9 +3,14 @@
 Build-time only. No network calls, signing keys, deployment or execution of
 source files. Sign the resulting manifest separately with a trusted key.
 """
+import argparse
 import hashlib
 import io
 import json
+import os
+import shutil
+import stat
+import tempfile
 from pathlib import Path
 import subprocess
 import zipfile
@@ -64,3 +69,52 @@ def build_from_commit(repo, commit, version):
     # Self-check identity and content, not authenticity; signing remains external.
     verify_bundle(manifest, archive, hashlib.sha256(manifest).hexdigest(), expected_version=version)
     return manifest, archive
+
+
+def write_release(repo, commit, version, parent):
+    """Write the unsigned artifact pair into a unique private directory.
+
+    Parent and its ancestors must be trusted by the release operator.
+    Never overwrite an existing artifact; no signing or publishing.
+    """
+    root = Path(parent)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError('output parent must be owned by caller, mode 0700')
+    manifest, archive = build_from_commit(repo, commit, version)
+    destination = Path(tempfile.mkdtemp(prefix='gcp-build-', dir=root))
+    try:
+        for name, data in (('manifest.json', manifest), ('bundle.zip', archive)):
+            fd = os.open(destination / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        # Both files and their directory entries must be durable before success.
+        for directory in (destination, root):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+    return destination
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('repo', 'commit', 'version', 'parent'):
+        parser.add_argument('--' + name, required=True)
+    args = parser.parse_args(argv)
+    try:
+        result = write_release(args.repo, args.commit, args.version, args.parent)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, 'Release build failed: ' + str(error) + '\n')
+    print(result)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
