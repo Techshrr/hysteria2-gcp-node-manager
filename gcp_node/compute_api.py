@@ -41,7 +41,7 @@ class NetworkTierStatus:
 def _read_token(connection_factory=http.client.HTTPConnection):
     """Fetch one scoped token from the fixed metadata endpoint; never persist it."""
     connection = connection_factory(_METADATA_HOST, 80, timeout=3)
-    path = _METADATA_TOKEN_PATH + '?' + urlencode({'scopes': _SCOPE})
+    path = _METADATA_TOKEN_PATH + '?' + urlencode({'enforce_scopes': 'true', 'scopes': _SCOPE})
     try:
         connection.request('GET', path, headers={
             'Metadata-Flavor': 'Google',

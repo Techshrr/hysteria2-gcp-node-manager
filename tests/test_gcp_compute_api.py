@@ -48,6 +48,7 @@ class ComputeApiTests(unittest.TestCase):
         self.assertEqual(args[0], 'GET')
         self.assertEqual(args[1].split('?', 1)[0], _METADATA_TOKEN_PATH)
         self.assertIn('compute.readonly', args[1])
+        self.assertIn('enforce_scopes=true', args[1])
         self.assertEqual(kwargs['headers']['Metadata-Flavor'], 'Google')
         conn.close.assert_called_once()
 
