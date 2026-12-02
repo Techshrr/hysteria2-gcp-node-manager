@@ -24,7 +24,7 @@ REQUIRED = frozenset({
     'usage-meter-runtime-20261007-v1.py', 'usage-meter-xray-config-20261007-v1.py',
     'gcp_node/__init__.py', 'gcp_node/accounting.py', 'gcp_node/release.py',
     'gcp_node/sampling.py', 'gcp_node/state_store.py', 'gcp_node/release_bundle.py',
-    'gcp_node/discovery.py', 'gcp_node/compute_api.py', 'gcp_node/reconcile.py', 'gcp_node/signature.py',
+    'gcp_node/discovery.py', 'gcp_node/reconcile.py', 'gcp_node/signature.py',
     'gcp_node/release_build.py', 'gcp_node/release_stage.py', 'gcp_node/release_install.py',
     'usage-meter-config.json.example',
 })

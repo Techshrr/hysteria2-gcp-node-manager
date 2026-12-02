@@ -1,6 +1,6 @@
 # Hysteria 2 GCP Node Manager
 
-> **独立研发状态：尚未发布。** 本项目基于 MIT 上游独立研发，目标是完整保留多协议、用户管理、证书、API 等能力并增加 GCP 专属流量与费用保护。现有安装器和门户的产品源码来源已在开发分支切换至独立产品仓库标识；AWG 二进制仍使用其独立上游发布源，但私有发布包、升级事务、GCP 运行时集成及真实环境验收尚未完成。禁止在生产节点安装、刷新或升级开发版本。
+> **独立研发状态：尚未发布。** 本项目基于 MIT 上游独立研发，目标是完整保留多协议、用户管理、证书、API 等能力并增加 GCP 专属流量与费用保护。现有安装器和门户的产品源码来源已在开发分支切换至本仓库，但私有发布包、升级事务、GCP 运行时集成及真实环境验收尚未完成。禁止在生产节点安装、刷新或升级开发版本。
 
 [![GitHub License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu%20%7C%20CentOS-success.svg)](#)
@@ -29,7 +29,7 @@
 
 独立发布设计：固定提交构建 ZIP 和清单，使用离线签名密钥签署清单；节点从独立可信渠道获得验证器、公钥及其固定指纹，先验签，再逐文件验 SHA-256。只在完整验收后的正式发布流程中执行安装或升级。
 
-开发者可使用 `python3 -m gcp_node.release_stage --help` 查看已实现的本地签名包暂存接口。该接口只验证及暂存，不启动安装、不修改系统服务。另有 `python3 -m gcp_node.release_install --help` 实验性全新节点入口：默认仅暂存，显式 `--apply-fresh` 才交接给已验签的本地安装器，拒绝已有节点（包括已知核心二进制及 systemd 单元）并禁止门户/控制脚本缺失时回退网络源码。尚无真实主机安装验收、正式签名密钥或正式安装包，禁止生产使用。详见 [架构说明](docs/architecture/gcp-accounting-foundation.md)。
+开发者可使用 `python3 -m gcp_node.release_stage --help` 查看已实现的本地签名包暂存接口。该接口只验证及暂存，不启动安装、不修改系统服务。另有 `python3 -m gcp_node.release_install --help` 实验性全新节点入口：默认仅暂存，显式 `--apply-fresh` 才交接给已验签的本地安装器，拒绝已有节点并禁止门户/控制脚本缺失时回退网络源码。尚无真实主机安装验收、正式签名密钥或正式安装包，禁止生产使用。详见 [架构说明](docs/architecture/gcp-accounting-foundation.md)。
 
 下方原版命令参数、菜单和 API 保留为兼容性研发参考，**不是当前开发版本的部署说明**。
 
@@ -57,7 +57,6 @@ HY2_CERT_TYPE=3 HY2_DOMAIN=hy2.example.com HY2_EMAIL=me@example.com bash install
 | `HY2_LOG_LEVEL` | Hysteria 日志级别：`debug` / `info`（默认）/ `warn` / `error` |
 | `HY2_ALLOW_CUSTOM_CORE_REPLACE` | `1` 允许用官方核心覆盖当前的定制核心（默认拒绝，避免丢掉定制补丁） |
 | `HY2_NODE_MODE` | 只接受留空或 `2`（商城版）；单机私密模式已移除 |
-| `HY2_PRODUCT_BUNDLE_ONLY` | 内部安全开关，由独立签名发布器自动设置为 `1`；用户不得手工设置。启用后门户或 AWG 控制脚本缺失会直接失败，不回退到网络源码 |
 
 ### 用域名申请证书
 

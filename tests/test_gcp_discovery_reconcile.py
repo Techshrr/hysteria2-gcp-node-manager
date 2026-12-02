@@ -10,7 +10,6 @@ from gcp_node.reconcile import summarize_csv
 META = {
     'project/project-id': 'test-project',
     'instance/id': '12345678',
-    'instance/name': 'node-one',
     'instance/zone': 'projects/123/zones/us-west1-b',
     'instance/machine-type': 'projects/123/machineTypes/e2-micro',
 }
@@ -36,7 +35,6 @@ class DiscoveryTests(unittest.TestCase):
             result = discover(product_file=product, fetch=META.__getitem__)
             self.assertEqual((result.project_id, result.zone, result.region, result.machine_type),
                              ('test-project', 'us-west1-b', 'us-west1', 'e2-micro'))
-            self.assertEqual(result.instance_name, 'node-one')
             self.assertIsNone(result.network_tier)
             broken = dict(META, **{'instance/machine-type': 'projects/456/machineTypes/e2-micro'})
             with self.assertRaises(ValueError):

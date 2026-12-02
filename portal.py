@@ -313,6 +313,32 @@ def user_id_shareable(user_id):
 # AWG binary artifacts are independently sourced by awgctl.sh.
 PRODUCT_REPO = 'Techshrr/hysteria2-gcp-node-manager'
 
+GOST_SELFCHECK_PATH = Path('/usr/local/lib/hy2-gost-selfcheck')
+
+GOST_UNIT_CONTENT = (
+    '[Unit]\n'
+    'Description=GOST Proxy Service (SOCKS5/HTTP/HTTPS inbound)\n'
+    'After=network-online.target\n'
+    'Wants=network-online.target\n'
+    '\n'
+    '[Service]\n'
+    'Type=simple\n'
+    'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
+    '# 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件\n'
+    'ExecReload=/bin/kill -HUP $MAINPID\n'
+    'Restart=always\n'
+    'RestartSec=3\n'
+    'LimitNOFILE=65535\n'
+    '# cgroup-BPF egress/ingress guard block metadata/link-local and private IPv6\n'
+    '# destinations even when an arbitrary hostname resolves to these addresses.\n'
+    'IPAddressDeny=169.254.0.0/16 fc00::/7\n'
+    '# 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败\n'
+    'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix() + '\n'
+    '\n'
+    '[Install]\n'
+    'WantedBy=multi-user.target\n'
+)
+
 # 节点门户的版本号（2026-10-04 加）。
 #
 # 用途：主控面板要靠它判断「这台节点跑的是新 portal 还是老 portal」——
@@ -12061,7 +12087,6 @@ def serve(path):
     # 写成独立脚本文件 (/usr/local/lib/hy2-gost-selfcheck) 而不是塞进 unit 的
     # ExecStartPost 一行里, 是因为后者要嵌套四层引号 (systemd -> sh -c -> python3 -c
     # -> JSON), 极难读也极易写错. 独立文件把复杂度降到一层.
-    GOST_SELFCHECK_PATH = Path('/usr/local/lib/hy2-gost-selfcheck')
     GOST_SELFCHECK_SCRIPT = '''#!/usr/bin/env python3
 """确认 /etc/hysteria/gost.yml 里声明监听的服务端口都真的在监听.
 
@@ -12143,30 +12168,6 @@ def main():
 if __name__ == '__main__':
     sys.exit(main())
 '''
-
-    GOST_UNIT_CONTENT = (
-        '[Unit]\n'
-        'Description=GOST Proxy Service (SOCKS5/HTTP/HTTPS inbound)\n'
-        'After=network-online.target\n'
-        'Wants=network-online.target\n'
-        '\n'
-        '[Service]\n'
-        'Type=simple\n'
-        'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
-        '# 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件\n'
-        'ExecReload=/bin/kill -HUP $MAINPID\n'
-        'Restart=always\n'
-        'RestartSec=3\n'
-        'LimitNOFILE=65535\n'
-        '# cgroup-BPF egress/ingress guard blocks metadata/link-local and private IPv6\n'
-        '# destinations even when an arbitrary hostname resolves to these addresses.\n'
-        'IPAddressDeny=169.254.0.0/16 fc00::/7\n'
-        '# 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败\n'
-        'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix() + '\n'
-        '\n'
-        '[Install]\n'
-        'WantedBy=multi-user.target\n'
-    )
 
     def awg_read_json(path, default):
         try:
