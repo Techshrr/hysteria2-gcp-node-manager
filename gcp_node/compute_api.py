@@ -98,8 +98,10 @@ def _extract_tiers(resource, identity):
     if str(resource.get('id', '')) != identity.instance_id or resource.get('name') != identity.instance_name:
         raise ValueError('Compute Engine instance identity mismatch')
     zone_value = resource.get('zone')
-    zone_path = urlsplit(zone_value).path if isinstance(zone_value, str) else ''
-    if not zone_path.endswith('/projects/%s/zones/%s' % (identity.project_id, identity.zone)):
+    zone = urlsplit(zone_value) if isinstance(zone_value, str) else None
+    expected_zone_path = '/compute/v1/projects/%s/zones/%s' % (identity.project_id, identity.zone)
+    if (zone is None or zone.scheme != 'https' or zone.netloc != 'www.googleapis.com'
+            or zone.path != expected_zone_path or zone.query or zone.fragment):
         raise ValueError('Compute Engine zone identity mismatch')
     interfaces = resource.get('networkInterfaces')
     if type(interfaces) is not list:
@@ -120,7 +122,7 @@ def _extract_tiers(resource, identity):
                 tier = config.get('networkTier')
                 if tier is None:
                     continue
-                if tier not in _ALLOWED_TIERS:
+                if not isinstance(tier, str) or tier not in _ALLOWED_TIERS:
                     raise ValueError('Compute Engine returned an unknown network tier')
                 tiers.add(tier)
     ordered = tuple(sorted(tiers))

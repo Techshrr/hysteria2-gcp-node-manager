@@ -112,6 +112,13 @@ class ComputeApiTests(unittest.TestCase):
         broken = dict(base, networkInterfaces=[{'accessConfigs': [{'networkTier': 'UNKNOWN'}]}])
         with self.assertRaises(ValueError):
             _extract_tiers(broken, IDENTITY)
+        for bad_tier in ([], {}, 1):
+            broken = dict(base, networkInterfaces=[{'accessConfigs': [{'networkTier': bad_tier}]}])
+            with self.assertRaises(ValueError):
+                _extract_tiers(broken, IDENTITY)
+        broken = dict(base, zone='https://evil.example/compute/v1/projects/test-project/zones/us-west1-b')
+        with self.assertRaises(ValueError):
+            _extract_tiers(broken, IDENTITY)
 
     def test_api_uses_fixed_host_and_bearer_token_in_memory(self):
         meta, meta_conn = metadata_factory()
