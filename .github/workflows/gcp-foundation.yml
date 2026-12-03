@@ -98,3 +98,8 @@ jobs:
           bash -n "$stage/install.sh"
           test ! -x "$stage/install.sh"
           echo "Verified independent release staged without executing installer."
+
+      - name: Real systemd maintenance gate smoke (temporary synthetic unit)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: PYTHONPATH="$PWD" python3 tests/gcp_systemd_ci_smoke.py
