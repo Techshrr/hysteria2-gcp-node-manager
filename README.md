@@ -240,3 +240,9 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 ### 隔离目标节点客户数据写入事务
 
 新增 `apply-customer-migration`、`recover-customer-migration` 与 `commit-customer-migration`。使用准备阶段输出的 `migration_at`、源/目标/候选三份独立固定摘要快照以及所选签名发布，重新推导候选并精确核对全部文件。只允许在已维护停服、无辅助服务的目标节点写入私有 `portal.json`；目标 CAS 快照必须完全一致。申请与提交均须独立确认源端已隔离（`--confirm-source-isolated`），提交另须 `--confirm-target-review`。写入保留持久日志和启动门禁；可使用同一输入恢复原始目标数据。提交后仍保留维护，不自动启动服务。确认是操作者声明，非远程停机证明；源端未采样尾部、GCP 跨实例账本与实际切换均未验证。仅限授权隔离测试节点。
+
+### 实机签名安装、升级与回退验收
+
+新增 GitHub-hosted Ubuntu 24.04 临时机器端到端工作流 `Isolated signed node lifecycle`。以固定上一版源码及当前不可变提交构建两个真实发布包，使用一次性测试签名密钥，运行实际签名安装器和 systemd 服务，逐阶段验证真实 Hysteria QUIC 鉴权、无效/转发鉴权拒绝、代理访问测试节点回环地址拒绝、升级与回退后的配置及管理凭据一致。测试仅连接本机，安装前创建独立外部入站隔离规则，不上传含凭据的原始日志；允许正常第三方核心/依赖下载。无生产节点、无云 API、无正式签名或部署。该工作流的通过结果须以实际 Actions 日志为准；此处不宣称已经通过。真实 GCP 额度、多协议及迁移综合验收仍有独立要求。
+
+签名维护同时校验并阻止产品自有证书自愈服务运行，防止定时器或证书目录事件在代码/数据事务中触发写入；不改变 timer/path 启用状态，拒绝外来服务或 drop-in。

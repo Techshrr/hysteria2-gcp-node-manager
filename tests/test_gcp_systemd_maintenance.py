@@ -7,6 +7,7 @@ import hashlib
 from gcp_node.release_update import (
     DROPIN, DROPIN_DATA, PROXY_DROPIN_DATA, PROXY_HOLD, JOURNAL, MAINTENANCE,
     PORTAL_UNIT, UNITS, SystemdMaintenance, GCP_START_DROPIN, GCP_START_DATA,
+    SELFHEAL_UNIT, SELFHEAL_EXEC,
 )
 import test_gcp_release_update as fixtures
 from test_gcp_release_bundle import VERSION
@@ -68,6 +69,33 @@ class SystemdMaintenanceTests(unittest.TestCase):
         else:
             raise AssertionError('unexpected systemctl operation: ' + repr(args))
         return SimpleNamespace(returncode=0, stdout='')
+
+    def test_certificate_selfheal_is_gated_and_stopped_during_maintenance(self):
+        self.states[SELFHEAL_UNIT] = 'active'
+        path = self.systemd / SELFHEAL_UNIT
+        path.write_text('[Service]\nType=oneshot\nExecStart=' + SELFHEAL_EXEC + '\n')
+        path.chmod(0o644)
+        marker = self.maintenance.enter()
+        self.assertNotIn(SELFHEAL_UNIT, marker['units'])
+        gate = self.systemd / (SELFHEAL_UNIT + '.d') / DROPIN
+        self.assertEqual(gate.read_bytes(), DROPIN_DATA)
+        self.assertEqual(self.states[SELFHEAL_UNIT], 'inactive')
+        self.assertTrue(self.maintenance.quiesced())
+        self.states[SELFHEAL_UNIT] = 'active'
+        self.assertFalse(self.maintenance.quiesced())
+        self.maintenance.enter()
+        self.assertTrue(self.maintenance.quiesced())
+        self.assertEqual(self.states[SELFHEAL_UNIT], 'inactive')
+
+    def test_foreign_certificate_selfheal_refuses_maintenance(self):
+        self.states[SELFHEAL_UNIT] = 'inactive'
+        path = self.systemd / SELFHEAL_UNIT
+        path.write_text('[Service]\nExecStart=/usr/bin/true\n')
+        path.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'foreign certificate self-heal'):
+            self.maintenance.enter()
+        self.assertFalse((self.node / MAINTENANCE).exists())
+        self.assertFalse(any(c[0] == 'stop' for c in self.commands))
 
     def test_enter_apply_leave_preserves_data_and_does_not_start_services(self):
         marker = self.maintenance.enter()

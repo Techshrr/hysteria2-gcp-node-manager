@@ -55,7 +55,8 @@ EXISTING_PATHS = (
 )
 _EXISTING_UNITS = frozenset(UNITS) | {'hysteria.service', 'sing-box.service',
     'wireproxy.service', 'warp-svc.service', 'hy2-cert-selfheal.service',
-    'hy2-cert-selfheal.timer', 'hy2-warp-watchdog.service', 'hy2-warp-watchdog.timer'}
+    'hy2-cert-selfheal.timer', 'hy2-cert-selfheal.path',
+    'hy2-warp-watchdog.service', 'hy2-warp-watchdog.timer'}
 EXISTING_PATHS += tuple('/' + directory + '/' + unit + suffix
     for directory in ('etc/systemd/system', 'run/systemd/system', 'usr/lib/systemd/system', 'lib/systemd/system')
     for unit in sorted(_EXISTING_UNITS) for suffix in ('', '.d'))

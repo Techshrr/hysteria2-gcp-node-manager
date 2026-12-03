@@ -1,0 +1,56 @@
+name: Isolated signed node lifecycle
+
+on:
+  push:
+    branches:
+      - feat/gcp-accounting-foundation
+    paths:
+      - 'gcp_node/**'
+      - 'install.sh'
+      - 'portal.py'
+      - 'portal_assets.py'
+      - 'usage-meter-*.py'
+      - 'tests/gcp_live_lifecycle_ci.py'
+      - '.github/workflows/gcp-live-lifecycle.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  real-lifecycle:
+    name: Signed fresh install, real Hysteria handshake, upgrade and rollback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout immutable development source
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build and sign two real source releases with disposable test key
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -m 700 "$work/builds"
+          version="$(python3 -c 'from gcp_node.release import PRODUCT_VERSION; print(PRODUCT_VERSION)')"
+          # This fixed previous development commit contains the full signed
+          # product, but predates the customer migration apply transaction.
+          previous=e65904ba30099fccb9f63fe652a15e92887949ca
+          old="$(python3 -m gcp_node.release_build --repo . --commit "$previous" --version "$version" --parent "$work/builds")"
+          new="$(python3 -m gcp_node.release_build --repo . --commit "$(git rev-parse HEAD)" --version "$version" --parent "$work/builds")"
+          openssl genpkey -algorithm ED25519 -out "$work/test-key.pem"
+          openssl pkey -in "$work/test-key.pem" -pubout -outform DER -out "$work/public.der"
+          for artifact in "$old" "$new"; do
+            openssl pkeyutl -sign -inkey "$work/test-key.pem" -rawin -in "$artifact/manifest.json" -out "$artifact/manifest.sig"
+          done
+          rm -f "$work/test-key.pem"
+          # Only a dedicated GitHub-hosted runner is authorized. The test
+          # creates an ingress fence before installing any network service.
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            /usr/bin/python3 -I -B "$PWD/tests/gcp_live_lifecycle_ci.py" \
+            "$PWD" "$old" "$new" "$work/public.der" "$version"

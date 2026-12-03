@@ -304,6 +304,8 @@ class PortalUpdate:
 MAINTENANCE = '.signed-portal-maintenance.json'
 PROXY_HOLD = '.signed-portal-proxy-hold.json'
 PORTAL_UNIT = 'hysteria-portal.service'
+SELFHEAL_UNIT = 'hy2-cert-selfheal.service'
+SELFHEAL_EXEC = '/usr/local/bin/hy2-cert-selfheal.sh'
 DROPIN = '90-hy2-signed-maintenance.conf'
 GCP_START_DROPIN = '91-hy2-gcp-startup-guard.conf'
 GCP_START_DATA = (
@@ -535,6 +537,39 @@ class SystemdMaintenance:
             units[unit] = status
         return units
 
+    def _owned_selfheal(self, *, require_gate=False):
+        """Certificate self-heal also executes portal code and writes metadata.
+
+        Its path/timer triggers stay configured; the persistent service gate
+        prevents them from launching the helper during maintenance. Refuse
+        foreign overrides instead of attempting to control them.
+        """
+        status = self._show(SELFHEAL_UNIT)
+        path = self.units_root / SELFHEAL_UNIT
+        gate = self._gate_path(SELFHEAL_UNIT)
+        if status['LoadState'] == 'not-found':
+            if (os.path.lexists(path) or status['FragmentPath']
+                    or status['ActiveState'] != 'inactive' or status['Job']):
+                raise ValueError('ambiguous certificate self-heal service')
+            return None
+        if (status['LoadState'] != 'loaded' or status['FragmentPath'] != str(path)
+                or status['NeedDaemonReload'] != 'no'):
+            raise ValueError('unowned or stale certificate self-heal service')
+        raw, _ = _read(path, 1024 * 1024)
+        if [line.strip() for line in raw.decode('utf-8').splitlines()
+                if line.strip().startswith('ExecStart=')] != ['ExecStart=' + SELFHEAL_EXEC]:
+            raise ValueError('foreign certificate self-heal service')
+        if os.path.lexists(gate.parent):
+            _directory(gate.parent)
+        if os.path.lexists(gate) and _read(gate, 4096) != (DROPIN_DATA, 0o644):
+            raise ValueError('foreign certificate self-heal drop-in')
+        dropins = set(status['DropInPaths'].split())
+        if not dropins <= {str(gate)}:
+            raise ValueError('unreviewed certificate self-heal override')
+        if require_gate and (str(gate) not in dropins or not os.path.lexists(gate)):
+            raise ValueError('certificate self-heal maintenance gate not loaded')
+        return status
+
     def _marker(self):
         raw, mode = _read(self.root / MAINTENANCE, 4096)
         obj = json.loads(raw, object_pairs_hook=_unique_object)
@@ -562,6 +597,7 @@ class SystemdMaintenance:
             # Also recovers a crash between drop-in creation and reload.
             _must_run(self.run, 'daemon-reload')
             units = self._owned_units()
+            selfheal = self._owned_selfheal()
             if os.path.lexists(self.root / MAINTENANCE):
                 marker = self._marker()
                 if set(marker['units']) != set(units):
@@ -588,8 +624,18 @@ class SystemdMaintenance:
                 _directory(gate.parent)
                 if not os.path.lexists(gate) or _read(gate, 4096) != (self._gate_data(unit), 0o644):
                     _replace(gate, self._gate_data(unit), 0o644)
+            if selfheal is not None:
+                gate = self._gate_path(SELFHEAL_UNIT)
+                if not os.path.lexists(gate.parent):
+                    gate.parent.mkdir(mode=0o755)
+                    _sync(self.units_root)
+                _directory(gate.parent)
+                if not os.path.lexists(gate):
+                    _replace(gate, DROPIN_DATA, 0o644)
             _must_run(self.run, 'daemon-reload')
             loaded = self._owned_units(require_gate=True)
+            if (self._owned_selfheal(require_gate=True) is None) != (selfheal is None):
+                raise RuntimeError('certificate self-heal service set changed')
             if set(loaded) != set(marker['units']):
                 raise RuntimeError('service set changed during gate provisioning')
             if not os.path.lexists(self.root / MAINTENANCE):
@@ -598,7 +644,7 @@ class SystemdMaintenance:
             # Stop portal last, so no running proxy loses its policy controller
             # while the maintenance gate is being established.
             proxies = [u for u in marker['units'] if u != 'hysteria-portal.service']
-            for unit in proxies + ['hysteria-portal.service']:
+            for unit in proxies + ([SELFHEAL_UNIT] if selfheal is not None else []) + [PORTAL_UNIT]:
                 _must_run(self.run, 'stop', unit)
             if not self.quiesced():
                 raise RuntimeError('maintenance could not establish quiescence')
@@ -609,8 +655,10 @@ class SystemdMaintenance:
         try:
             marker = self._marker()
             units = self._owned_units(require_gate=True)
+            selfheal = self._owned_selfheal(require_gate=True)
             return (set(units) == set(marker['units'])
-                    and all(self._stopped(status) for status in units.values()))
+                    and all(self._stopped(status) for status in units.values())
+                    and (selfheal is None or self._stopped(selfheal)))
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             return False
 

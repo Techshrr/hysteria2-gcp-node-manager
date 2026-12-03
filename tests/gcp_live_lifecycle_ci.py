@@ -1,0 +1,274 @@
+"""Real product lifecycle on a dedicated GitHub-hosted Linux runner only.
+
+Uses a real signed bundle, actual installer and systemd, a real local Hysteria
+client, and a second signed source revision. Never contacts a production
+node or enables GCP APIs/resources. All protocol requests are loopback.
+Third-party core/dependency installation uses the product's normal sources.
+No CI secrets or production signing keys are passed to the installer.
+"""
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def cmd(*args, timeout=45, input=None):
+    result = subprocess.run(args, input=input, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=timeout, check=False)
+    if result.returncode:
+        # Commands can indirectly emit generated credentials. Do not put
+        # their raw output into public/persistent CI logs.
+        raise RuntimeError('command failed: ' + Path(args[0]).name +
+                           ' exit=' + str(result.returncode))
+    return result.stdout
+
+
+def wait_for(predicate, label, timeout=25):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            if predicate():
+                return
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        time.sleep(0.5)
+    raise RuntimeError('timed out: ' + label)
+
+
+def free_port(socktype, *, outside_hopping=False):
+    for _ in range(50):
+        with socket.socket(socket.AF_INET, socktype) as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+            if not outside_hopping or not 20000 <= port <= 40000:
+                return port
+    raise RuntimeError('no available test port')
+
+
+def json_request(port, path, *, body=None, headers=None):
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+    try:
+        data = None if body is None else json.dumps(body).encode('utf-8')
+        fields = dict(headers or {})
+        if data is not None:
+            fields['Content-Type'] = 'application/json'
+        connection.request('GET' if body is None else 'POST', path, data, fields)
+        response = connection.getresponse()
+        raw = response.read(1024 * 1024 + 1)
+        require(response.status == 200 and len(raw) <= 1024 * 1024, 'unexpected loopback HTTP response')
+        return json.loads(raw)
+    finally:
+        connection.close()
+
+
+def read_json(root, name):
+    return json.loads((root / name).read_bytes())
+
+
+def credential_state(root):
+    portal = read_json(root, 'portal.json')
+    meta = read_json(root, 'client_meta.json')
+    return {
+        'port': portal['port'], 'token': portal['token'],
+        'auth_hash': portal['auth_hash'], 'api_key': portal['api_key'],
+        'master_password': portal['users']['admin_master']['password'],
+        'listen_port': meta['listen_port'], 'obfs_password': meta['obfs_password'],
+        'config_digest': hashlib.sha256((root / 'config.yaml').read_bytes()).digest(),
+        'cert_digest': hashlib.sha256((root / 'cert/server.crt').read_bytes()).digest(),
+    }
+
+
+def test_real_connection(root, work, label):
+    portal = read_json(root, 'portal.json')
+    meta = read_json(root, 'client_meta.json')
+    meter = read_json(root, 'usage-meter-config.json')['hysteria']
+    password = portal['users']['admin_master']['password']
+    auth = {'auth': password, 'addr': '127.0.0.1:12345', 'tx': 0}
+    require(json_request(portal['port'], '/auth', body=auth).get('ok') is True,
+            'valid portal authentication rejected')
+    require(json_request(portal['port'], '/auth', body=dict(auth, auth=secrets.token_hex(24))).get('ok') is False,
+            'invalid portal authentication accepted')
+    require(json_request(portal['port'], '/auth', body=auth,
+                         headers={'X-Forwarded-For': '192.0.2.1'}).get('ok') is False,
+            'forwarded authentication accepted')
+    require(meter['url'] == 'http://127.0.0.1:19996', 'unexpected meter endpoint')
+    cert = ssl.PEM_cert_to_DER_cert((root / 'cert/server.crt').read_text())
+    fingerprint = ':'.join('%02X' % b for b in hashlib.sha256(cert).digest())
+    port = free_port(socket.SOCK_STREAM)
+    config = {'server': '127.0.0.1:' + str(meta['listen_port']), 'auth': password,
+              'tls': {'sni': meta['server_name'], 'insecure': True, 'pinSHA256': fingerprint},
+              'obfs': {'type': 'salamander', 'salamander': {'password': meta['obfs_password']}},
+              'socks5': {'listen': '127.0.0.1:' + str(port)}}
+    client_path = work / 'client.json'
+    client_path.write_text(json.dumps(config))
+    client_path.chmod(0o600)
+    with (work / 'client.log').open('wb') as log:
+        proc = subprocess.Popen(['/usr/local/bin/hysteria', 'client', '-c', str(client_path)],
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                env={'PATH': '/usr/bin:/bin', 'HOME': str(work)})
+        try:
+            def online():
+                if proc.poll() is not None:
+                    raise RuntimeError('real Hysteria client exited early')
+                count = json_request(19996, '/online', headers={'Authorization': meter['secret']})
+                return type(count.get('admin_master')) is int and count['admin_master'] > 0
+            wait_for(online, 'actual QUIC authenticated client online')
+            # The destination is a synthetic listener on this test host only.
+            # The server ACL must deny a client's request to reach it.
+            with socket.socket() as target:
+                target.bind(('127.0.0.1', 0))
+                target.listen(1)
+                target.settimeout(1)
+                dest_port = target.getsockname()[1]
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:
+                    sock.sendall(b'\x05\x01\x00')
+                    require(sock.recv(2, socket.MSG_WAITALL) == b'\x05\x00',
+                            'SOCKS5 negotiation failed')
+                    sock.sendall(b'\x05\x01\x00\x01\x7f\x00\x00\x01' + dest_port.to_bytes(2, 'big'))
+                    reply = sock.recv(2, socket.MSG_WAITALL)
+                    require(len(reply) == 2 and reply[0] == 5 and reply[1] != 0,
+                            'proxy did not reject loopback destination')
+                try:
+                    accepted, _ = target.accept()
+                except TimeoutError:
+                    pass
+                else:
+                    accepted.close()
+                    raise RuntimeError('proxy reached protected loopback listener')
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    print('PASS ' + label + ': real QUIC authentication, negative auth, loopback ACL rejection', flush=True)
+
+
+def package(path):
+    return tuple((Path(path) / name).read_bytes()
+                 for name in ('manifest.json', 'bundle.zip', 'manifest.sig'))
+
+
+def main():
+    require(os.environ.get('GITHUB_ACTIONS') == 'true' and
+            os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted' and os.geteuid() == 0,
+            'authorized GitHub-hosted root runner required')
+    require(len(sys.argv) == 6 and Path('/run/systemd/system').is_dir(), 'invalid CI runtime')
+    repo, old_path, new_path, public_path, version = sys.argv[1:]
+    sys.path.insert(0, str(Path(repo).resolve(strict=True)))
+    from gcp_node.release_install import supervised_install, check_fresh_host, RECEIPT
+    from gcp_node.release_stage import stage_release
+    from gcp_node.release_update import (PortalUpdate, SystemdMaintenance, offline_validate,
+                                         MAINTENANCE, JOURNAL, PROXY_HOLD)
+    from gcp_node.signature import verify_signed_bundle
+    from gcp_node.release_update import MANAGED
+    os.umask(0o077)
+    root = Path('/etc/hysteria')
+    check_fresh_host()
+    old, new = package(old_path), package(new_path)
+    public = Path(public_path).read_bytes()
+    pin = hashlib.sha256(public).hexdigest()
+    old_code = verify_signed_bundle(*old, public, pin, expected_version=version)
+    new_code = verify_signed_bundle(*new, public, pin, expected_version=version)
+    require(any(old_code[n] != new_code[n] for n in MANAGED), 'no actual managed source change to exercise')
+    # A separate early input chain prevents any new external TCP/UDP
+    # connections to test listeners. Outbound package downloads are allowed;
+    # the production installer's own firewall changes cannot override a
+    # drop in this independent base chain. Only this dedicated runner changes.
+    fence = 'hy2_lifecycle_' + secrets.token_hex(6)
+    fenced = False
+    phase = 'ingress isolation'
+    try:
+        cmd('/usr/sbin/nft', '-f', '-', input=(
+            'add table inet ' + fence + '\n'
+            'add chain inet ' + fence + ' inbound { type filter hook input priority -100; policy accept; }\n'
+            'add rule inet ' + fence + ' inbound iifname != "lo" meta l4proto { tcp, udp } ct state != { established, related } drop\n'
+        ).encode('ascii'))
+        fenced = True
+        with tempfile.TemporaryDirectory(prefix='hy2-live-ci-') as directory:
+            work = Path(directory)
+            phase = 'signed fresh installation'
+            print('RUN ' + phase, flush=True)
+            stage = stage_release(work, *old, public, pin, expected_version=version)
+            with (work / 'install.log').open('wb') as log:
+                def execute(args, **kwargs):
+                    return subprocess.run(args, **kwargs, stdin=subprocess.DEVNULL,
+                                          stdout=log, stderr=subprocess.STDOUT, timeout=720)
+                receipt = supervised_install(stage, old, public, pin, version=version,
+                    inherited={'HY2_CERT_TYPE': '1',
+                               'HY2_PORT': str(free_port(socket.SOCK_DGRAM, outside_hopping=True)),
+                               'HY2_PASSWORD': secrets.token_hex(24), 'HY2_LOG_LEVEL': 'warn'},
+                    execute=execute)
+            require(receipt.name == RECEIPT and read_json(stage, RECEIPT)['state'] == 'postflight_passed',
+                    'real signed installer did not pass postflight')
+            # Ensure the fence survived the installation before further testing.
+            require(b'ct state !=' in cmd('/usr/sbin/nft', 'list', 'table', 'inet', fence),
+                    'external ingress fence was lost')
+            before = credential_state(root)
+            test_real_connection(root, work, 'fresh install')
+            updater = PortalUpdate(root, public, pin)
+            maintenance = SystemdMaintenance(updater)
+            for label, previous, candidate in (('upgrade', old, new), ('rollback', new, old)):
+                phase = label
+                print('RUN signed ' + phase, flush=True)
+                marker = maintenance.enter()
+                require(set(marker['active']) == {'hysteria-server.service', 'hysteria-portal.service'},
+                        'unexpected previously active service set')
+                require(maintenance.quiesced(), 'actual service quiescence failed')
+                result = updater.apply(previous, candidate, previous_version=version,
+                    candidate_version=version, quiesced=maintenance.quiesced, validate=offline_validate)
+                require(result == hashlib.sha256(candidate[0]).hexdigest(), 'wrong installed release')
+                maintenance.leave(candidate, version=version)
+                require((root / PROXY_HOLD).exists(), 'proxy hold missing')
+                held_start = subprocess.run(['/usr/bin/systemctl', 'start', 'hysteria-server.service'],
+                                            capture_output=True, timeout=45)
+                require(held_start.returncode != 0, 'held core unexpectedly started')
+                cmd('/usr/bin/systemctl', 'reset-failed', 'hysteria-server.service')
+                maintenance.resume_portal(candidate, version=version)
+                released = maintenance.release_proxies(candidate, version=version)
+                require(released['previously_active_proxies'] == ['hysteria-server.service'],
+                        'unexpected proxy resumption scope')
+                cmd('/usr/bin/systemctl', 'start', 'hysteria-server.service')
+                wait_for(lambda: subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet',
+                         'hysteria-server.service'], capture_output=True, timeout=5).returncode == 0,
+                         'core service active')
+                require(not any(os.path.lexists(root / name) for name in (MAINTENANCE, JOURNAL, PROXY_HOLD)),
+                        'unexpected unfinished operation')
+                require(credential_state(root) == before, 'host config or credentials changed')
+                test_real_connection(root, work, label)
+            print('PASS real signed installation, upgrade and rollback lifecycle', flush=True)
+    except Exception as error:
+        print('FAIL phase=' + phase + ' class=' + type(error).__name__, file=sys.stderr, flush=True)
+        if isinstance(error, RuntimeError):
+            # Product installer raises specific sanitized errors; do not
+            # expose a subprocess's stdout or credentials.
+            print(str(error), file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
+    finally:
+        if fenced:
+            # No uninstall or cleanup of unrelated host resources. If either
+            # stop fails, retain the ingress fence until the runner is destroyed.
+            stopped = subprocess.run(['/usr/bin/systemctl', 'stop', 'hysteria-server.service',
+                                      'hysteria-portal.service'], capture_output=True, timeout=45)
+            if stopped.returncode == 0:
+                cmd('/usr/sbin/nft', 'delete', 'table', 'inet', fence)
+            else:
+                print('CI cleanup: ingress fence retained', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()
