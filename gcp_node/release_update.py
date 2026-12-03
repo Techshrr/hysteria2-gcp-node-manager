@@ -16,6 +16,7 @@ import os
 import re
 from pathlib import Path
 import stat
+import shutil
 import subprocess
 import tempfile
 import time
@@ -709,6 +710,205 @@ class SystemdMaintenance:
                 'services_started': []}
 
 
+# Local private snapshot, not a portable encrypted export. These are fixed
+# product-owned paths; external certificates, AWG/WARP data and OS configuration
+# require separate migration planning. No unknown paths or executable content.
+SNAPSHOT_REQUIRED = frozenset({'config.yaml', 'portal.json', 'portal-access.json', 'client_meta.json'})
+SNAPSHOT_OPTIONAL = frozenset({
+    'usage-meter-config.json', 'xray.json', 'gost.yml', 'anytls.json', 'tuic.json',
+    'cert/server.crt', 'cert/server.key', 'cert-selfheal.json',
+    'gcp-node-manager.json', 'gcp-node-manager-state/ledger.json',
+})
+SNAPSHOT_FILES = SNAPSHOT_REQUIRED | SNAPSHOT_OPTIONAL
+SNAPSHOT_MANIFEST = 'snapshot.json'
+SNAPSHOT_EXCLUSIONS = (
+    'external_certificate_paths', 'gost_external_or_generated_certificates',
+    'amneziawg_and_wireguard_data', 'systemd_and_firewall_configuration',
+    'core_binaries_and_dependencies', 'github_token_and_other_external_credentials',
+)
+MAX_SNAPSHOT = 64 * 1024 * 1024
+
+
+def _snapshot_read(root, name):
+    target = root / name
+    for parent in target.parents:
+        if parent == root:
+            break
+        _directory(parent)
+    return _read(target)
+
+
+def _snapshot_collect(root):
+    result = {}
+    for name in sorted(SNAPSHOT_FILES):
+        try:
+            result[name] = _snapshot_read(root, name)
+        except FileNotFoundError:
+            if name in SNAPSHOT_REQUIRED or os.path.lexists(root / name):
+                raise ValueError('required snapshot source missing: ' + name) from None
+    if ('cert/server.crt' in result) != ('cert/server.key' in result):
+        raise ValueError('incomplete local TLS certificate pair')
+    config = 'gcp-node-manager.json'
+    ledger = 'gcp-node-manager-state/ledger.json'
+    if ledger in result and config not in result:
+        raise ValueError('GCP ledger exists without configuration')
+    if config in result:
+        from .runtime import validate_config
+        gcp_config = validate_config(json.loads(result[config][0], object_pairs_hook=_unique_object))
+        if gcp_config['enabled'] and ledger not in result:
+            raise ValueError('enabled GCP quota has no ledger')
+        if ledger in result:
+            from .state_store import StateStore
+            store = StateStore(root / 'gcp-node-manager-state')
+            with store.locked():
+                store.load()
+    # Check basic portal schema without changing credentials or counters.
+    portal = json.loads(result['portal.json'][0], object_pairs_hook=_unique_object)
+    if (type(portal) is not dict or type(portal.get('users')) is not dict
+            or not isinstance(portal.get('auth_hash'), str) or not portal['auth_hash']
+            or not isinstance(portal.get('token'), str) or not portal['token']):
+        raise ValueError('invalid portal data for snapshot')
+    if sum(len(payload) for payload, _ in result.values()) > MAX_SNAPSHOT:
+        raise ValueError('snapshot exceeds size limit')
+    return result
+
+
+def _snapshot_meta(files, release):
+    return {'schema': 1, 'release': release,
+            'files': {name: {'size': len(data), 'sha256': _digest(data), 'mode': mode}
+                      for name, (data, mode) in sorted(files.items())},
+            'excluded': list(SNAPSHOT_EXCLUSIONS),
+            'scope': 'partial_local_node_data_not_full_host_backup'}
+
+
+def _snapshot_destination(parent, source):
+    parent = Path(parent).absolute()
+    _directory(parent, private=True)
+    if parent.resolve().is_relative_to(source.resolve()):
+        raise ValueError('snapshot destination must be outside source node')
+    return parent
+
+
+def create_data_snapshot(maintenance, package, *, version, parent):
+    """Take a bounded byte-exact local snapshot while all managed services stop.
+
+    The signed installed release is checked first. The private directory is
+    sensitive plaintext, not for uploading or transporting to another host.
+    Snapshot SHA-256 must be retained separately to authenticate a later read.
+    """
+    updater = maintenance.updater
+    root = updater.root
+    parent = _snapshot_destination(parent, root)
+    identifier, code = _verify(package, updater.public_key, updater.pin, version, previous=True)
+    with updater._locked():
+        if os.path.lexists(root / JOURNAL) or not maintenance.quiesced():
+            raise RuntimeError('quiesced maintenance without pending journal required')
+        updater._snapshot(code)
+        files = _snapshot_collect(root)
+        manifest = json.dumps(_snapshot_meta(files, identifier), sort_keys=True,
+                              separators=(',', ':')).encode('ascii')
+        destination = Path(tempfile.mkdtemp(prefix='node-data-', dir=parent))
+        try:
+            for name, (payload, _) in files.items():
+                path = destination / name
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                _replace(path, payload, 0o600)
+            if not maintenance.quiesced() or _snapshot_collect(root) != files:
+                raise RuntimeError('node data changed during snapshot')
+            _replace(destination / SNAPSHOT_MANIFEST, manifest, 0o600)
+            for directory in {str(Path(name).parent) for name in files} - {'.'}:
+                _sync(destination / directory)
+            _sync(destination)
+            _sync(parent)
+            verify_data_snapshot(destination, _digest(manifest))
+        except BaseException:
+            shutil.rmtree(destination)
+            raise
+    return {'directory': str(destination), 'manifest_sha256': _digest(manifest),
+            'files': len(files), 'excluded': list(SNAPSHOT_EXCLUSIONS)}
+
+
+def verify_data_snapshot(directory, expected_sha256):
+    """Authenticate against an independently retained manifest digest.
+
+    Return metadata, not secret contents. Unknown files, unsafe modes and
+    partial sets are refused. Never execute or apply snapshot content.
+    """
+    root = Path(directory).absolute()
+    _directory(root, private=True)
+    raw, mode = _read(root / SNAPSHOT_MANIFEST, 65536)
+    if mode != 0o600 or _digest(raw) != expected_sha256:
+        raise ValueError('untrusted snapshot manifest')
+    obj = json.loads(raw, object_pairs_hook=_unique_object)
+    if (type(obj) is not dict or set(obj) != {'schema', 'release', 'files', 'excluded', 'scope'}
+            or type(obj['schema']) is not int or obj['schema'] != 1
+            or type(obj['release']) is not str or not re.fullmatch(r'[0-9a-f]{64}', obj['release'])
+            or obj['excluded'] != list(SNAPSHOT_EXCLUSIONS)
+            or obj['scope'] != 'partial_local_node_data_not_full_host_backup'
+            or type(obj['files']) is not dict
+            or not SNAPSHOT_REQUIRED <= set(obj['files']) <= SNAPSHOT_FILES):
+        raise ValueError('invalid snapshot manifest')
+    expected_dirs = {str(Path(name).parent) for name in obj['files']} - {'.'}
+    seen = set()
+    for entry in root.iterdir():
+        if entry.name in expected_dirs:
+            _directory(entry, private=True)
+            for item in entry.iterdir():
+                seen.add(str(item.relative_to(root)))
+        else:
+            seen.add(entry.name)
+    if seen != set(obj['files']) | {SNAPSHOT_MANIFEST}:
+        raise ValueError('unexpected or missing snapshot files')
+    total = 0
+    for name, meta in obj['files'].items():
+        if (type(meta) is not dict or set(meta) != {'size', 'sha256', 'mode'}
+                or type(meta['size']) is not int or not 0 <= meta['size'] <= MAX_FILE
+                or type(meta['mode']) is not int or meta['mode'] not in (0o600, 0o644)
+                or type(meta['sha256']) is not str or not re.fullmatch(r'[0-9a-f]{64}', meta['sha256'])):
+            raise ValueError('invalid snapshot file metadata')
+        payload, mode = _snapshot_read(root, name)
+        if mode != 0o600 or len(payload) != meta['size'] or _digest(payload) != meta['sha256']:
+            raise ValueError('snapshot file integrity failure: ' + name)
+        total += len(payload)
+        if total > MAX_SNAPSHOT:
+            raise ValueError('snapshot exceeds size limit')
+    return obj
+
+
+def stage_data_snapshot(directory, expected_sha256, parent):
+    """Restore only into a new private staging directory, never a running node.
+
+    Keep original bytes, including all quota state. No rewrite of VM identity,
+    certificates, users or tokens. Cross-instance quota reset is not supported.
+    """
+    source = Path(directory).absolute()
+    parent = _snapshot_destination(parent, source)
+    meta = verify_data_snapshot(source, expected_sha256)
+    destination = Path(tempfile.mkdtemp(prefix='node-restore-', dir=parent))
+    try:
+        for name, record in sorted(meta['files'].items()):
+            payload, mode = _snapshot_read(source, name)
+            if mode != 0o600 or len(payload) != record['size'] or _digest(payload) != record['sha256']:
+                raise ValueError('snapshot changed during staging')
+            path = destination / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _replace(path, payload, 0o600)
+        raw, mode = _read(source / SNAPSHOT_MANIFEST, 65536)
+        if mode != 0o600 or _digest(raw) != expected_sha256:
+            raise ValueError('snapshot manifest changed during staging')
+        _replace(destination / SNAPSHOT_MANIFEST, raw, 0o600)
+        verify_data_snapshot(destination, expected_sha256)
+        for directory in {str(Path(name).parent) for name in meta['files']} - {'.'}:
+            _sync(destination / directory)
+        _sync(destination)
+        _sync(parent)
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+    return {'directory': str(destination), 'manifest_sha256': expected_sha256,
+            'files': len(meta['files']), 'live_data_modified': False}
+
+
 def _artifact(args, prefix):
     return (read_regular(getattr(args, prefix + '_manifest'), MAX_MANIFEST),
             read_regular(getattr(args, prefix + '_archive'), MAX_ARCHIVE),
@@ -723,6 +923,16 @@ def main(argv=None):
                         help='explicit acknowledgement: authorized dedicated disposable test host')
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('enter')
+    snap = commands.add_parser('snapshot-data')
+    snap.add_argument('--parent', required=True)
+    for suffix in ('manifest', 'archive', 'signature', 'version'):
+        snap.add_argument('--selected-' + suffix, required=True)
+    verify = commands.add_parser('verify-data')
+    restore = commands.add_parser('stage-data')
+    for command in (verify, restore):
+        command.add_argument('--snapshot', required=True)
+        command.add_argument('--manifest-sha256', required=True)
+    restore.add_argument('--parent', required=True)
     for action in ('apply', 'recover', 'leave', 'resume-portal', 'release-proxies'):
         command = commands.add_parser(action)
         for prefix in (('previous', 'candidate') if action in ('apply', 'recover') else ('selected',)):
@@ -741,6 +951,14 @@ def main(argv=None):
         maintenance = SystemdMaintenance(updater)
         if args.command == 'enter':
             result = maintenance.enter()
+        elif args.command == 'snapshot-data':
+            result = create_data_snapshot(maintenance, _artifact(args, 'selected'),
+                                          version=args.selected_version, parent=args.parent)
+        elif args.command == 'verify-data':
+            result = verify_data_snapshot(args.snapshot, args.manifest_sha256)
+        elif args.command == 'stage-data':
+            _snapshot_destination(args.parent, node)
+            result = stage_data_snapshot(args.snapshot, args.manifest_sha256, args.parent)
         elif args.command in ('leave', 'resume-portal', 'release-proxies'):
             operation = {'leave': maintenance.leave, 'resume-portal': maintenance.resume_portal,
                          'release-proxies': maintenance.release_proxies}[args.command]

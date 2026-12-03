@@ -87,6 +87,18 @@ class ComputeApiTests(unittest.TestCase):
         resource['networkInterfaces'][0]['accessConfigs'][0].pop('networkTier')
         self.assertEqual(_extract_tiers(resource, IDENTITY), ((), 'unknown'))
 
+    def test_incomplete_network_tier_never_verifies_standard(self):
+        base = {
+            'id': '12345678', 'name': 'node-one',
+            'zone': 'https://www.googleapis.com/compute/v1/projects/test-project/zones/us-west1-b',
+        }
+        for missing in ({'ipv6AccessConfigs': [{}]}, {'accessConfigs': [{'networkTier': None}]},
+                        {'accessConfigs': None}):
+            with self.subTest(missing=missing):
+                resource = dict(base, networkInterfaces=[
+                    {'accessConfigs': [{'networkTier': 'STANDARD'}]}, missing])
+                self.assertEqual(_extract_tiers(resource, IDENTITY), (('STANDARD',), 'unknown'))
+
     def test_mixed_interfaces_are_not_silently_collapsed(self):
         resource = {
             'id': '12345678', 'name': 'node-one',

@@ -211,6 +211,67 @@ class SystemdMaintenanceTests(unittest.TestCase):
             self.maintenance.resume_portal(self.new, version=VERSION, probe=lambda _: True)
         self.assertTrue((self.node / PROXY_HOLD).exists())
 
+    def snapshot_fixture(self):
+        from gcp_node.release_update import SNAPSHOT_REQUIRED
+        for name in SNAPSHOT_REQUIRED:
+            path = self.node / name
+            path.write_text('{}')
+            path.chmod(0o600)
+        self.config.write_text(json.dumps({'port': 12345, 'users': {'u': {'password': 'fixture'}},
+                                           'token': 'fixture', 'auth_hash': 'fixture'}))
+        self.ledger.unlink()
+        self.output = self.root / 'snapshots'
+        self.output.mkdir(mode=0o700)
+        self.maintenance.enter()
+
+    def test_data_snapshot_and_stage_preserve_bytes_without_live_changes(self):
+        from gcp_node.release_update import create_data_snapshot, stage_data_snapshot, verify_data_snapshot
+        self.snapshot_fixture()
+        before = self.config.read_bytes()
+        result = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        snapshot = Path(result['directory'])
+        digest = result['manifest_sha256']
+        self.assertEqual(verify_data_snapshot(snapshot, digest)['files']['portal.json']['size'], len(before))
+        restored = Path(stage_data_snapshot(snapshot, digest, self.output)['directory'])
+        self.assertEqual((restored / 'portal.json').read_bytes(), before)
+        self.assertEqual((restored / 'portal.json').stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertNotEqual(snapshot, restored)
+
+    def test_data_snapshot_tampering_and_wrong_digest_fail_closed(self):
+        from gcp_node.release_update import create_data_snapshot, stage_data_snapshot, verify_data_snapshot
+        self.snapshot_fixture()
+        result = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        snapshot = Path(result['directory'])
+        with self.assertRaisesRegex(ValueError, 'untrusted'):
+            verify_data_snapshot(snapshot, '0' * 64)
+        (snapshot / 'portal.json').write_bytes(b'tampered')
+        with self.assertRaisesRegex(ValueError, 'integrity'):
+            stage_data_snapshot(snapshot, result['manifest_sha256'], self.output)
+        self.assertEqual(list(self.output.iterdir()), [snapshot])
+
+    def test_data_snapshot_refuses_missing_state_and_symlink(self):
+        from gcp_node.release_update import create_data_snapshot
+        self.snapshot_fixture()
+        target = self.node / 'config.yaml'
+        target.unlink()
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        target.symlink_to(self.config)
+        with self.assertRaises(OSError):
+            create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_snapshot_rejects_enabled_gcp_without_ledger(self):
+        from gcp_node.release_update import create_data_snapshot
+        from gcp_node.runtime import save_config
+        from test_gcp_runtime import make_config
+        self.snapshot_fixture()
+        save_config(self.ledger, make_config(enabled=True))
+        with self.assertRaisesRegex(ValueError, 'no ledger'):
+            create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        self.assertEqual(list(self.output.iterdir()), [])
+
     def test_gate_has_boot_conditions_and_dangling_symlink_checks(self):
         for name in (MAINTENANCE, JOURNAL):
             self.assertIn(('ConditionPathExists=!/etc/hysteria/' + name).encode(), DROPIN_DATA)

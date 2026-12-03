@@ -107,12 +107,14 @@ def _extract_tiers(resource, identity):
     if type(interfaces) is not list:
         raise ValueError('Compute Engine network interface data is invalid')
     tiers = set()
+    incomplete = False
     for interface in interfaces:
         if type(interface) is not dict:
             raise ValueError('Compute Engine network interface entry is invalid')
         for field in ('accessConfigs', 'ipv6AccessConfigs'):
             configs = interface.get(field, [])
             if configs is None:
+                incomplete = True
                 continue
             if type(configs) is not list:
                 raise ValueError('Compute Engine access configuration is invalid')
@@ -121,12 +123,14 @@ def _extract_tiers(resource, identity):
                     raise ValueError('Compute Engine access configuration is invalid')
                 tier = config.get('networkTier')
                 if tier is None:
+                    incomplete = True
                     continue
                 if not isinstance(tier, str) or tier not in _ALLOWED_TIERS:
                     raise ValueError('Compute Engine returned an unknown network tier')
                 tiers.add(tier)
     ordered = tuple(sorted(tiers))
-    status = 'unknown' if not ordered else ('verified' if len(ordered) == 1 else 'mixed')
+    status = ('mixed' if len(ordered) > 1 else
+              'unknown' if incomplete or not ordered else 'verified')
     return ordered, status
 
 
