@@ -47,6 +47,8 @@ class GcpPortalIntegrationTests(unittest.TestCase):
         self.assertIn("any(_r in ('local_quota', 'gcp_quota') for _r in _raw_reasons)", source)
         self.assertIn("_gcp_poll_once(", source)
         self.assertIn("identity_reader=_gcp_worker_identity", source)
+        self.assertGreaterEqual(source.count('with _gcp_policy_transaction(GCP_QUOTA_CONFIG_PATH):'), 2)
+        self.assertIn('def _apply_gcp_quota_action(self, action, params, _status_payload):', source)
 
     def test_gcp_ui_is_explicit_opt_in_and_discloses_scope(self):
         portal = PORTAL.read_text(encoding='utf-8')

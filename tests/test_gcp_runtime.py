@@ -9,6 +9,7 @@ from gcp_node.sampling import Sample
 from gcp_node.runtime import (
     build_config, default_config, ensure_private_directory, initialize_state,
     load_config, poll_once, quota_status, read_status, reset_state, save_config,
+    policy_transaction, PolicyBusy, startup_check,
 )
 
 BOOT = '01234567-0123-0123-0123-0123456789ab'
@@ -145,6 +146,58 @@ class GcpRuntimeTests(unittest.TestCase):
         self.assertEqual(status['status'], 'baseline_required')
         self.assertIsNone(status['used_bytes'])
         self.assertTrue(status['tripped'])
+
+    def test_policy_transaction_serializes_operations_and_refuses_symlink(self):
+        with policy_transaction(self.config_path):
+            with self.assertRaises(PolicyBusy):
+                with policy_transaction(self.config_path):
+                    self.fail('concurrent policy lock acquired')
+        lock = self.config_dir / '.gcp-policy.lock'
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+        lock.unlink()
+        lock.symlink_to(self.root / 'missing')
+        with self.assertRaises(OSError):
+            with policy_transaction(self.config_path):
+                self.fail('symlink lock acquired')
+
+    def test_startup_check_accounts_pending_delta_without_mutating_ledger(self):
+        config = make_config(limit=100)
+        save_config(self.config_path, config)
+        initialize_state(config, self.state_dir, sample_reader=lambda _: sample(100))
+        ledger = self.state_dir / 'ledger.json'
+        before = ledger.read_bytes()
+        result = startup_check(self.config_path, self.state_dir,
+                               sample_reader=lambda _: sample(199, 1001), clock=lambda: 1001)
+        self.assertEqual(result['prospective_used_bytes'], 99)
+        self.assertEqual(ledger.read_bytes(), before)
+        with self.assertRaisesRegex(RuntimeError, 'exceeded'):
+            startup_check(self.config_path, self.state_dir,
+                          sample_reader=lambda _: sample(200, 1001), clock=lambda: 1001)
+        self.assertEqual(ledger.read_bytes(), before)
+
+    def test_startup_check_rejects_stale_tier_counter_reset_reboot_and_duplicate(self):
+        config = make_config()
+        save_config(self.config_path, config)
+        initialize_state(config, self.state_dir, sample_reader=lambda _: sample(100))
+        for current, now in (
+            (sample(101, 1001), 1001 + 21600),
+            (sample(99, 1001), 1001),
+            (Sample(1001, '11234567-0123-0123-0123-0123456789ab',
+                    (('ens4', 2, 101),), 101_000_000_000), 1001),
+            (sample(100), 1000),
+            (sample(101, 1001), 1020),
+        ):
+            with self.subTest(current=current, now=now), self.assertRaises(RuntimeError):
+                startup_check(self.config_path, self.state_dir,
+                              sample_reader=lambda _: current, clock=lambda: now)
+        self.assertEqual(read_status(self.config_path, self.state_dir)['used_bytes'], 0)
+
+    def test_startup_check_disabled_is_explicit_and_missing_state_refused(self):
+        save_config(self.config_path, make_config(enabled=False))
+        self.assertFalse(startup_check(self.config_path, self.state_dir)['enabled'])
+        save_config(self.config_path, make_config())
+        with self.assertRaises(FileNotFoundError):
+            startup_check(self.config_path, self.state_dir, clock=lambda: 1001)
 
     def test_manual_reset_requires_explicit_confirmation(self):
         config = make_config()

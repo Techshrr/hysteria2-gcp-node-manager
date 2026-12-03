@@ -6,7 +6,7 @@ import hashlib
 
 from gcp_node.release_update import (
     DROPIN, DROPIN_DATA, PROXY_DROPIN_DATA, PROXY_HOLD, JOURNAL, MAINTENANCE,
-    PORTAL_UNIT, UNITS, SystemdMaintenance,
+    PORTAL_UNIT, UNITS, SystemdMaintenance, GCP_START_DROPIN, GCP_START_DATA,
 )
 import test_gcp_release_update as fixtures
 from test_gcp_release_bundle import VERSION
@@ -55,6 +55,9 @@ class SystemdMaintenanceTests(unittest.TestCase):
             present = name in self.states
             gate = self.systemd / (name + '.d') / DROPIN
             paths = [str(gate)] if self.loaded and present and gate.is_file() else []
+            startup = gate.parent / GCP_START_DROPIN
+            if self.loaded and present and startup.is_file():
+                paths.append(str(startup))
             if name == 'hysteria-server.service' and self.extra_dropin:
                 paths.append(self.extra_dropin)
             info = dict(LoadState='loaded' if present else 'not-found',
@@ -197,6 +200,54 @@ class SystemdMaintenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'proxy hold retained'):
                 self.maintenance.release_proxies(self.old, version=VERSION, probe=lambda _: True)
             self.assertTrue((self.node / PROXY_HOLD).exists())
+
+    def test_gcp_release_checks_live_policy_and_retains_hold_on_failure(self):
+        from unittest.mock import patch
+        from gcp_node.runtime import save_config, initialize_state, load_config, read_status
+        from gcp_node.release_update import PREVIOUS_REQUIRED
+        from test_gcp_runtime import make_config, sample, IDENTITY, TIER
+        runtime = (Path(__file__).resolve().parents[1] / 'gcp_node/runtime.py').read_bytes()
+        self.old, self.old_files = self.package('c', PREVIOUS_REQUIRED,
+                                                overrides={'gcp_node/runtime.py': runtime})
+        for name, data in self.old_files.items():
+            if name in fixtures.MANAGED:
+                (self.node / name).write_bytes(data)
+        self.leave_to_hold()
+        self.maintenance.resume_portal(self.old, version=VERSION, probe=lambda _: True)
+        config = make_config(limit=100)
+        save_config(self.ledger, config)
+        state_dir = self.node / 'gcp-node-manager-state'
+        initialize_state(config, state_dir, sample_reader=lambda _: sample(100))
+        evidence = {'enabled': True, 'prospective_used_bytes': 20, 'limit_bytes': 100}
+        from gcp_node.runtime import poll_once as real_poll
+        def advance(path, directory, callback, **kwargs):
+            return real_poll(path, directory, callback,
+                             sample_reader=lambda _: sample(120, 1001), **kwargs)
+        with patch('gcp_node.discovery.discover', return_value=IDENTITY), \
+             patch('gcp_node.compute_api.read_network_tier', return_value=TIER), \
+             patch('gcp_node.runtime.poll_once', side_effect=advance), \
+             patch('gcp_node.runtime.startup_check', side_effect=RuntimeError('unsafe')):
+            with self.assertRaisesRegex(RuntimeError, 'unsafe'):
+                self.maintenance.release_gcp_proxies(self.old, version=VERSION, probe=lambda _: True)
+        self.assertTrue((self.node / PROXY_HOLD).exists())
+        self.assertEqual(read_status(self.ledger, state_dir)['used_bytes'], 20)
+        with patch('gcp_node.discovery.discover', return_value=IDENTITY), \
+             patch('gcp_node.compute_api.read_network_tier', return_value=TIER), \
+             patch('gcp_node.runtime.poll_once', side_effect=advance), \
+             patch('gcp_node.runtime.startup_check', return_value=evidence):
+            result = self.maintenance.release_gcp_proxies(self.old, version=VERSION, probe=lambda _: True)
+        self.assertTrue(result['gcp_startup_guard_installed'])
+        self.assertFalse(result['quota_reset'])
+        self.assertFalse((self.node / PROXY_HOLD).exists())
+        self.assertTrue(load_config(self.ledger)['enabled'])
+        self.assertEqual(read_status(self.ledger, state_dir)['used_bytes'], 20)
+        for name in self.states:
+            gate = self.systemd / (name + '.d') / GCP_START_DROPIN
+            if name == PORTAL_UNIT:
+                self.assertFalse(gate.exists())
+            else:
+                self.assertEqual(gate.read_bytes(), GCP_START_DATA)
+        self.assertEqual([c[1] for c in self.commands if c[0] == 'start'], [PORTAL_UNIT])
 
     def test_legacy_proxy_gate_is_upgraded(self):
         path = self.systemd / 'hysteria-server.service.d' / DROPIN

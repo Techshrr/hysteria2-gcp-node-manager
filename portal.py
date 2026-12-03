@@ -86,6 +86,8 @@ try:
         initialize_state as _gcp_initialize_state,
         load_config as _gcp_load_config,
         poll_once as _gcp_poll_once,
+        policy_transaction as _gcp_policy_transaction,
+        PolicyBusy as _GCPPolicyBusy,
         quota_status as _gcp_quota_status,
         read_status as _gcp_read_status,
         reset_state as _gcp_reset_state,
@@ -11381,6 +11383,8 @@ def serve(path):
         if identity is None:
             raise RuntimeError('Compute Engine identity unavailable')
         config = _gcp_load_config(GCP_QUOTA_CONFIG_PATH)
+        if not _gcp_identity_matches(identity, config['identity']):
+            raise RuntimeError('Compute Engine identity changed')
         checked = config['tier_checked_at']
         wall = int(time.time())
         if checked <= 0 or wall < checked or wall - checked >= 21600:
@@ -11561,9 +11565,21 @@ def serve(path):
                 if os.path.lexists(GCP_QUOTA_CONFIG_PATH):
                     if not _GCP_RUNTIME_AVAILABLE:
                         raise RuntimeError('GCP runtime import failed: ' + _GCP_RUNTIME_IMPORT_ERROR)
-                    _gcp_poll_once(
-                        GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR, _gcp_apply_suspension,
-                        identity_reader=_gcp_worker_identity)
+                    try:
+                        with _gcp_policy_transaction(GCP_QUOTA_CONFIG_PATH):
+                            try:
+                                _gcp_poll_once(
+                                    GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR, _gcp_apply_suspension,
+                                    identity_reader=_gcp_worker_identity)
+                            except Exception as exc:
+                                try:
+                                    _gcp_apply_suspension(True)
+                                except Exception:
+                                    pass
+                                print('[gcp-quota] guard failed closed: ' + type(exc).__name__, file=sys.stderr)
+                    except _GCPPolicyBusy:
+                        # A serialized operator operation owns the policy; retry next tick.
+                        pass
             except (SystemExit, KeyboardInterrupt):
                 raise
             except Exception as exc:
@@ -19974,6 +19990,19 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 return status
 
             try:
+                with _gcp_policy_transaction(GCP_QUOTA_CONFIG_PATH):
+                    return self._apply_gcp_quota_action(action, params, _status_payload)
+            except _GCPPolicyBusy:
+                return self.reply_json(409, {'ok': False, 'error': 'GCP 保护操作正在进行，请稍后重试'})
+            except PermissionError:
+                return self.reply_json(403, {'ok': False,
+                    'error': 'Compute Engine 只读 API 权限不足；需要 compute.readonly OAuth scope 与 compute.instances.get IAM 权限'})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False, 'error': 'GCP guard operation failed: ' + type(exc).__name__})
+
+        def _apply_gcp_quota_action(self, action, params, _status_payload):
+            """Called only under the GCP policy transaction lock."""
+            try:
                 config = (_gcp_load_config(GCP_QUOTA_CONFIG_PATH)
                           if os.path.lexists(GCP_QUOTA_CONFIG_PATH) else _gcp_default_config())
 
@@ -20047,6 +20076,13 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 if action == 'disable':
                     if not config['enabled']:
                         return self.reply_json(200, {'ok': True, 'quota': _status_payload(), 'message': '保护已关闭'})
+                    if _status_payload().get('suspended'):
+                        return self.reply_json(409, {'ok': False,
+                            'error': '保护仍处于停用状态；不能通过关闭功能解除停服'})
+                    # Account the latest physical counters before permitting disable.
+                    # A cached status is not enough to establish current headroom.
+                    _gcp_poll_once(GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR,
+                                   _gcp_apply_suspension, identity_reader=_gcp_worker_identity)
                     status = _status_payload()
                     if status.get('tripped') or status.get('suspended'):
                         return self.reply_json(409, {'ok': False,
@@ -20059,7 +20095,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 if not config['enabled'] or config['network_tier'] != 'STANDARD':
                     return self.reply_json(409, {'ok': False, 'error': '只有已启用且 Standard Tier 已验证的配置可以重置'})
                 confirmed = params.get('confirm_reset')
-                if confirmed not in (True, 'true', 'yes', 'RESET_GCP_USAGE'):
+                if confirmed is not True and confirmed not in ('true', 'yes', 'RESET_GCP_USAGE'):
                     return self.reply_json(400, {'ok': False, 'error': '缺少明确的流量账本重置确认'})
                 identity = _gcp_discover()
                 if not _gcp_identity_matches(identity, config['identity']):

@@ -220,3 +220,7 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 `python3 -m gcp_node.reconcile --help` 提供独立离线账户用量核算。按账号、项目、SKU 与计价单位聚合正用量及负调整，支持项目为空的账号级用量；使用独立审阅的 SKU ID 清单、CSV/策略 SHA-256、Pacific 用量月份、覆盖范围、导出水位与新鲜度。默认保守合计 200 GiB / 账号 / 月，未知 SKU、负调整、不完整范围、过期报告或无 Standard 证据时不输出余量估计。输出明确是人工报告估计，不是 Google 已认证的账单或真实剩余额度。不会修改本机 195 GiB 保护、不自动创建导出或查询 BigQuery。参见架构说明中的输入格式。
 
 可显式增加 `--publish-directory /etc/hysteria`，以节点目录所有者权限将完整人工报告原子替换到私有文件 `gcp-account-report.json`。管理门户的 GCP 卡片只展示已报告 Standard / Google 服务用量、覆盖时间及保守余量估计，读取时重新核验时效与完整性，不显示账户或项目 ID；不改变旧 API 的本机保护字段。未导入、错误或过期不会停止本机保护。
+
+### GCP 配额启用节点的保护性放行（实验性）
+
+新 `release-gcp-proxies` 入口仅在门户健康、没有本地通用配额或其它停用原因、GCP 配额保持启用时执行。重新验证 GCP 实例与 Standard Tier，继续原账本计量，不建立新基线；为自有代理服务加载独立持久化启动检查，预读当前 TX、连续性及网络等级证据时效。任何失败保留代理 hold，成功仅解除 hold 并列出之前活动的代理，不自动启动服务。旧签名版本缺少启动检查时拒绝此操作；现有 guard 在回退到不支持版本时会阻止代理启动，须在隔离环境验证相应恢复流程。通用本地配额与多重停用原因的自动服务恢复、真实 GCP 验收仍未完成。

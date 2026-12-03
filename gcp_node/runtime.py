@@ -3,7 +3,10 @@
 This is a conservative per-instance physical-TX cap, not a billing-account
 balance and not a billable-SKU classifier. It never exempts traffic.
 """
+import contextlib
+import fcntl
 import json
+import time
 import os
 from pathlib import Path
 import re
@@ -205,6 +208,77 @@ def load_config(path):
         raise ValueError('GCP config exceeds size limit')
     config = json.loads(payload.decode('ascii'), object_pairs_hook=_unique_object)
     return validate_config(config)
+
+
+class PolicyBusy(RuntimeError):
+    """A different cooperative quota operation owns the transaction lock."""
+
+
+@contextlib.contextmanager
+def policy_transaction(config_path):
+    """Serialize portal quota mutations, polling and maintenance release.
+
+    This lock is separate from the ledger lock; callers take policy first,
+    ledger second. Never delete the lock file. Uncooperative root writers
+    remain outside the model.
+    """
+    parent = Path(config_path).parent
+    _check_directory(parent)
+    fd = os.open(parent / '.gcp-policy.lock',
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        _check_regular_fd(fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise PolicyBusy('another GCP quota operation is in progress') from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def startup_check(config_path, state_directory, *, sample_reader=read_sample, clock=time.time):
+    """Check a prospective current TX sample without rewriting the ledger.
+
+    No network or cloud credential lookup from a proxy's systemd pre-start
+    context. Boot/interface continuity, current counters and cached tier
+    freshness must be valid. The live portal owns ongoing accounting.
+    A caller must not interpret a pass as account-wide free usage.
+    """
+    config = load_config(config_path)
+    if not config['enabled']:
+        return {'enabled': False, 'prospective_used_bytes': None}
+    now = int(clock())
+    checked = config['tier_checked_at']
+    if not 0 <= now - checked < 21600:
+        raise RuntimeError('GCP network-tier evidence is stale or invalid')
+    store = StateStore(state_directory)
+    with store.locked():
+        prior = store.load()
+        if [row[0] for row in prior.sample.interfaces] != config['interfaces']:
+            raise RuntimeError('GCP configured interfaces differ from ledger')
+        current = sample_reader(config['interfaces'])
+        if not 0 <= int(clock()) - current.timestamp <= 10:
+            raise RuntimeError('GCP startup sample is stale or invalid')
+        if current == prior.sample:
+            # An exact duplicate cannot prove new collector activity.
+            raise RuntimeError('GCP startup sample did not advance')
+        prospective = prior.advance(current)
+        if prospective.ledger.should_trip(config['limit_bytes']):
+            raise RuntimeError('GCP quota exceeded or continuity uncertain')
+        if load_config(config_path) != config:
+            raise RuntimeError('GCP policy changed during startup check')
+    return {'enabled': True, 'prospective_used_bytes': prospective.ledger.protective_tx,
+            'limit_bytes': config['limit_bytes'], 'cycle': prospective.cycle}
+
+
+def enforce_startup_guard():
+    """Fixed local paths for an owned systemd drop-in; fail with no secret data."""
+    try:
+        startup_check(Path('/etc/hysteria/gcp-node-manager.json'),
+                      Path('/etc/hysteria/gcp-node-manager-state'))
+    except Exception:
+        raise SystemExit('GCP proxy startup refused: quota evidence unavailable or unsafe') from None
 
 
 def identity_matches(identity, stored):

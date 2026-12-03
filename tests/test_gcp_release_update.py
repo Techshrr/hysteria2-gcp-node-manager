@@ -46,8 +46,12 @@ class PortalUpdateTests(unittest.TestCase):
         subprocess.run(['/usr/bin/openssl', *args], check=True, timeout=5,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def package(self, marker, required):
+    def package(self, marker, required, *, overrides=None):
         files = {p: (marker + ':' + p).encode() for p in required}
+        if overrides:
+            if not set(overrides) <= set(files):
+                raise ValueError('fixture override outside required set')
+            files.update(overrides)
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, 'w') as archive:
             for name, data in sorted(files.items()):

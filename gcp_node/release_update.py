@@ -7,6 +7,7 @@ No migration, core-binary update, configuration change or quota reset.
 Use only on an authorized isolated host until systemd orchestration is tested.
 """
 import argparse
+import ast
 import contextlib
 import fcntl
 import hashlib
@@ -304,6 +305,13 @@ MAINTENANCE = '.signed-portal-maintenance.json'
 PROXY_HOLD = '.signed-portal-proxy-hold.json'
 PORTAL_UNIT = 'hysteria-portal.service'
 DROPIN = '90-hy2-signed-maintenance.conf'
+GCP_START_DROPIN = '91-hy2-gcp-startup-guard.conf'
+GCP_START_DATA = (
+    '# Managed GCP quota startup guard; fail closed on missing evidence.\n'
+    '[Service]\n'
+    'ExecStartPre=/usr/bin/python3 -I -B -c "import sys; sys.path.insert(0, \'/etc/hysteria\'); '
+    'from gcp_node.runtime import enforce_startup_guard; enforce_startup_guard()"\n'
+).encode('ascii')
 UNITS = {
     'hysteria-portal.service': '/usr/bin/python3 /etc/hysteria/portal.py serve /etc/hysteria/portal.json',
     'hysteria-server.service': '/usr/local/bin/hysteria server -c /etc/hysteria/config.yaml',
@@ -398,8 +406,8 @@ def http_health(port):
         connection.close()
 
 
-def proxy_release_policy(root):
-    """Do not automatically clear any enabled or uncertain quota policy."""
+def proxy_release_policy(root, *, allow_gcp_enabled=False):
+    """Never clear suspension or local quota policy; GCP has a separate verified path."""
     raw, _ = _read(root / 'portal.json')
     obj = json.loads(raw, object_pairs_hook=_unique_object)
     if type(obj) is not dict:
@@ -415,7 +423,7 @@ def proxy_release_policy(root):
     config = root / 'gcp-node-manager.json'
     if os.path.lexists(config):
         from .runtime import load_config
-        if load_config(config)['enabled'] is not False:
+        if load_config(config)['enabled'] is not False and not allow_gcp_enabled:
             return 'gcp_quota_enabled'
     return None
 
@@ -503,12 +511,19 @@ class SystemdMaintenance:
             if unit == 'gost.service':
                 _read(self.root / '.hy2-gost-owned', 4096)
             allowed = {str(gate)}
+            startup_gate = gate.parent / GCP_START_DROPIN
+            if unit != PORTAL_UNIT and os.path.lexists(startup_gate):
+                if _read(startup_gate, 4096) != (GCP_START_DATA, 0o644):
+                    raise ValueError('foreign GCP startup guard: ' + unit)
+                allowed.add(str(startup_gate))
             if unit == 'hysteria-server.service':
                 allowed.add(str(gate.parent / 'loglevel.conf'))
             dropins = set(status['DropInPaths'].split())
             if not dropins <= allowed:
                 raise ValueError('unreviewed systemd override: ' + unit)
-            for dropin in dropins - {str(gate)}:
+            if str(startup_gate) in allowed and str(startup_gate) not in dropins:
+                raise ValueError('GCP startup guard not loaded: ' + unit)
+            for dropin in dropins - {str(gate), str(startup_gate)}:
                 raw, _ = _read(Path(dropin), 8192)
                 for line in raw.decode('utf-8').splitlines():
                     line = line.strip()
@@ -689,6 +704,88 @@ class SystemdMaintenance:
                 raise
         return {'verified_release': identifier, 'portal_healthy': True, 'proxies_held': True}
 
+    def release_gcp_proxies(self, package, *, version, probe=http_health):
+        """Explicitly release a GCP-only healthy node, with a persistent startup guard.
+
+        No local quota or controller suspension is cleared. Every later
+        managed proxy start checks current local counter continuity and limit.
+        This does not start any proxy, verify protocol handshakes or bypass
+        the portal's normal quota worker. Use only on isolated test hosts.
+        """
+        from .runtime import (policy_transaction, load_config, save_config,
+                              identity_matches, startup_check, poll_once)
+        from .discovery import discover
+        from .compute_api import read_network_tier
+
+        identifier, files = _verify(package, self.updater.public_key,
+                                    self.updater.pin, version, previous=True)
+        # Older signed bundles do not supply this guard. Fail closed rather
+        # than install a service pre-start command that they cannot support.
+        try:
+            syntax = ast.parse(files['gcp_node/runtime.py'])
+        except (SyntaxError, ValueError) as error:
+            raise ValueError('selected release has invalid runtime source') from error
+        if not any(isinstance(n, ast.FunctionDef) and n.name == 'enforce_startup_guard'
+                   for n in syntax.body):
+            raise ValueError('selected release lacks GCP startup guard')
+        config_path = self.root / 'gcp-node-manager.json'
+        state_path = self.root / 'gcp-node-manager-state'
+        with self.updater._locked(), policy_transaction(config_path):
+            hold, units = self._verify_held(identifier, files)
+            if units[PORTAL_UNIT]['ActiveState'] != 'active' or units[PORTAL_UNIT]['Job']:
+                raise RuntimeError('portal must be running before proxy release')
+            if probe(portal_port(self.root)) is not True:
+                raise RuntimeError('portal health check failed')
+            reason = proxy_release_policy(self.root, allow_gcp_enabled=True)
+            if reason is not None:
+                raise RuntimeError('proxy hold retained: ' + reason)
+            config = load_config(config_path)
+            if not config['enabled']:
+                raise ValueError('GCP-only release requires enabled GCP quota')
+            identity = discover()
+            if not identity_matches(identity, config['identity']):
+                raise RuntimeError('GCP identity changed; proxy hold retained')
+            tier = read_network_tier(identity)
+            if (tier.status != 'verified' or tier.tiers != ('STANDARD',)
+                    or (tier.project_id, tier.zone, tier.instance_name, tier.instance_id) !=
+                    (identity.project_id, identity.zone, identity.instance_name, identity.instance_id)):
+                raise RuntimeError('GCP network tier verification failed; proxy hold retained')
+            refreshed = dict(config, tier_checked_at=tier.checked_at)
+            save_config(config_path, refreshed)
+            trips = []
+            # Advance the original ledger with real counters, not a new baseline.
+            state = poll_once(config_path, state_path, trips.append,
+                              identity_reader=lambda: identity)
+            if state is None or trips != [False]:
+                raise RuntimeError('GCP quota exceeded or uncertain; proxy hold retained')
+            evidence = startup_check(config_path, state_path)
+            for name in units:
+                if name == PORTAL_UNIT:
+                    continue
+                path = self._gate_path(name).parent / GCP_START_DROPIN
+                if os.path.lexists(path):
+                    if _read(path, 4096) != (GCP_START_DATA, 0o644):
+                        raise ValueError('foreign GCP startup guard')
+                else:
+                    _replace(path, GCP_START_DATA, 0o644)
+            _must_run(self.run, 'daemon-reload')
+            hold, units = self._verify_held(identifier, files)
+            for name, status in units.items():
+                if name != PORTAL_UNIT and str(self._gate_path(name).parent / GCP_START_DROPIN) not in status['DropInPaths'].split():
+                    raise RuntimeError('GCP startup guard not active')
+            if (units[PORTAL_UNIT]['ActiveState'] != 'active' or units[PORTAL_UNIT]['Job']
+                    or probe(portal_port(self.root)) is not True
+                    or proxy_release_policy(self.root, allow_gcp_enabled=True) is not None
+                    or load_config(config_path) != refreshed):
+                raise RuntimeError('policy or portal changed; proxy hold retained')
+            evidence = startup_check(config_path, state_path)
+            (self.root / PROXY_HOLD).unlink()
+            _sync(self.root)
+        return {'verified_release': identifier, 'proxies_held': False,
+                'gcp_startup_guard_installed': True, 'gcp_evidence': evidence,
+                'previously_active_proxies': [u for u in hold['active'] if u != PORTAL_UNIT],
+                'services_started': [], 'quota_reset': False}
+
     def release_proxies(self, package, *, version, probe=http_health):
         """Explicit gate removal only; no automatic proxy start or quota reset."""
         identifier, files = _verify(package, self.updater.public_key,
@@ -717,7 +814,7 @@ SNAPSHOT_REQUIRED = frozenset({'config.yaml', 'portal.json', 'portal-access.json
 SNAPSHOT_OPTIONAL = frozenset({
     'usage-meter-config.json', 'xray.json', 'gost.yml', 'anytls.json', 'tuic.json',
     'cert/server.crt', 'cert/server.key', 'cert-selfheal.json',
-    'gcp-node-manager.json', 'gcp-node-manager-state/ledger.json',
+    'gcp-node-manager.json', 'gcp-node-manager-state/ledger.json', 'gcp-account-report.json',
 })
 SNAPSHOT_FILES = SNAPSHOT_REQUIRED | SNAPSHOT_OPTIONAL
 SNAPSHOT_MANIFEST = 'snapshot.json'
@@ -1124,7 +1221,7 @@ def main(argv=None):
     encrypt.add_argument('--snapshot', required=True)
     for name in ('ciphertext', 'ciphertext-sha256', 'private-key'):
         decrypt.add_argument('--' + name, required=True)
-    for action in ('apply', 'recover', 'leave', 'resume-portal', 'release-proxies'):
+    for action in ('apply', 'recover', 'leave', 'resume-portal', 'release-proxies', 'release-gcp-proxies'):
         command = commands.add_parser(action)
         for prefix in (('previous', 'candidate') if action in ('apply', 'recover') else ('selected',)):
             for suffix in ('manifest', 'archive', 'signature', 'version'):
@@ -1166,9 +1263,10 @@ def main(argv=None):
         elif args.command == 'snapshot-data':
             result = create_data_snapshot(maintenance, _artifact(args, 'selected'),
                                           version=args.selected_version, parent=args.parent)
-        elif args.command in ('leave', 'resume-portal', 'release-proxies'):
+        elif args.command in ('leave', 'resume-portal', 'release-proxies', 'release-gcp-proxies'):
             operation = {'leave': maintenance.leave, 'resume-portal': maintenance.resume_portal,
-                         'release-proxies': maintenance.release_proxies}[args.command]
+                         'release-proxies': maintenance.release_proxies,
+                         'release-gcp-proxies': maintenance.release_gcp_proxies}[args.command]
             result = operation(_artifact(args, 'selected'), version=args.selected_version)
         else:
             previous = _artifact(args, 'previous')
