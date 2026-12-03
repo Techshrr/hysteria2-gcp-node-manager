@@ -363,6 +363,103 @@ class SystemdMaintenanceTests(unittest.TestCase):
             create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
         self.assertEqual(list(self.output.iterdir()), [])
 
+    def configuration_restore_fixture(self):
+        from gcp_node.release_update import create_data_snapshot
+        self.snapshot_fixture()
+        config = self.node / 'config.yaml'
+        config.write_text('listen: :443\n')
+        previous = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        config.write_text('listen: :8443\n')
+        candidate = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        config.write_text('listen: :443\n')
+        return dict(version=VERSION, before=previous['directory'],
+                    before_sha256=previous['manifest_sha256'], candidate=candidate['directory'],
+                    candidate_sha256=candidate['manifest_sha256'])
+
+    def test_configuration_restore_applies_only_allowed_files_and_retains_hold(self):
+        from gcp_node.release_update import restore_configuration
+        args = self.configuration_restore_fixture()
+        portal_before = self.config.read_bytes()
+        result = restore_configuration(self.maintenance, self.old, **args)
+        self.assertEqual(result['changed_files'], ['config.yaml'])
+        self.assertEqual((self.node / 'config.yaml').read_text(), 'listen: :8443\n')
+        self.assertEqual(self.config.read_bytes(), portal_before)
+        self.assertTrue(self.maintenance.quiesced())
+        self.assertTrue((self.node / JOURNAL).exists())
+        self.assertTrue(result['review_pending'])
+        self.assertFalse(result['host_configuration_validated_by_tool'])
+        with self.assertRaises(PermissionError):
+            restore_configuration(self.maintenance, self.old, commit=True, **args)
+        with self.assertRaisesRegex(RuntimeError, 'unfinished'):
+            self.maintenance.leave(self.old, version=VERSION, validate=lambda _: True)
+        result = restore_configuration(self.maintenance, self.old, commit=True, reviewed=True, **args)
+        self.assertFalse(result['review_pending'])
+        self.assertTrue(result['operator_review_acknowledged'])
+        self.assertFalse((self.node / JOURNAL).exists())
+        self.assertFalse(any(c[0] == 'start' for c in self.commands))
+
+    def test_configuration_restore_refuses_live_cas_and_protected_data_changes(self):
+        from gcp_node.release_update import restore_configuration, create_data_snapshot
+        args = self.configuration_restore_fixture()
+        self.config.write_text(json.dumps({'port': 12345, 'users': {},
+                                           'token': 'fixture', 'auth_hash': 'fixture'}))
+        with self.assertRaisesRegex(ValueError, 'unexpected live data'):
+            restore_configuration(self.maintenance, self.old, **args)
+        candidate = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        args.update(candidate=candidate['directory'], candidate_sha256=candidate['manifest_sha256'])
+        with self.assertRaisesRegex(ValueError, 'protected'):
+            restore_configuration(self.maintenance, self.old, **args)
+        self.assertFalse((self.node / JOURNAL).exists())
+
+    def test_configuration_restore_interruption_recovers_and_blocks_leave(self):
+        from unittest.mock import patch
+        from gcp_node.release_update import restore_configuration, _replace
+        args = self.configuration_restore_fixture()
+        def interrupt(path, payload, mode):
+            _replace(path, payload, mode)
+            if path == self.node / 'config.yaml':
+                raise KeyboardInterrupt
+        with patch('gcp_node.release_update._replace', side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                restore_configuration(self.maintenance, self.old, **args)
+        self.assertEqual((self.node / 'config.yaml').read_text(), 'listen: :8443\n')
+        self.assertTrue((self.node / JOURNAL).exists())
+        with self.assertRaisesRegex(RuntimeError, 'unfinished'):
+            self.maintenance.leave(self.old, version=VERSION, validate=lambda _: True)
+        restore_configuration(self.maintenance, self.old, recover=True, **args)
+        self.assertEqual((self.node / 'config.yaml').read_text(), 'listen: :443\n')
+        self.assertFalse((self.node / JOURNAL).exists())
+        self.assertTrue(self.maintenance.quiesced())
+
+    def test_configuration_restore_failure_rolls_back_and_refuses_unknown_state(self):
+        from unittest.mock import patch
+        from gcp_node.release_update import restore_configuration, _replace
+        args = self.configuration_restore_fixture()
+        target = self.node / 'config.yaml'
+        def fail(path, payload, mode):
+            if path == target and payload == b'listen: :8443\n':
+                raise OSError('fixture failure')
+            _replace(path, payload, mode)
+        with patch('gcp_node.release_update._replace', side_effect=fail):
+            with self.assertRaisesRegex(OSError, 'fixture failure'):
+                restore_configuration(self.maintenance, self.old, **args)
+        self.assertEqual(target.read_text(), 'listen: :443\n')
+        self.assertFalse((self.node / JOURNAL).exists())
+        def interrupt(path, payload, mode):
+            _replace(path, payload, mode)
+            if path == target:
+                raise KeyboardInterrupt
+        with patch('gcp_node.release_update._replace', side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                restore_configuration(self.maintenance, self.old, **args)
+        target.write_text('foreign edit\n')
+        with self.assertRaisesRegex(RuntimeError, 'not completely restored'):
+            restore_configuration(self.maintenance, self.old, commit=True, reviewed=True, **args)
+        with self.assertRaisesRegex(ValueError, 'unexpected live data'):
+            restore_configuration(self.maintenance, self.old, recover=True, **args)
+        self.assertEqual(target.read_text(), 'foreign edit\n')
+        self.assertTrue((self.node / JOURNAL).exists())
+
     def test_snapshot_rejects_enabled_gcp_without_ledger(self):
         from gcp_node.release_update import create_data_snapshot
         from gcp_node.runtime import save_config

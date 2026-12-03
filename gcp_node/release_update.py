@@ -1063,6 +1063,138 @@ def stage_data_snapshot(directory, expected_sha256, parent):
             'files': len(meta['files']), 'live_data_modified': False}
 
 
+# A recovery transaction deliberately permits only configuration material
+# that cannot independently roll back the stored user/accounting database.
+# The complete portal state and all auxiliary protocol/user/usage files must
+# match the destination's current snapshot byte-for-byte. This is not a
+# cross-host activation mechanism.
+RESTORABLE_DATA = frozenset({'config.yaml', 'cert/server.crt', 'cert/server.key'})
+
+
+def _restore_inputs(maintenance, package, version, before, before_sha256,
+                    candidate, candidate_sha256):
+    root = maintenance.root
+    identifier, code = _verify(package, maintenance.updater.public_key,
+                               maintenance.updater.pin, version, previous=True)
+    snapshots = []
+    for directory, digest in ((before, before_sha256), (candidate, candidate_sha256)):
+        source = Path(directory).absolute()
+        if source.resolve().is_relative_to(root.resolve()) or root.resolve().is_relative_to(source.resolve()):
+            raise ValueError('restore inputs must be independent of the live node')
+        meta = verify_data_snapshot(source, digest)
+        if meta['release'] != identifier:
+            raise ValueError('snapshot release does not match selected signed release')
+        files = {}
+        for name, record in sorted(meta['files'].items()):
+            payload, mode = _snapshot_read(source, name)
+            if mode != 0o600 or len(payload) != record['size'] or _digest(payload) != record['sha256']:
+                raise ValueError('restore input changed: ' + name)
+            files[name] = (payload, record['mode'])
+        snapshots.append(files)
+    old, new = snapshots
+    if set(old) != set(new):
+        raise ValueError('restore file sets differ; no implicit creation or deletion')
+    changed = sorted(name for name in old if old[name] != new[name])
+    if not changed:
+        raise ValueError('restore has no changes')
+    if not set(changed) <= RESTORABLE_DATA:
+        raise ValueError('restore would change protected user, quota or auxiliary data')
+    if any(old[name][1] != new[name][1] for name in changed):
+        raise ValueError('restore would change live file permissions')
+    return identifier, code, old, new, changed
+
+
+def _data_restore_journal(identifier, before_sha256, candidate_sha256, changed):
+    return {'schema': 1, 'kind': 'partial_configuration_restore', 'release': identifier,
+            'before': before_sha256, 'candidate': candidate_sha256, 'changed': changed}
+
+
+def _check_restore_live(root, old, new, changed, *, recovery=False):
+    live = _snapshot_collect(root)
+    if set(live) != set(old):
+        raise ValueError('live snapshot file set changed')
+    for name, value in live.items():
+        if value != old[name] and not (recovery and name in changed and value == new[name]):
+            raise ValueError('unexpected live data during restore: ' + name)
+    return live
+
+
+def _write_restore_set(maintenance, desired, other, changed):
+    root = maintenance.root
+    for name in changed:
+        if not maintenance.quiesced():
+            raise RuntimeError('maintenance no longer quiescent')
+        if _snapshot_read(root, name) not in (desired[name], other[name]):
+            raise ValueError('unexpected live data during write: ' + name)
+        if _snapshot_read(root, name) != desired[name]:
+            _replace(root / name, *desired[name])
+    if not maintenance.quiesced() or _snapshot_collect(root) != desired:
+        raise RuntimeError('restored data failed byte-exact verification')
+
+
+def restore_configuration(maintenance, package, *, version, before, before_sha256,
+                          candidate, candidate_sha256, recover=False, commit=False,
+                          reviewed=False):
+    """Apply or roll back a bounded configuration snapshot on an isolated node.
+
+    Both external, independently digest-verified snapshots must remain
+    available. The before snapshot is the exact live CAS/rollback image.
+    The existing signed-update journal blocks all managed starts and leave;
+    no service is started, and host-specific config requires separate
+    operator validation before exiting maintenance. User state and usage
+    cannot be overwritten, including disabled quotas and historical ledgers.
+    """
+    if recover and commit:
+        raise ValueError('choose one recovery operation')
+    if commit and reviewed is not True:
+        raise PermissionError('explicit independent host-configuration review required')
+    identifier, code, old, new, changed = _restore_inputs(
+        maintenance, package, version, before, before_sha256, candidate, candidate_sha256)
+    root = maintenance.root
+    expected = _data_restore_journal(identifier, before_sha256, candidate_sha256, changed)
+    journal = root / JOURNAL
+    with maintenance.updater._locked():
+        if not maintenance.quiesced():
+            raise RuntimeError('quiesced maintenance required for data restore')
+        maintenance.updater._snapshot(code)
+
+        def rollback():
+            _check_restore_live(root, old, new, changed, recovery=True)
+            _write_restore_set(maintenance, old, new, changed)
+            journal.unlink()
+            _sync(root)
+
+        if recover or commit:
+            raw, mode = _read(journal, 16384)
+            actual = json.loads(raw, object_pairs_hook=_unique_object)
+            if mode != 0o600 or type(actual) is not dict or actual != expected or type(actual.get('schema')) is not int:
+                raise ValueError('mismatched configuration recovery journal')
+            if recover:
+                rollback()
+            else:
+                if _snapshot_collect(root) != new or not maintenance.quiesced():
+                    raise RuntimeError('candidate not completely restored; recover before committing')
+                journal.unlink()
+                _sync(root)
+        else:
+            if os.path.lexists(journal):
+                raise RuntimeError('unfinished transaction; recover before restoring')
+            _check_restore_live(root, old, new, changed)
+            _replace(journal, json.dumps(expected, sort_keys=True).encode('ascii'), 0o600)
+            try:
+                _write_restore_set(maintenance, new, old, changed)
+            except Exception:
+                rollback()
+                raise
+            # Do not clear the journal merely because bytes were written. A
+            # separate explicit review/commit or recovery is required.
+    return {'verified_release': identifier, 'changed_files': changed,
+            'restored_to': 'before' if recover else 'candidate',
+            'maintenance_retained': True, 'review_pending': not (recover or commit),
+            'operator_review_acknowledged': commit, 'user_and_quota_data_modified': False,
+            'services_started': [], 'host_configuration_validated_by_tool': False}
+
+
 # OpenSSL CMS AuthEnvelopedData: AES-256-GCM with an RSA-OAEP SHA-256
 # recipient. No passphrases, keys or plaintext are passed as argv/environment.
 # The separately retained ciphertext and manifest digests bind the expected
@@ -1270,6 +1402,14 @@ def main(argv=None):
     encrypt.add_argument('--snapshot', required=True)
     for name in ('ciphertext', 'ciphertext-sha256', 'private-key'):
         decrypt.add_argument('--' + name, required=True)
+    for action in ('restore-config', 'recover-config', 'commit-config'):
+        command = commands.add_parser(action)
+        if action == 'commit-config':
+            command.add_argument('--confirm-host-review', action='store_true', required=True)
+        for name in ('before', 'before-sha256', 'candidate', 'candidate-sha256'):
+            command.add_argument('--' + name, required=True)
+        for suffix in ('manifest', 'archive', 'signature', 'version'):
+            command.add_argument('--selected-' + suffix, required=True)
     for action in ('apply', 'recover', 'leave', 'resume-portal', 'release-proxies', 'release-gcp-proxies'):
         command = commands.add_parser(action)
         for prefix in (('previous', 'candidate') if action in ('apply', 'recover') else ('selected',)):
@@ -1312,6 +1452,12 @@ def main(argv=None):
         elif args.command == 'snapshot-data':
             result = create_data_snapshot(maintenance, _artifact(args, 'selected'),
                                           version=args.selected_version, parent=args.parent)
+        elif args.command in ('restore-config', 'recover-config', 'commit-config'):
+            result = restore_configuration(maintenance, _artifact(args, 'selected'),
+                version=args.selected_version, before=args.before, before_sha256=args.before_sha256,
+                candidate=args.candidate, candidate_sha256=args.candidate_sha256,
+                recover=args.command == 'recover-config', commit=args.command == 'commit-config',
+                reviewed=getattr(args, 'confirm_host_review', False))
         elif args.command in ('leave', 'resume-portal', 'release-proxies', 'release-gcp-proxies'):
             operation = {'leave': maintenance.leave, 'resume-portal': maintenance.resume_portal,
                          'release-proxies': maintenance.release_proxies,
