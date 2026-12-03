@@ -491,14 +491,49 @@ def main():
             print('PASS real signed installation, upgrade and rollback lifecycle', flush=True)
             # Reinstall the current signed code before injecting an intentionally
             # unrecoverable test fault. Leave it stopped for runner disposal.
-            phase = 'signed upgrade for GCP fault acceptance'
-            maintenance.enter()
-            updater.apply(old, new, previous_version=version, candidate_version=version,
-                          quiesced=maintenance.quiesced, validate=offline_validate)
+            phase = 'GCP fault acceptance: enter maintenance'
+            marker = maintenance.enter()
+            require(set(marker['active']) == {'hysteria-server.service', 'hysteria-portal.service'},
+                    'unexpected pre-fault active service set')
+            phase = 'GCP fault acceptance: signed re-upgrade'
+            identifier = updater.apply(old, new, previous_version=version, candidate_version=version,
+                                       quiesced=maintenance.quiesced, validate=offline_validate)
+            require(identifier == hashlib.sha256(new[0]).hexdigest(), 'wrong pre-fault signed release')
+            phase = 'GCP fault acceptance: leave maintenance'
             maintenance.leave(new, version=version)
+            phase = 'GCP fault acceptance: resume portal'
             maintenance.resume_portal(new, version=version)
-            maintenance.release_proxies(new, version=version)
-            cmd('/usr/bin/systemctl', 'start', 'hysteria-server.service')
+            phase = 'GCP fault acceptance: release proxy hold'
+            release = maintenance.release_proxies(new, version=version)
+            require(release['previously_active_proxies'] == ['hysteria-server.service'],
+                    'unexpected pre-fault proxy release scope')
+            unit = 'hysteria-server.service'
+            require(maintenance._stopped(maintenance._show(unit)),
+                    'proxy not quiescent after hold release')
+            require(not any(os.path.lexists(root / n) for n in (MAINTENANCE, JOURNAL, PROXY_HOLD)),
+                    'pre-fault maintenance gate remains')
+            # The real installed core permits only five starts in 300 seconds.
+            # Fresh install, upgrade, configuration recovery, migration and
+            # rollback have deliberately exercised five healthy starts in quick
+            # succession. Reset only this owned, stopped unit's rate counter
+            # after authenticated release. Never reset while a hold is active
+            # or retry a failed start; the earlier negative gate test is intact.
+            phase = 'GCP fault acceptance: reset planned start budget'
+            cmd('/usr/bin/systemctl', 'reset-failed', unit)
+            require(maintenance._stopped(maintenance._show(unit)),
+                    'reset-failed unexpectedly started proxy')
+            phase = 'GCP fault acceptance: start released core'
+            result = subprocess.run(['/usr/bin/systemctl', 'start', unit],
+                                    capture_output=True, timeout=45)
+            if result.returncode:
+                status = cmd('/usr/bin/systemctl', 'show', '--property=ActiveState',
+                             '--property=SubState', '--property=Result', unit).decode('utf-8')
+                # These fixed systemd enum properties contain no credentials.
+                print('core start status: ' + '; '.join(status.splitlines()), flush=True)
+                raise RuntimeError('released core start failed: exit=' + str(result.returncode))
+            phase = 'GCP fault acceptance: verify real baseline'
+            require(credential_state(root) == before, 'pre-fault credentials changed')
+            test_real_connection(root, work, 'pre-fault baseline')
             phase = 'orphaned GCP state'
             exercise_orphaned_gcp_state(root)
     except Exception as error:
