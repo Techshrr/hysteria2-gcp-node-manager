@@ -388,6 +388,40 @@ def exercise_orphaned_gcp_state(root):
     print('PASS orphaned GCP state stops real core and survives portal restart', flush=True)
 
 
+def exercise_fresh_core_guard(root, maintenance):
+    """Verify the current installer's real core pre-start gate, not a drop-in fixture."""
+    from gcp_node.release_update import http_health
+    unit = 'hysteria-server.service'
+    config = root / 'gcp-node-manager.json'
+    state = root / 'gcp-node-manager-state'
+    require(not os.path.lexists(config) and not os.path.lexists(state),
+            'unexpected fresh-install GCP policy')
+    installed = cmd('/usr/bin/systemctl', 'show', '--property=ExecStartPre',
+                    '--value', unit)
+    require(b'enforce_startup_guard' in installed, 'installed core boot guard missing')
+    cmd('/usr/bin/systemctl', 'stop', unit)
+    require(maintenance._stopped(maintenance._show(unit)), 'core not stopped for guard test')
+    state.mkdir(mode=0o700)
+    try:
+        result = subprocess.run(['/usr/bin/systemctl', 'start', unit],
+                                capture_output=True, timeout=45)
+        require(result.returncode != 0, 'fresh core started with orphaned GCP state')
+        # A failed ExecStartPre can schedule a retry. Cancel that job after
+        # verifying the refusal; do not hide a successful start or reset it.
+        require(maintenance._show(unit)['ActiveState'] != 'active',
+                'fresh core running despite startup refusal')
+    finally:
+        cmd('/usr/bin/systemctl', 'stop', unit)
+    require(maintenance._stopped(maintenance._show(unit)), 'refused core not quiescent')
+    def persisted():
+        suspension = read_json(root, 'portal.json').get('traffic_suspend', {})
+        return suspension.get('suspended') is True and 'gcp_quota' in suspension.get('reasons', [])
+    wait_for(persisted, 'fresh core GCP suspension persisted', timeout=45)
+    require(http_health(read_json(root, 'portal.json')['port']), 'fresh core guard stopped portal')
+    require(not os.path.lexists(config), 'fresh core guard reconstructed policy')
+    print('PASS current signed fresh install: real core boot gate refuses orphaned GCP state', flush=True)
+
+
 def package(path):
     return tuple((Path(path) / name).read_bytes()
                  for name in ('manifest.json', 'bundle.zip', 'manifest.sig'))
@@ -397,8 +431,9 @@ def main():
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and
             os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted' and os.geteuid() == 0,
             'authorized GitHub-hosted root runner required')
-    require(len(sys.argv) == 6 and Path('/run/systemd/system').is_dir(), 'invalid CI runtime')
-    repo, old_path, new_path, public_path, version = sys.argv[1:]
+    require(len(sys.argv) == 7 and Path('/run/systemd/system').is_dir(), 'invalid CI runtime')
+    repo, old_path, new_path, public_path, version, mode = sys.argv[1:]
+    require(mode in ('lifecycle', 'fresh-current'), 'invalid test mode')
     sys.path.insert(0, str(Path(repo).resolve(strict=True)))
     from gcp_node.release_install import supervised_install, check_fresh_host, RECEIPT
     from gcp_node.release_stage import stage_release
@@ -433,12 +468,13 @@ def main():
             work = Path(directory)
             phase = 'signed fresh installation'
             print('RUN ' + phase, flush=True)
-            stage = stage_release(work, *old, public, pin, expected_version=version)
+            initial = new if mode == 'fresh-current' else old
+            stage = stage_release(work, *initial, public, pin, expected_version=version)
             with (work / 'install.log').open('wb') as log:
                 def execute(args, **kwargs):
                     return subprocess.run(args, **kwargs, stdin=subprocess.DEVNULL,
                                           stdout=log, stderr=subprocess.STDOUT, timeout=720)
-                receipt = supervised_install(stage, old, public, pin, version=version,
+                receipt = supervised_install(stage, initial, public, pin, version=version,
                     inherited={'HY2_CERT_TYPE': '1',
                                'HY2_PORT': str(free_port(socket.SOCK_DGRAM, outside_hopping=True)),
                                'HY2_PASSWORD': secrets.token_hex(24), 'HY2_LOG_LEVEL': 'warn'},
@@ -452,6 +488,10 @@ def main():
             test_real_connection(root, work, 'fresh install')
             updater = PortalUpdate(root, public, pin)
             maintenance = SystemdMaintenance(updater)
+            if mode == 'fresh-current':
+                phase = 'current fresh install: boot guard'
+                exercise_fresh_core_guard(root, maintenance)
+                return
             for label, previous, candidate in (('upgrade', old, new), ('rollback', new, old)):
                 phase = label
                 print('RUN signed ' + phase, flush=True)

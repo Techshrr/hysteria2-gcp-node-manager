@@ -4062,6 +4062,9 @@ StartLimitBurst=5
 Type=simple
 User=root
 WorkingDirectory=${HY2_DIR}
+# Apply the same local GCP evidence check on every core start, including boot.
+# A never-configured node stays compatible with installations without GCP code.
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
 ExecStart=${HY2_BIN} server -c ${HY2_CONFIG}
 Restart=on-failure
 RestartSec=10

@@ -19,7 +19,11 @@ permissions:
 
 jobs:
   real-lifecycle:
-    name: Signed fresh install, real Hysteria handshake, upgrade and rollback
+    name: Signed node acceptance (${{ matrix.mode }})
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [lifecycle, fresh-current]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -53,4 +57,4 @@ jobs:
           sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
             GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
             /usr/bin/python3 -I -B "$PWD/tests/gcp_live_lifecycle_ci.py" \
-            "$PWD" "$old" "$new" "$work/public.der" "$version"
+            "$PWD" "$old" "$new" "$work/public.der" "$version" "${{ matrix.mode }}"
