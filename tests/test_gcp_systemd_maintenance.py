@@ -460,6 +460,101 @@ class SystemdMaintenanceTests(unittest.TestCase):
         self.assertEqual(target.read_text(), 'foreign edit\n')
         self.assertTrue((self.node / JOURNAL).exists())
 
+    def migration_fixture(self):
+        from gcp_node.release_update import create_data_snapshot
+        self.snapshot_fixture()
+        customer = {'password': 'customer-secret', 'used_bytes': 80, 'limit_bytes': 100,
+                    'ip_limit': 2, 'expires_at': 2000000000, 'status': 'active'}
+        source = {'port': 12345, 'token': 'source-token', 'auth_hash': 'source-hash',
+                  'users': {'customer': customer, 'admin_master': {'password': 'source-master'}},
+                  'usage_meter': {'totals': {'customer': {'hysteria': 100}},
+                                  'adjustments': {'customer': -20},
+                                  'sources': {'hysteria': {'epoch': 'source-epoch', 'counters': {}}}}}
+        self.config.write_text(json.dumps(source))
+        src = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        dest = {'port': 23456, 'token': 'target-token', 'auth_hash': 'target-hash',
+                'users': {'admin_master': {'password': 'target-master', 'used_bytes': 7}},
+                'usage_meter': {'totals': {'admin_master': {'hysteria': 7}},
+                                'sources': {'hysteria': {'epoch': 'target-epoch', 'counters': {}}}}}
+        self.config.write_text(json.dumps(dest))
+        dst = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        return src, dst, customer, dest
+
+    def test_offline_migration_preserves_usage_and_target_identity(self):
+        from gcp_node.release_update import prepare_customer_migration, verify_data_snapshot
+        src, dst, customer, dest = self.migration_fixture()
+        before = self.config.read_bytes()
+        result = prepare_customer_migration(src['directory'], src['manifest_sha256'],
+            dst['directory'], dst['manifest_sha256'], self.output)
+        root = Path(result['directory'])
+        verify_data_snapshot(root, result['manifest_sha256'])
+        data = json.loads((root / 'portal.json').read_bytes())
+        self.assertEqual(data['users']['customer'], customer)
+        self.assertEqual(data['users']['admin_master'], dest['users']['admin_master'])
+        self.assertEqual(data['token'], 'target-token')
+        self.assertEqual(data['auth_hash'], 'target-hash')
+        self.assertEqual(data['port'], 23456)
+        self.assertEqual(data['usage_meter']['totals']['customer']['hysteria'], 100)
+        self.assertEqual(data['usage_meter']['adjustments']['customer'], -20)
+        self.assertEqual(data['usage_meter']['sources']['hysteria']['epoch'], 'target-epoch')
+        self.assertFalse(result['activation_supported'])
+        self.assertFalse(result['source_final_usage_verified'])
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_offline_migration_refuses_customer_collision_and_usage_mismatch(self):
+        from gcp_node.release_update import prepare_customer_migration, create_data_snapshot
+        src, dst, customer, dest = self.migration_fixture()
+        dest['users']['existing'] = customer
+        self.config.write_text(json.dumps(dest))
+        occupied = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        with self.assertRaisesRegex(ValueError, 'existing customers'):
+            prepare_customer_migration(src['directory'], src['manifest_sha256'],
+                occupied['directory'], occupied['manifest_sha256'], self.output)
+        data = json.loads((Path(src['directory']) / 'portal.json').read_bytes())
+        data['users']['customer']['used_bytes'] = 81
+        self.config.write_text(json.dumps(data))
+        inconsistent = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        with self.assertRaisesRegex(ValueError, 'differs from ledger'):
+            prepare_customer_migration(inconsistent['directory'], inconsistent['manifest_sha256'],
+                dst['directory'], dst['manifest_sha256'], self.output)
+
+    def test_offline_migration_refuses_gcp_ledger_and_auxiliary_protocol(self):
+        from gcp_node.release_update import prepare_customer_migration, create_data_snapshot
+        from gcp_node.runtime import save_config, initialize_state
+        from test_gcp_runtime import make_config, sample
+        src, dst, _, dest = self.migration_fixture()
+        config = make_config()
+        save_config(self.ledger, config)
+        initialize_state(config, self.node / 'gcp-node-manager-state',
+                         sample_reader=lambda _: sample(100))
+        guarded = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        with self.assertRaisesRegex(ValueError, 'GCP ledger'):
+            prepare_customer_migration(src['directory'], src['manifest_sha256'],
+                guarded['directory'], guarded['manifest_sha256'], self.output)
+        self.ledger.unlink()
+        (self.node / 'gcp-node-manager-state' / 'ledger.json').unlink()
+        dest['anytls_config'] = {'enabled': True}
+        self.config.write_text(json.dumps(dest))
+        auxiliary = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        with self.assertRaisesRegex(ValueError, 'auxiliary protocols'):
+            prepare_customer_migration(src['directory'], src['manifest_sha256'],
+                auxiliary['directory'], auxiliary['manifest_sha256'], self.output)
+
+    def test_offline_migration_legacy_usage_is_not_reset(self):
+        from gcp_node.release_update import prepare_customer_migration, create_data_snapshot
+        src, dst, _, _ = self.migration_fixture()
+        data = json.loads((Path(src['directory']) / 'portal.json').read_bytes())
+        data.pop('usage_meter')
+        self.config.write_text(json.dumps(data))
+        legacy = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        result = prepare_customer_migration(legacy['directory'], legacy['manifest_sha256'],
+            dst['directory'], dst['manifest_sha256'], self.output)
+        new = json.loads((Path(result['directory']) / 'portal.json').read_bytes())
+        self.assertEqual(new['users']['customer']['used_bytes'], 80)
+        self.assertEqual(new['usage_meter']['adjustments']['customer'], 80)
+        self.assertNotIn('customer', new['usage_meter']['totals'])
+        self.assertFalse(result['source_shutdown_verified'])
+
     def test_snapshot_rejects_enabled_gcp_without_ledger(self):
         from gcp_node.release_update import create_data_snapshot
         from gcp_node.runtime import save_config
