@@ -351,6 +351,12 @@ def _product_repository():
 
 GOST_SELFCHECK_PATH = Path('/usr/local/lib/hy2-gost-selfcheck')
 
+# 安全：代理用户不得访问节点本机/内网/云元数据（如 127.0.0.1 上的面板、
+# Docker 网段、169.254.169.254）。所有生成的 ACL 都以这些 reject 开头。
+PRIVATE_REJECT_RULES = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10', '0.0.0.0/8', '::1/128', 'fc00::/7', 'fe80::/10']
+
+GOST_SYSTEMD_IP_DENY = ' '.join(PRIVATE_REJECT_RULES)
+
 GOST_UNIT_CONTENT = (
     '[Unit]\n'
     'Description=GOST Proxy Service (SOCKS5/HTTP/HTTPS inbound)\n'
@@ -934,9 +940,6 @@ def strip_managed_outbounds(cfg_text):
     return '\n'.join(out)
 
 
-# 安全：代理用户不得访问节点本机/内网/云元数据（如 127.0.0.1 上的面板、
-# Docker 网段、169.254.169.254）。所有生成的 ACL 都以这些 reject 开头。
-PRIVATE_REJECT_RULES = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10', '0.0.0.0/8', '::1/128', 'fc00::/7', 'fe80::/10']
 
 
 
@@ -959,7 +962,6 @@ GOST_PRIVATE_BYPASS = 'hy2-private-guard'
 # resolver to literal public DNS IPs so lookups work without opening metadata.
 GOST_PUBLIC_RESOLVER = 'hy2-public-resolver'
 GOST_PUBLIC_DNS = ('8.8.8.8', '8.8.4.4')
-GOST_SYSTEMD_IP_DENY = ' '.join(PRIVATE_REJECT_RULES)
 XRAY_BLOCK_OUTBOUND_TAG = 'block-private'
 
 

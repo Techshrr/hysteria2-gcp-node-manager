@@ -1,6 +1,8 @@
 import ast
 from pathlib import Path
 import re
+import subprocess
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -9,6 +11,15 @@ ASSETS = ROOT / 'portal_assets.py'
 
 
 class GcpPortalIntegrationTests(unittest.TestCase):
+    def test_portal_import_and_generated_unit_are_valid(self):
+        # A parse-only check cannot detect a module-level forward reference.
+        result = subprocess.run(
+            [sys.executable, '-B', '-c',
+             "import portal; assert ('IPAddressDeny=' + ' '.join(portal.PRIVATE_REJECT_RULES)) in portal.GOST_UNIT_CONTENT.splitlines()"],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_gcp_reason_survives_suspend_state_normalization(self):
         source = PORTAL.read_text(encoding='utf-8')
         tree = ast.parse(source)

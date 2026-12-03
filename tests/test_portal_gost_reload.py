@@ -70,6 +70,10 @@ def _const(name):
                             + indent + '    ' + stmt + '\n'
                             + indent + '    __out = ' + name)
                     ns = {'GOST_SELFCHECK_PATH': Path(SELFCHECK_PATH)}
+                    if name == 'GOST_UNIT_CONTENT':
+                        ns['GOST_SYSTEMD_IP_DENY'] = _const('GOST_SYSTEMD_IP_DENY')
+                    elif name == 'GOST_SYSTEMD_IP_DENY':
+                        ns['PRIVATE_REJECT_RULES'] = _const('PRIVATE_REJECT_RULES')
                     exec(body, ns)                       # noqa: S102
                     return ns['__out']
     raise AssertionError('portal.py 里找不到常量 ' + name)

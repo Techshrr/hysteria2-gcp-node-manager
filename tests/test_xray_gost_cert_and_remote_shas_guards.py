@@ -106,6 +106,8 @@ class XrayGostCertAndRemoteShasGuardTests(unittest.TestCase):
                 'data': data,
                 'proxy_services': lambda d: d['proxy_services'],
                 'GOST_PRIVATE_BYPASS': 'private-bypass',
+                'GOST_PUBLIC_RESOLVER': 'test-resolver',
+                'GOST_PUBLIC_DNS': ('192.0.2.53',),
                 'PRIVATE_REJECT_RULES': ['127.0.0.0/8'],
                 'gost_written_ports': gost_written_ports,
                 'atomic_write_private': fake_atomic_write,
