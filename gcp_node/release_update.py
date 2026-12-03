@@ -6,6 +6,7 @@ Health validation here must be offline and must not start services.
 No migration, core-binary update, configuration change or quota reset.
 Use only on an authorized isolated host until systemd orchestration is tested.
 """
+import argparse
 import contextlib
 import fcntl
 import hashlib
@@ -14,9 +15,11 @@ import os
 import re
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 
-from .release_bundle import REQUIRED, MAX_FILE, MAX_MANIFEST, _unique_object
+from .release_bundle import REQUIRED, MAX_ARCHIVE, MAX_FILE, MAX_MANIFEST, _unique_object
+from .release_stage import read_regular
 from .signature import verify_signed_bundle
 
 JOURNAL = '.signed-portal-update.json'
@@ -289,3 +292,307 @@ class PortalUpdate:
             state = self._load_journal(old_id, new_id, old)
             self._recover(state, old, new, quiesced, validate)
         return old_id
+
+
+# Persistent gates do not depend on the Python files being upgraded. These
+# conditions apply before service start, including at boot. Unknown or foreign
+# services are refused rather than stopped or rewritten.
+MAINTENANCE = '.signed-portal-maintenance.json'
+DROPIN = '90-hy2-signed-maintenance.conf'
+UNITS = {
+    'hysteria-portal.service': '/usr/bin/python3 /etc/hysteria/portal.py serve /etc/hysteria/portal.json',
+    'hysteria-server.service': '/usr/local/bin/hysteria server -c /etc/hysteria/config.yaml',
+    'xray.service': '/usr/local/bin/xray run -c /etc/hysteria/xray.json',
+    'gost.service': '/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s',
+    'hy2-anytls.service': '/usr/local/bin/sing-box run -c /etc/hysteria/anytls.json',
+    'hy2-tuic.service': '/usr/local/bin/sing-box run -c /etc/hysteria/tuic.json',
+    'amneziawg-server.service': '/usr/local/bin/awg-quick up awg0',
+}
+DROPIN_DATA = (
+    '# Managed by Hysteria 2 GCP Node Manager; do not reset these conditions.\n'
+    '[Unit]\n'
+    'ConditionPathExists=!/etc/hysteria/' + MAINTENANCE + '\n'
+    'ConditionPathExists=!/etc/hysteria/' + JOURNAL + '\n'
+    '[Service]\n'
+    'ExecStartPre=/usr/bin/test ! -L /etc/hysteria/' + MAINTENANCE + '\n'
+    'ExecStartPre=/usr/bin/test ! -L /etc/hysteria/' + JOURNAL + '\n'
+).encode('ascii')
+_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
+
+
+def _systemctl(*args):
+    return subprocess.run(['/usr/bin/systemctl', *args], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding='utf-8', errors='strict',
+                          timeout=45, check=False, env=_ENV)
+
+
+def _must_run(run, *args):
+    result = run(*args)
+    if result.returncode != 0:
+        raise RuntimeError('systemctl failed: ' + ' '.join(args))
+    return result
+
+
+def offline_validate(root):
+    """Check the exact on-disk Python bundle in an isolated process, no service start."""
+    code = (
+        'import ast, pathlib, sys\n'
+        'root = pathlib.Path(sys.argv[1])\n'
+        'sys.path.insert(0, str(root))\n'
+        'for p in list(root.glob("portal*.py")) + list(root.glob("usage-meter-*-v1.py")) + list((root/"gcp_node").glob("*.py")):\n'
+        '    ast.parse(p.read_text(encoding="utf-8"), filename=str(p))\n'
+        'import portal, portal_assets\n'
+        'from gcp_node import runtime, sampling, accounting, release\n'
+        'assert callable(portal.serve) and callable(runtime.poll_once)\n'
+        'assert portal._GCP_RUNTIME_AVAILABLE is True\n'
+        'assert portal._GCP_GIB == accounting.GIB\n'
+    )
+    with tempfile.TemporaryDirectory(prefix='hy2-update-cache-') as cache:
+        result = subprocess.run(['/usr/bin/python3', '-I', '-B', '-X',
+                                 'pycache_prefix=' + cache, '-c', code, str(root)],
+                                cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=45, check=False, env=_ENV)
+    return result.returncode == 0
+
+
+class SystemdMaintenance:
+    """Persistent maintenance window for a dedicated, owned test node.
+
+    A successful enter never starts a service. A successful leave removes only
+    the maintenance marker, and only after authenticated source verification.
+    Restarting previously active proxies is deliberately an operator action:
+    their traffic-suspension and other policy state must be checked first.
+    All privileged callers must respect the shared core/portal locks; arbitrary
+    root-side modifications and direct binary launches are outside this model.
+    """
+
+    def __init__(self, updater, *, systemd_root=Path('/etc/systemd/system'),
+                 run=_systemctl):
+        self.updater = updater
+        self.root = updater.root
+        self.units_root = Path(systemd_root).absolute()
+        _directory(self.units_root)
+        self.run = run
+
+    def _show(self, unit):
+        fields = ('LoadState', 'FragmentPath', 'ActiveState', 'SubState',
+                  'DropInPaths', 'NeedDaemonReload', 'Job')
+        result = self.run('show', '--no-pager', '--all', '--property=' + ','.join(fields), unit)
+        if len(result.stdout) > 65536:
+            raise ValueError('oversized systemd unit status')
+        obj = {}
+        for line in result.stdout.splitlines():
+            key, sep, value = line.partition('=')
+            if not sep or key not in fields or key in obj:
+                raise ValueError('invalid systemd unit status')
+            obj[key] = value
+        if set(obj) != set(fields):
+            raise RuntimeError('incomplete systemd unit status: ' + unit)
+        if obj['Job'] == '0':
+            obj['Job'] = ''
+        if result.returncode and obj['LoadState'] != 'not-found':
+            raise RuntimeError('systemd unit inspection failed: ' + unit)
+        return obj
+
+    def _gate_path(self, unit):
+        return self.units_root / (unit + '.d') / DROPIN
+
+    def _owned_units(self, *, require_gate=False):
+        _directory(self.units_root)
+        _directory(self.root, private=True)
+        # This marker is already created by the product's installer.
+        _read(self.root / '.hy2-installer-owned', 4096)
+        units = {}
+        for unit, expected in UNITS.items():
+            status = self._show(unit)
+            path = self.units_root / unit
+            gate = self._gate_path(unit)
+            if os.path.lexists(gate.parent):
+                _directory(gate.parent)
+            if os.path.lexists(gate):
+                if _read(gate, 4096) != (DROPIN_DATA, 0o644):
+                    raise ValueError('foreign maintenance drop-in: ' + unit)
+            if status['LoadState'] == 'not-found':
+                if (os.path.lexists(path) or status['FragmentPath']
+                        or status['ActiveState'] != 'inactive' or status['Job']):
+                    raise ValueError('ambiguous missing service: ' + unit)
+                if unit in ('hysteria-portal.service', 'hysteria-server.service'):
+                    raise ValueError('required product service missing: ' + unit)
+                continue
+            if (status['LoadState'] != 'loaded' or status['FragmentPath'] != str(path)
+                    or status['NeedDaemonReload'] != 'no'):
+                raise ValueError('unowned or stale systemd service: ' + unit)
+            raw, _ = _read(path, 1024 * 1024)
+            # Only the known single ExecStart is accepted; an admin's custom
+            # service or override is not automatically modified.
+            lines = raw.decode('utf-8').splitlines()
+            if [line.strip() for line in lines if line.strip().startswith('ExecStart=')] != ['ExecStart=' + expected]:
+                raise ValueError('foreign or customized service: ' + unit)
+            if unit == 'gost.service':
+                _read(self.root / '.hy2-gost-owned', 4096)
+            allowed = {str(gate)}
+            if unit == 'hysteria-server.service':
+                allowed.add(str(gate.parent / 'loglevel.conf'))
+            dropins = set(status['DropInPaths'].split())
+            if not dropins <= allowed:
+                raise ValueError('unreviewed systemd override: ' + unit)
+            for dropin in dropins - {str(gate)}:
+                raw, _ = _read(Path(dropin), 8192)
+                for line in raw.decode('utf-8').splitlines():
+                    line = line.strip()
+                    if line and not line.startswith('#') and line != '[Service]' and not re.fullmatch(
+                            r'Environment=HYSTERIA_LOG_LEVEL=(debug|info|warn|error)', line):
+                        raise ValueError('unreviewed log override')
+            if require_gate and (str(gate) not in dropins or not os.path.lexists(gate)):
+                raise ValueError('maintenance gate not loaded: ' + unit)
+            units[unit] = status
+        return units
+
+    def _marker(self):
+        raw, mode = _read(self.root / MAINTENANCE, 4096)
+        obj = json.loads(raw, object_pairs_hook=_unique_object)
+        if (mode != 0o600 or type(obj) is not dict or set(obj) != {'schema', 'units', 'active'}
+                or type(obj['schema']) is not int or obj['schema'] != 1
+                or type(obj['units']) is not list or type(obj['active']) is not list
+                or any(type(u) is not str or u not in UNITS for u in obj['units'] + obj['active'])
+                or obj['units'] != sorted(set(obj['units']))
+                or obj['active'] != sorted(set(obj['active']))
+                or not set(obj['active']) <= set(obj['units'])):
+            raise ValueError('invalid maintenance state')
+        return obj
+
+    @staticmethod
+    def _stopped(status):
+        return status['ActiveState'] in ('inactive', 'failed') and not status['Job']
+
+    def enter(self):
+        """Install persistent gates, record active units, and stop owned services.
+
+        If interrupted, the marker is retained. Enter can be retried. A failure
+        before the marker is written does not permit an update transaction.
+        """
+        with self.updater._locked():
+            # Also recovers a crash between drop-in creation and reload.
+            _must_run(self.run, 'daemon-reload')
+            units = self._owned_units()
+            if os.path.lexists(self.root / MAINTENANCE):
+                marker = self._marker()
+                if set(marker['units']) != set(units):
+                    raise RuntimeError('service set changed during maintenance')
+            else:
+                if os.path.lexists(self.root / JOURNAL):
+                    raise RuntimeError('unfinished update without maintenance state')
+                if any(s['ActiveState'] not in ('active', 'inactive', 'failed') or s['Job']
+                       for s in units.values()):
+                    raise RuntimeError('service transition in progress')
+                marker = {'schema': 1, 'units': sorted(units),
+                          'active': sorted(u for u, s in units.items() if s['ActiveState'] == 'active')}
+            for unit in units:
+                gate = self._gate_path(unit)
+                if not os.path.lexists(gate.parent):
+                    gate.parent.mkdir(mode=0o755)
+                    _sync(self.units_root)
+                _directory(gate.parent)
+                if not os.path.lexists(gate):
+                    _replace(gate, DROPIN_DATA, 0o644)
+            _must_run(self.run, 'daemon-reload')
+            loaded = self._owned_units(require_gate=True)
+            if set(loaded) != set(marker['units']):
+                raise RuntimeError('service set changed during gate provisioning')
+            if not os.path.lexists(self.root / MAINTENANCE):
+                _replace(self.root / MAINTENANCE,
+                         json.dumps(marker, sort_keys=True).encode('ascii'), 0o600)
+            # Stop portal last, so no running proxy loses its policy controller
+            # while the maintenance gate is being established.
+            proxies = [u for u in marker['units'] if u != 'hysteria-portal.service']
+            for unit in proxies + ['hysteria-portal.service']:
+                _must_run(self.run, 'stop', unit)
+            if not self.quiesced():
+                raise RuntimeError('maintenance could not establish quiescence')
+            return marker
+
+    def quiesced(self):
+        """Recheck persistent guards and the actual systemd state on every use."""
+        try:
+            marker = self._marker()
+            units = self._owned_units(require_gate=True)
+            return (set(units) == set(marker['units'])
+                    and all(self._stopped(status) for status in units.values()))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            return False
+
+    def leave(self, package, *, version, validate=offline_validate):
+        """Verify selected code before clearing the maintenance marker.
+
+        Does not restart anything or change enablement. Caller must inspect
+        quota/suspension state before starting any previously active proxy.
+        """
+        identifier, files = _verify(package, self.updater.public_key,
+                                    self.updater.pin, version, previous=True)
+        with self.updater._locked():
+            if os.path.lexists(self.root / JOURNAL):
+                raise RuntimeError('unfinished update; recover before leaving maintenance')
+            if not self.quiesced():
+                raise RuntimeError('maintenance state not quiescent')
+            self.updater._snapshot(files)
+            if validate(self.root) is not True or not self.quiesced():
+                raise RuntimeError('offline validation failed; maintenance retained')
+            marker = self._marker()
+            (self.root / MAINTENANCE).unlink()
+            _sync(self.root)
+        return {'verified_release': identifier, 'previously_active': marker['active'],
+                'services_started': []}
+
+
+def _artifact(args, prefix):
+    return (read_regular(getattr(args, prefix + '_manifest'), MAX_MANIFEST),
+            read_regular(getattr(args, prefix + '_archive'), MAX_ARCHIVE),
+            read_regular(getattr(args, prefix + '_signature'), 64))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--public-key', required=True)
+    parser.add_argument('--key-sha256', required=True)
+    parser.add_argument('--isolated-host', action='store_true',
+                        help='explicit acknowledgement: authorized dedicated disposable test host')
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('enter')
+    for action in ('apply', 'recover', 'leave'):
+        command = commands.add_parser(action)
+        for prefix in (('previous', 'candidate') if action != 'leave' else ('selected',)):
+            for suffix in ('manifest', 'archive', 'signature', 'version'):
+                command.add_argument('--' + prefix + '-' + suffix, required=True)
+    args = parser.parse_args(argv)
+    try:
+        node = Path('/etc/hysteria')
+        # Run the trusted updater from an independent verified staging area.
+        # Never import or execute a partly updated live package for recovery.
+        if not args.isolated_host or os.geteuid() != 0:
+            raise PermissionError('root and explicit isolated-host acknowledgement required')
+        if Path(__file__).resolve().is_relative_to(node.resolve()):
+            raise ValueError('use independently verified updater outside the installed node')
+        updater = PortalUpdate(node, read_regular(args.public_key, 128), args.key_sha256)
+        maintenance = SystemdMaintenance(updater)
+        if args.command == 'enter':
+            result = maintenance.enter()
+        elif args.command == 'leave':
+            result = maintenance.leave(_artifact(args, 'selected'), version=args.selected_version)
+        else:
+            previous = _artifact(args, 'previous')
+            candidate = _artifact(args, 'candidate')
+            operation = updater.apply if args.command == 'apply' else updater.recover
+            result = {'verified_release': operation(
+                previous, candidate, previous_version=args.previous_version,
+                candidate_version=args.candidate_version,
+                quiesced=maintenance.quiesced, validate=offline_validate),
+                'maintenance_retained': True}
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.exit(1, 'Signed update refused: ' + str(error) + '\n')
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

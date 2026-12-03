@@ -1,0 +1,155 @@
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+
+from gcp_node.release_update import (
+    DROPIN, DROPIN_DATA, JOURNAL, MAINTENANCE, UNITS, SystemdMaintenance,
+)
+import test_gcp_release_update as fixtures
+from test_gcp_release_bundle import VERSION
+
+
+class SystemdMaintenanceTests(unittest.TestCase):
+    ssl = fixtures.PortalUpdateTests.ssl
+    package = fixtures.PortalUpdateTests.package
+    args = fixtures.PortalUpdateTests.args
+    assert_code = fixtures.PortalUpdateTests.assert_code
+
+    def setUp(self):
+        fixtures.PortalUpdateTests.setUp(self)
+        self.systemd = self.root / 'systemd'
+        self.systemd.mkdir(mode=0o755)
+        self.states = {}
+        self.loaded = False
+        self.commands = []
+        self.fail_stop = None
+        self.extra_dropin = None
+        marker = self.node / '.hy2-installer-owned'
+        marker.write_bytes(b'')
+        marker.chmod(0o600)
+        for name in ('hysteria-portal.service', 'hysteria-server.service', 'hy2-tuic.service'):
+            self.states[name] = 'active' if name != 'hy2-tuic.service' else 'inactive'
+            path = self.systemd / name
+            path.write_text('[Service]\nExecStart=' + UNITS[name] + '\n')
+            path.chmod(0o644)
+        self.maintenance = SystemdMaintenance(self.updater, systemd_root=self.systemd,
+                                               run=self.run_systemctl)
+
+    def run_systemctl(self, *args):
+        self.commands.append(args)
+        if args[0] == 'daemon-reload':
+            self.loaded = True
+        elif args[0] == 'stop':
+            if args[1] == self.fail_stop:
+                return SimpleNamespace(returncode=1, stdout='')
+            self.states[args[1]] = 'inactive'
+        elif args[0] == 'show':
+            name = args[-1]
+            present = name in self.states
+            gate = self.systemd / (name + '.d') / DROPIN
+            paths = [str(gate)] if self.loaded and present and gate.is_file() else []
+            if name == 'hysteria-server.service' and self.extra_dropin:
+                paths.append(self.extra_dropin)
+            info = dict(LoadState='loaded' if present else 'not-found',
+                        FragmentPath=str(self.systemd / name) if present else '',
+                        ActiveState=self.states.get(name, 'inactive'), SubState='dead',
+                        DropInPaths=' '.join(paths), NeedDaemonReload='no', Job='0')
+            return SimpleNamespace(returncode=0, stdout=''.join(k+'='+v+'\n' for k,v in info.items()))
+        else:
+            raise AssertionError('unexpected systemctl operation: ' + repr(args))
+        return SimpleNamespace(returncode=0, stdout='')
+
+    def test_enter_apply_leave_preserves_data_and_does_not_start_services(self):
+        marker = self.maintenance.enter()
+        self.assertEqual(marker['active'], ['hysteria-portal.service', 'hysteria-server.service'])
+        self.assertTrue(self.maintenance.quiesced())
+        self.assertEqual([c[1] for c in self.commands if c[0] == 'stop'][-1],
+                         'hysteria-portal.service')
+        for name in self.states:
+            gate = self.systemd / (name + '.d') / DROPIN
+            self.assertEqual(gate.read_bytes(), DROPIN_DATA)
+            self.assertEqual(gate.stat().st_mode & 0o777, 0o644)
+        self.updater.apply(self.old, self.new, **self.args(quiesced=self.maintenance.quiesced))
+        self.assert_code(self.new_files)
+        self.assertTrue((self.node / MAINTENANCE).exists())
+        result = self.maintenance.leave(self.new, version=VERSION, validate=lambda _: True)
+        self.assertEqual(result['services_started'], [])
+        self.assertFalse((self.node / MAINTENANCE).exists())
+        self.assertTrue(all(s == 'inactive' for s in self.states.values()))
+        self.assertFalse(any(c[0] in ('start', 'restart', 'enable') for c in self.commands))
+
+    def test_failed_stop_retains_persistent_marker_and_retry(self):
+        self.fail_stop = 'hysteria-server.service'
+        with self.assertRaises(RuntimeError):
+            self.maintenance.enter()
+        self.assertTrue((self.node / MAINTENANCE).exists())
+        self.assertFalse(self.maintenance.quiesced())
+        self.fail_stop = None
+        original = self.maintenance.enter()
+        self.assertIn('hysteria-server.service', original['active'])
+        self.assertTrue(self.maintenance.quiesced())
+
+    def test_foreign_unit_or_override_is_not_modified(self):
+        path = self.systemd / 'hysteria-server.service'
+        path.write_text('[Service]\nExecStart=/foreign/service\n')
+        with self.assertRaisesRegex(ValueError, 'foreign'):
+            self.maintenance.enter()
+        self.assertFalse((self.node / MAINTENANCE).exists())
+        self.assertFalse(any(c[0] == 'stop' for c in self.commands))
+        path.write_text('[Service]\nExecStart=' + UNITS[path.name] + '\n')
+        self.extra_dropin = '/etc/systemd/system/foreign.conf'
+        with self.assertRaisesRegex(ValueError, 'override'):
+            self.maintenance.enter()
+        self.assertFalse(any(c[0] == 'stop' for c in self.commands))
+
+    def test_journal_and_restarted_proxy_prevent_release(self):
+        self.maintenance.enter()
+        journal = self.node / JOURNAL
+        journal.write_bytes(b'pending')
+        with self.assertRaisesRegex(RuntimeError, 'unfinished'):
+            self.maintenance.leave(self.old, version=VERSION, validate=lambda _: True)
+        journal.unlink()
+        self.states['hy2-tuic.service'] = 'active'
+        self.assertFalse(self.maintenance.quiesced())
+        with self.assertRaisesRegex(RuntimeError, 'not quiescent'):
+            self.maintenance.leave(self.old, version=VERSION, validate=lambda _: True)
+        self.assertTrue((self.node / MAINTENANCE).exists())
+
+    def test_removed_gate_prevents_update_and_leave(self):
+        self.maintenance.enter()
+        (self.systemd / ('hysteria-server.service.d') / DROPIN).unlink()
+        self.assertFalse(self.maintenance.quiesced())
+        with self.assertRaisesRegex(RuntimeError, 'not quiesced'):
+            self.updater.apply(self.old, self.new, **self.args(quiesced=self.maintenance.quiesced))
+        self.assert_code(self.old_files)
+
+    def test_foreign_dropin_not_overwritten(self):
+        gate = self.systemd / 'hysteria-server.service.d' / DROPIN
+        gate.parent.mkdir()
+        gate.write_bytes(b'foreign')
+        gate.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'foreign maintenance'):
+            self.maintenance.enter()
+        self.assertEqual(gate.read_bytes(), b'foreign')
+
+    def test_product_loglevel_override_is_accepted(self):
+        log = self.systemd / 'hysteria-server.service.d' / 'loglevel.conf'
+        log.parent.mkdir()
+        log.write_text('[Service]\nEnvironment=HYSTERIA_LOG_LEVEL=info\n')
+        log.chmod(0o644)
+        self.extra_dropin = str(log)
+        self.assertTrue(self.maintenance.enter()['units'])
+        self.assertTrue(self.maintenance.quiesced())
+
+    def test_offline_validation_imports_real_portal(self):
+        from gcp_node.release_update import offline_validate
+        self.assertTrue(offline_validate(Path(__file__).resolve().parents[1]))
+
+    def test_gate_has_boot_conditions_and_dangling_symlink_checks(self):
+        for name in (MAINTENANCE, JOURNAL):
+            self.assertIn(('ConditionPathExists=!/etc/hysteria/' + name).encode(), DROPIN_DATA)
+            self.assertIn(('ExecStartPre=/usr/bin/test ! -L /etc/hysteria/' + name).encode(), DROPIN_DATA)
+
+
+if __name__ == '__main__':
+    unittest.main()
