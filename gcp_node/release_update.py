@@ -1280,19 +1280,13 @@ def _migration_inputs(directory, digest):
     return meta, files, portal, meter
 
 
-def prepare_customer_migration(source, source_sha256, destination, destination_sha256, parent):
-    """Stage exact customer records, not a live transfer or activation.
-
-    Both snapshot digests must be independently trusted. Equal release
-    identifiers are required; this function does not verify a release key.
-    The source VM and external protocol state are not represented completely
-    by these partial snapshots. No GCP ledger is copied or reset.
-    """
+def _customer_migration_plan(source, source_sha256, destination, destination_sha256, migration_at):
+    """Reproducible candidate from the two independently pinned inputs."""
+    if type(migration_at) is not int or not 0 < migration_at <= int(time.time()):
+        raise ValueError('invalid migration timestamp')
     source, destination = Path(source).absolute(), Path(destination).absolute()
     if source.resolve() == destination.resolve():
         raise ValueError('source and destination must differ')
-    parent = _snapshot_destination(parent, source)
-    _snapshot_destination(parent, destination)
     sm, sf, sp, smeter = _migration_inputs(source, source_sha256)
     dm, df, dp, dmeter = _migration_inputs(destination, destination_sha256)
     if sm['release'] != dm['release']:
@@ -1326,7 +1320,7 @@ def prepare_customer_migration(source, source_sha256, destination, destination_s
         if uid in st:
             totals[uid] = st[uid]
         offsets[uid] = sa.get(uid, 0) if uid in st or uid in sa else user.get('used_bytes', 0)
-    dmeter['gaps'] = (gaps + [{'source': 'hysteria', 'at': int(time.time()),
+    dmeter['gaps'] = (gaps + [{'source': 'hysteria', 'at': migration_at,
                               'reason': 'cross_host_migration_unsampled_tail_unknown'}])[-100:]
     dp['usage_meter'] = dmeter
     raw = json.dumps(dp, ensure_ascii=False, allow_nan=False, sort_keys=True,
@@ -1336,6 +1330,17 @@ def prepare_customer_migration(source, source_sha256, destination, destination_s
     df['portal.json'] = (raw, df['portal.json'][1])
     if sum(len(data) for data, _ in df.values()) > MAX_SNAPSHOT:
         raise ValueError('migration candidate too large')
+    return dm, df, customers
+
+
+def prepare_customer_migration(source, source_sha256, destination, destination_sha256, parent):
+    """Stage exact customer records, without changing either live node."""
+    source, destination = Path(source).absolute(), Path(destination).absolute()
+    parent = _snapshot_destination(parent, source)
+    _snapshot_destination(parent, destination)
+    migration_at = int(time.time())
+    dm, df, customers = _customer_migration_plan(
+        source, source_sha256, destination, destination_sha256, migration_at)
     manifest = json.dumps(_snapshot_meta(df, dm['release']), sort_keys=True,
                           separators=(',', ':')).encode('ascii')
     target = Path(tempfile.mkdtemp(prefix='node-migration-', dir=parent))
@@ -1355,10 +1360,100 @@ def prepare_customer_migration(source, source_sha256, destination, destination_s
         raise
     return {'directory': str(target), 'manifest_sha256': _digest(manifest),
             'source_manifest_sha256': source_sha256, 'destination_manifest_sha256': destination_sha256,
-            'customer_count': len(customers), 'recorded_used_bytes': sum(u.get('used_bytes', 0) for u in customers.values()),
+            'migration_at': migration_at, 'customer_count': len(customers), 'recorded_used_bytes': sum(u.get('used_bytes', 0) for u in customers.values()),
             'live_data_modified': False, 'source_shutdown_verified': False,
             'source_final_usage_verified': False, 'activation_supported': False,
             'scope': 'offline_customer_migration_candidate'}
+
+
+def apply_customer_migration(maintenance, package, *, version,
+                             source, source_sha256, destination, destination_sha256,
+                             candidate, candidate_sha256, migration_at,
+                             recover=False, commit=False, source_isolated=False,
+                             target_reviewed=False):
+    """Journal a restricted customer-only transfer on an isolated destination.
+
+    Requires explicit operator isolation acknowledgement, not a remote
+    shutdown proof. No service starts. Before and source inputs must remain
+    available; a separate review/commit is needed before maintenance leave.
+    Recovery is permitted without the isolation acknowledgement.
+    """
+    if recover and commit:
+        raise ValueError('choose exactly one migration operation')
+    if not recover and source_isolated is not True:
+        raise PermissionError('explicit source isolation acknowledgement required')
+    if commit and target_reviewed is not True:
+        raise PermissionError('independent target review acknowledgement required')
+    root = maintenance.root
+    for path in (source, destination, candidate):
+        absolute = Path(path).absolute().resolve()
+        if absolute.is_relative_to(root.resolve()) or root.resolve().is_relative_to(absolute):
+            raise ValueError('migration inputs must be independent of destination node')
+    identifier, code = _verify(package, maintenance.updater.public_key,
+                               maintenance.updater.pin, version, previous=True)
+    dm, old, _, _ = _migration_inputs(destination, destination_sha256)
+    expected_meta, new, customers = _customer_migration_plan(
+        source, source_sha256, destination, destination_sha256, migration_at)
+    cm, supplied, _, _ = _migration_inputs(candidate, candidate_sha256)
+    if any(meta['release'] != identifier for meta in (dm, expected_meta, cm)):
+        raise ValueError('migration snapshots differ from signed installed release')
+    # The destination snapshot was read twice. Reject changes even if the
+    # independently pinned inputs somehow changed between reads.
+    if dm != expected_meta or supplied != new:
+        raise ValueError('candidate differs from reproducible migration plan')
+    if set(old) != set(new) or any(old[name] != new[name] for name in old if name != 'portal.json'):
+        raise ValueError('migration would change non-customer files')
+    if old['portal.json'][1] != 0o600 or new['portal.json'][1] != 0o600:
+        raise ValueError('migration portal must be owner-only')
+    changed = ['portal.json']
+    expected = {'schema': 1, 'kind': 'restricted_customer_migration', 'release': identifier,
+                'source': source_sha256, 'before': destination_sha256,
+                'candidate': candidate_sha256, 'migration_at': migration_at, 'changed': changed}
+    journal = root / JOURNAL
+    with maintenance.updater._locked():
+        if not maintenance.quiesced():
+            raise RuntimeError('quiesced destination maintenance required')
+        units = maintenance._owned_units(require_gate=True)
+        if set(units) != {PORTAL_UNIT, 'hysteria-server.service'}:
+            raise RuntimeError('destination auxiliary services require separate migration')
+        maintenance.updater._snapshot(code)
+
+        def rollback():
+            _check_restore_live(root, old, new, changed, recovery=True)
+            _write_restore_set(maintenance, old, new, changed)
+            journal.unlink()
+            _sync(root)
+
+        if recover or commit:
+            raw, mode = _read(journal, 16384)
+            actual = json.loads(raw, object_pairs_hook=_unique_object)
+            if mode != 0o600 or type(actual) is not dict or actual != expected or type(actual.get('schema')) is not int:
+                raise ValueError('mismatched customer migration journal')
+            if recover:
+                rollback()
+            else:
+                if _snapshot_collect(root) != new or not maintenance.quiesced():
+                    raise RuntimeError('migration candidate not completely applied; recover before committing')
+                journal.unlink()
+                _sync(root)
+        else:
+            if os.path.lexists(journal):
+                raise RuntimeError('unfinished transaction; recover before migration')
+            _check_restore_live(root, old, new, changed)
+            _replace(journal, json.dumps(expected, sort_keys=True).encode('ascii'), 0o600)
+            try:
+                _write_restore_set(maintenance, new, old, changed)
+            except Exception:
+                rollback()
+                raise
+            # Persistent journal blocks leave and all managed service starts.
+    return {'verified_release': identifier, 'customer_count': len(customers),
+            'migration_state': 'rolled_back' if recover else ('committed_held' if commit else 'review_pending'),
+            'maintenance_retained': True, 'services_started': [],
+            'source_isolation_acknowledged': source_isolated is True,
+            'source_shutdown_verified': False, 'source_final_usage_verified': False,
+            'target_review_acknowledged': commit, 'gcp_ledger_modified': False,
+            'production_activation_verified': False}
 
 
 # OpenSSL CMS AuthEnvelopedData: AES-256-GCM with an RSA-OAEP SHA-256
@@ -1571,6 +1666,18 @@ def main(argv=None):
     encrypt.add_argument('--snapshot', required=True)
     for name in ('ciphertext', 'ciphertext-sha256', 'private-key'):
         decrypt.add_argument('--' + name, required=True)
+    for action in ('apply-customer-migration', 'recover-customer-migration', 'commit-customer-migration'):
+        command = commands.add_parser(action)
+        for name in ('source', 'source-sha256', 'destination', 'destination-sha256',
+                     'candidate', 'candidate-sha256'):
+            command.add_argument('--' + name, required=True)
+        command.add_argument('--migration-at', required=True, type=int)
+        if action != 'recover-customer-migration':
+            command.add_argument('--confirm-source-isolated', action='store_true', required=True)
+        if action == 'commit-customer-migration':
+            command.add_argument('--confirm-target-review', action='store_true', required=True)
+        for suffix in ('manifest', 'archive', 'signature', 'version'):
+            command.add_argument('--selected-' + suffix, required=True)
     for action in ('restore-config', 'recover-config', 'commit-config'):
         command = commands.add_parser(action)
         if action == 'commit-config':
@@ -1627,6 +1734,16 @@ def main(argv=None):
         elif args.command == 'snapshot-data':
             result = create_data_snapshot(maintenance, _artifact(args, 'selected'),
                                           version=args.selected_version, parent=args.parent)
+        elif args.command in ('apply-customer-migration', 'recover-customer-migration', 'commit-customer-migration'):
+            result = apply_customer_migration(maintenance, _artifact(args, 'selected'),
+                version=args.selected_version, source=args.source, source_sha256=args.source_sha256,
+                destination=args.destination, destination_sha256=args.destination_sha256,
+                candidate=args.candidate, candidate_sha256=args.candidate_sha256,
+                migration_at=args.migration_at,
+                recover=args.command == 'recover-customer-migration',
+                commit=args.command == 'commit-customer-migration',
+                source_isolated=getattr(args, 'confirm_source_isolated', False),
+                target_reviewed=getattr(args, 'confirm_target_review', False))
         elif args.command in ('restore-config', 'recover-config', 'commit-config'):
             result = restore_configuration(maintenance, _artifact(args, 'selected'),
                 version=args.selected_version, before=args.before, before_sha256=args.before_sha256,

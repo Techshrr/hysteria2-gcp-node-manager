@@ -555,6 +555,97 @@ class SystemdMaintenanceTests(unittest.TestCase):
         self.assertNotIn('customer', new['usage_meter']['totals'])
         self.assertFalse(result['source_shutdown_verified'])
 
+    def migration_apply_fixture(self):
+        from gcp_node.release_update import prepare_customer_migration
+        # The destination has no auxiliary units (even stopped ones).
+        unit = 'hy2-tuic.service'
+        self.states.pop(unit)
+        (self.systemd / unit).unlink()
+        src, dst, customer, dest = self.migration_fixture()
+        candidate = prepare_customer_migration(src['directory'], src['manifest_sha256'],
+            dst['directory'], dst['manifest_sha256'], self.output)
+        args = dict(version=VERSION, source=src['directory'], source_sha256=src['manifest_sha256'],
+                    destination=dst['directory'], destination_sha256=dst['manifest_sha256'],
+                    candidate=candidate['directory'], candidate_sha256=candidate['manifest_sha256'],
+                    migration_at=candidate['migration_at'])
+        return args, customer
+
+    def test_customer_migration_apply_requires_review_and_stays_held(self):
+        from gcp_node.release_update import apply_customer_migration
+        args, customer = self.migration_apply_fixture()
+        before = self.config.read_bytes()
+        with self.assertRaises(PermissionError):
+            apply_customer_migration(self.maintenance, self.old, **args)
+        self.assertEqual(self.config.read_bytes(), before)
+        result = apply_customer_migration(self.maintenance, self.old, source_isolated=True, **args)
+        self.assertEqual(result['migration_state'], 'review_pending')
+        self.assertFalse(result['source_shutdown_verified'])
+        data = json.loads(self.config.read_bytes())
+        self.assertEqual(data['users']['customer'], customer)
+        self.assertEqual(data['token'], 'target-token')
+        self.assertEqual(data['usage_meter']['adjustments']['customer'], -20)
+        self.assertTrue((self.node / JOURNAL).exists())
+        with self.assertRaisesRegex(RuntimeError, 'unfinished'):
+            self.maintenance.leave(self.old, version=VERSION, validate=lambda _: True)
+        with self.assertRaises(PermissionError):
+            apply_customer_migration(self.maintenance, self.old, commit=True, source_isolated=True, **args)
+        result = apply_customer_migration(self.maintenance, self.old, commit=True,
+            source_isolated=True, target_reviewed=True, **args)
+        self.assertEqual(result['migration_state'], 'committed_held')
+        self.assertFalse((self.node / JOURNAL).exists())
+        self.assertTrue(self.maintenance.quiesced())
+        self.assertFalse(any(c[0] == 'start' for c in self.commands))
+
+    def test_customer_migration_interrupt_and_recover_preserves_target(self):
+        from unittest.mock import patch
+        from gcp_node.release_update import apply_customer_migration, _replace
+        args, _ = self.migration_apply_fixture()
+        before = self.config.read_bytes()
+        def interrupted(path, payload, mode):
+            _replace(path, payload, mode)
+            if path == self.config:
+                raise KeyboardInterrupt
+        with patch('gcp_node.release_update._replace', side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                apply_customer_migration(self.maintenance, self.old, source_isolated=True, **args)
+        self.assertTrue((self.node / JOURNAL).exists())
+        self.assertNotEqual(self.config.read_bytes(), before)
+        result = apply_customer_migration(self.maintenance, self.old, recover=True, **args)
+        self.assertEqual(result['migration_state'], 'rolled_back')
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertTrue(self.maintenance.quiesced())
+        self.assertFalse((self.node / JOURNAL).exists())
+
+    def test_customer_migration_refuses_wrong_candidate_and_changed_live_state(self):
+        from gcp_node.release_update import apply_customer_migration, create_data_snapshot
+        args, _ = self.migration_apply_fixture()
+        before = self.config.read_bytes()
+        data = json.loads((Path(args['candidate']) / 'portal.json').read_bytes())
+        data['token'] = 'changed-token'
+        self.config.write_text(json.dumps(data))
+        forged = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        self.config.write_bytes(before)
+        altered = dict(args, candidate=forged['directory'], candidate_sha256=forged['manifest_sha256'])
+        with self.assertRaisesRegex(ValueError, 'differs from reproducible'):
+            apply_customer_migration(self.maintenance, self.old, source_isolated=True, **altered)
+        self.config.write_text(json.dumps(dict(json.loads(before), token='concurrent-change')))
+        with self.assertRaisesRegex(ValueError, 'unexpected live data'):
+            apply_customer_migration(self.maintenance, self.old, source_isolated=True, **args)
+        self.assertFalse((self.node / JOURNAL).exists())
+
+    def test_customer_migration_refuses_auxiliary_service_even_if_stopped(self):
+        from gcp_node.release_update import apply_customer_migration, prepare_customer_migration
+        src, dst, _, _ = self.migration_fixture()
+        candidate = prepare_customer_migration(src['directory'], src['manifest_sha256'],
+            dst['directory'], dst['manifest_sha256'], self.output)
+        with self.assertRaisesRegex(RuntimeError, 'auxiliary services'):
+            apply_customer_migration(self.maintenance, self.old, version=VERSION,
+                source=src['directory'], source_sha256=src['manifest_sha256'],
+                destination=dst['directory'], destination_sha256=dst['manifest_sha256'],
+                candidate=candidate['directory'], candidate_sha256=candidate['manifest_sha256'],
+                migration_at=candidate['migration_at'], source_isolated=True)
+        self.assertFalse((self.node / JOURNAL).exists())
+
     def test_snapshot_rejects_enabled_gcp_without_ledger(self):
         from gcp_node.release_update import create_data_snapshot
         from gcp_node.runtime import save_config
