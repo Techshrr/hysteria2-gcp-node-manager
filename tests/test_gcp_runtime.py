@@ -5,7 +5,7 @@ import unittest
 from gcp_node.accounting import CycleLedger
 from gcp_node.compute_api import NetworkTierStatus
 from gcp_node.discovery import ComputeIdentity
-from gcp_node.sampling import Sample
+from gcp_node.sampling import Sample, default_egress_interfaces, read_guard_sample
 from gcp_node.runtime import (
     build_config, default_config, ensure_private_directory, initialize_state,
     load_config, poll_once, quota_status, read_status, reset_state, save_config,
@@ -208,6 +208,46 @@ class GcpRuntimeTests(unittest.TestCase):
         save_config(self.config_path, make_config())
         with self.assertRaises(FileNotFoundError):
             startup_check(self.config_path, self.state_dir, clock=lambda: 1001)
+
+    def test_default_route_discovery_and_guarded_sampling(self):
+        ipv4, ipv6 = self.root / 'route4', self.root / 'route6'
+        ipv4.write_text('Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n'
+                        'ens4 00000000 0100000A 0003 0 0 100 00000000 0 0 0\n'
+                        'ens5 00000000 0100000A 0003 0 0 200 00000000 0 0 0\n'
+                        'ens6 00000000 00000000 0201 0 0 200 00000000 0 0 0\n')
+        ipv6.write_text('0' * 32 + ' 00 ' + '0' * 32 + ' 00 ' + '0' * 32 +
+                        ' ffffffff 00000001 00000000 00200200 lo\n')
+        routes = lambda: default_egress_interfaces(ipv4=ipv4, ipv6=ipv6)
+        self.assertEqual(routes(), ['ens4', 'ens5'])
+        with self.assertRaisesRegex(RuntimeError, 'differ from default egress'):
+            read_guard_sample(['ens4'], route_reader=routes,
+                              sample_reader=lambda _: self.fail('partial coverage sampled'))
+        current = Sample(1001, BOOT, (('ens4', 2, 110), ('ens5', 3, 20)), 101_000_000_000)
+        self.assertEqual(read_guard_sample(['ens4', 'ens5'], route_reader=routes,
+                                          sample_reader=lambda _: current), current)
+        changing = iter((['ens4', 'ens5'], ['ens4']))
+        with self.assertRaisesRegex(RuntimeError, 'changed during'):
+            read_guard_sample(['ens4', 'ens5'], route_reader=lambda: next(changing),
+                              sample_reader=lambda _: current)
+        ipv6.unlink()
+        with self.assertRaises(OSError):
+            routes()
+
+    def test_route_drift_latches_uncertainty_and_blocks_start(self):
+        config = make_config()
+        save_config(self.config_path, config)
+        initialize_state(config, self.state_dir, sample_reader=lambda _: sample(100))
+        def guarded(names):
+            return read_guard_sample(names, route_reader=lambda: ['ens4', 'ens5'],
+                                     sample_reader=lambda _: sample(110, 1001))
+        trips = []
+        with self.assertRaisesRegex(RuntimeError, 'default egress'):
+            startup_check(self.config_path, self.state_dir,
+                          sample_reader=guarded, clock=lambda: 1001)
+        result = poll_once(self.config_path, self.state_dir, trips.append, sample_reader=guarded)
+        self.assertTrue(result.ledger.uncertain)
+        self.assertEqual(trips, [True])
+        self.assertEqual(read_status(self.config_path, self.state_dir)['used_bytes'], 0)
 
     def test_manual_reset_requires_explicit_confirmation(self):
         config = make_config()

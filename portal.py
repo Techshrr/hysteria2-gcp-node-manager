@@ -78,6 +78,7 @@ try:
     from gcp_node.accounting import GIB as _GCP_GIB
     from gcp_node.compute_api import read_network_tier as _gcp_read_network_tier
     from gcp_node.discovery import discover as _gcp_discover
+    from gcp_node.sampling import default_egress_interfaces as _gcp_default_egress_interfaces
     from gcp_node.runtime import (
         build_config as _gcp_build_config,
         default_config as _gcp_default_config,
@@ -3694,7 +3695,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         <summary>配置与操作</summary>
         <div class="gcp-form-grid">
           <div class="gcp-field">
-            <label for="gcp-interfaces">物理出口网卡（逗号分隔）</label>
+            <label for="gcp-interfaces">全部默认出口网卡（逗号分隔）</label>
             <input id="gcp-interfaces" type="text" autocomplete="off" spellcheck="false" placeholder="例如 ens4">
             <small>只能选择当前默认路由识别到的物理出口接口；不会统计 WARP / AWG / Docker 隧道接口。</small>
           </div>
@@ -19927,7 +19928,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 with data_lock:
                     reasons = suspend_reasons(suspend_state(data))
                 status['suspended'] = 'gcp_quota' in reasons
-                status['available_interfaces'] = node_default_ifaces()
+                status['available_interfaces'] = _gcp_default_egress_interfaces()
                 status['account_scope'] = 'instance_local_only'
                 status['billing_account_remaining_bytes'] = None
                 status['candidate_exempt_bytes'] = None
@@ -19994,7 +19995,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 with data_lock:
                     reasons = suspend_reasons(suspend_state(data))
                 status['suspended'] = 'gcp_quota' in reasons
-                status['available_interfaces'] = node_default_ifaces()
+                status['available_interfaces'] = _gcp_default_egress_interfaces()
                 status['account_scope'] = 'instance_local_only'
                 status['billing_account_remaining_bytes'] = None
                 status['candidate_exempt_bytes'] = None
@@ -20058,11 +20059,11 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                         interfaces = [name.strip() for name in raw_interfaces.split(',') if name.strip()]
                     else:
                         return self.reply_json(400, {'ok': False, 'error': '接口列表格式不合法'})
-                    available = set(node_default_ifaces())
+                    available = set(_gcp_default_egress_interfaces())
                     if not interfaces or len(interfaces) > 8 or len(set(interfaces)) != len(interfaces):
-                        return self.reply_json(400, {'ok': False, 'error': '必须选择 1 至 8 个不重复的物理出口接口'})
-                    if not set(interfaces).issubset(available):
-                        return self.reply_json(400, {'ok': False, 'error': '只能选择当前默认路由识别到的物理出口接口'})
+                        return self.reply_json(400, {'ok': False, 'error': '必须选择 1 至 8 个不重复的默认出口接口'})
+                    if set(interfaces) != available:
+                        return self.reply_json(400, {'ok': False, 'error': '必须覆盖全部当前可用默认出口接口；不允许部分计量'})
                     raw_limit = params.get('limit_gib', str(config['limit_bytes'] // _GCP_GIB))
                     if isinstance(raw_limit, bool):
                         return self.reply_json(400, {'ok': False, 'error': '限额必须为 1 至 1024 的整数 GiB'})

@@ -88,6 +88,53 @@ def read_sample(names, *, sys_net=Path('/sys/class/net'), boot_file=Path('/proc/
     return Sample(timestamp, boot, tuple(rows), monotonic_ns)
 
 
+def default_egress_interfaces(*, ipv4=Path('/proc/net/route'),
+                              ipv6=Path('/proc/net/ipv6_route')):
+    """Conservatively enumerate visible, usable IPv4/IPv6 default interfaces.
+
+    Both route files must be readable. Ignore the kernel's reject/unreachable
+    defaults, but do not silently discard a usable tunnel or secondary default.
+    This is not a full policy-routing or cloud-SKU classifier.
+    """
+    names = set()
+    rows = ipv4.read_text(encoding='ascii').splitlines()
+    if not rows or rows[0].split()[:2] != ['Iface', 'Destination']:
+        raise ValueError('invalid IPv4 route table')
+    for line in rows[1:]:
+        fields = line.split()
+        if len(fields) != 11:
+            raise ValueError('invalid IPv4 route row')
+        name, destination, _, flags = fields[:4]
+        if destination == '00000000' and fields[7] == '00000000':
+            flags = int(flags, 16)
+            if flags & 1 and not flags & 0x200:
+                names.add(name)
+    for line in ipv6.read_text(encoding='ascii').splitlines():
+        fields = line.split()
+        if len(fields) != 10:
+            raise ValueError('invalid IPv6 route row')
+        if fields[0] == '0' * 32 and fields[1] == '00':
+            flags = int(fields[8], 16)
+            if flags & 1 and not flags & 0x200:
+                names.add(fields[9])
+    if not names or any(not _IFACE.fullmatch(n) or n in ('.', '..', 'lo')
+                        for n in names):
+        raise RuntimeError('usable default egress interfaces unavailable or unsafe')
+    return sorted(names)
+
+
+def read_guard_sample(names, *, route_reader=default_egress_interfaces,
+                      sample_reader=read_sample):
+    """Refuse incomplete or changing default-route coverage before accounting."""
+    expected = sorted(names)
+    if route_reader() != expected:
+        raise RuntimeError('GCP configured interfaces differ from default egress')
+    result = sample_reader(names)
+    if route_reader() != expected:
+        raise RuntimeError('default egress changed during GCP sampling')
+    return result
+
+
 @dataclass(frozen=True)
 class CycleState:
     sample: Sample

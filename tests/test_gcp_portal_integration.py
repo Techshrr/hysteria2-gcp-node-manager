@@ -102,11 +102,17 @@ class GcpPortalIntegrationTests(unittest.TestCase):
             trips = []
             ns = dict(os=os, GCP_QUOTA_CONFIG_PATH=config_path, GCP_QUOTA_STATE_DIR=state,
                       _gcp_load_config=lambda _: config, _gcp_discover=lambda: object(),
-                      _gcp_identity_matches=lambda *_: True, node_default_ifaces=lambda: ['ens4'],
+                      _gcp_identity_matches=lambda *_: True, _gcp_default_egress_interfaces=lambda: ['ens4'],
                       _GCP_GIB=1024 ** 3, _gcp_validate_config=lambda _: None,
                       _gcp_apply_suspension=trips.append)
             exec(compile(ast.Module(body=[node], type_ignores=[]), str(PORTAL), 'exec'), ns)
             handler = SimpleNamespace(reply_json=lambda code, body: (code, body))
+            ns['_gcp_default_egress_interfaces'] = lambda: ['ens4', 'ens5']
+            status, _ = ns['_apply_gcp_quota_action'](
+                handler, 'enable', {'interfaces': ['ens4'], 'limit_gib': 195}, lambda: {})
+            self.assertEqual(status, 400)
+            self.assertEqual(trips, [])
+            ns['_gcp_default_egress_interfaces'] = lambda: ['ens4']
             for enabled in (False, True):
                 config['enabled'] = enabled
                 status, _ = ns['_apply_gcp_quota_action'](

@@ -18,7 +18,7 @@ from gcp_node.runtime import build_config, save_config, initialize_state
 from gcp_node.discovery import ComputeIdentity
 from gcp_node.compute_api import NetworkTierStatus
 from gcp_node.accounting import CycleLedger
-from gcp_node.sampling import CycleState
+from gcp_node.sampling import CycleState, default_egress_interfaces
 from gcp_node.state_store import StateStore
 
 
@@ -107,10 +107,8 @@ def main():
                                        'us-west1', 'e2-micro', 'node-one')
             tier = NetworkTierStatus(int(time.time()), 'test-project', 'us-west1-b',
                                      'node-one', '12345678', ('STANDARD',), 'verified')
-            names = sorted(p.name for p in Path('/sys/class/net').iterdir() if p.name != 'lo')
-            if not names:
-                raise RuntimeError('runner lacks a non-loopback interface')
-            config = build_config(identity, tier, names[:1], limit_bytes=1024 ** 4, enabled=True)
+            names = default_egress_interfaces()
+            config = build_config(identity, tier, names, limit_bytes=1024 ** 4, enabled=True)
             config_path = root / 'gcp-node-manager.json'
             state_path = root / 'gcp-node-manager-state'
             save_config(config_path, config)

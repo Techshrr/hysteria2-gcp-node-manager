@@ -16,7 +16,7 @@ import tempfile
 from .accounting import CycleLedger, DEFAULT_LIMIT_BYTES, GIB
 from .compute_api import NetworkTierStatus
 from .discovery import ComputeIdentity
-from .sampling import CycleState, read_sample
+from .sampling import CycleState, read_guard_sample
 from .state_store import StateStore, poll
 
 MAX_CONFIG = 65536
@@ -237,7 +237,7 @@ def policy_transaction(config_path):
         os.close(fd)
 
 
-def startup_check(config_path, state_directory, *, sample_reader=read_sample, clock=time.time):
+def startup_check(config_path, state_directory, *, sample_reader=read_guard_sample, clock=time.time):
     """Check a prospective current TX sample without rewriting the ledger.
 
     No network or cloud credential lookup from a proxy's systemd pre-start
@@ -291,7 +291,7 @@ def identity_matches(identity, stored):
     return all(getattr(identity, key) == stored[key] for key in _IDENTITY_FIELDS)
 
 
-def initialize_state(config, state_directory, *, sample_reader=read_sample, replace_existing=False):
+def initialize_state(config, state_directory, *, sample_reader=read_guard_sample, replace_existing=False):
     validate_config(config)
     if not config['enabled']:
         raise ValueError('cannot initialize a disabled GCP quota')
@@ -313,14 +313,14 @@ def initialize_state(config, state_directory, *, sample_reader=read_sample, repl
     return state
 
 
-def reset_state(config, state_directory, *, confirmed=False, sample_reader=read_sample):
+def reset_state(config, state_directory, *, confirmed=False, sample_reader=read_guard_sample):
     if confirmed is not True:
         raise PermissionError('explicit confirmation is required to reset GCP usage')
     return initialize_state(config, state_directory, sample_reader=sample_reader, replace_existing=True)
 
 
 def poll_once(config_path, state_directory, suspend_callback, *,
-              sample_reader=read_sample, identity_reader=None):
+              sample_reader=read_guard_sample, identity_reader=None):
     """One durable sample. Any collector, identity, state or lock failure trips protection."""
     try:
         config = load_config(config_path)
