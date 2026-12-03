@@ -59,6 +59,9 @@ class GcpPortalIntegrationTests(unittest.TestCase):
         self.assertIn("location.pathname + 'gcp-traffic-quota'", assets)
         self.assertIn("confirm_reset: 'true'", assets)
         self.assertIn('GCP 账单账户剩余额度', portal)
+        self.assertIn('id="gcp-account-report"', portal)
+        self.assertIn("status['offline_account_report'] = _gcp_read_account_summary(portal_path.parent)", portal)
+        self.assertIn('gcpEls.accountReport.textContent = detail', assets)
 
 
 if __name__ == '__main__':

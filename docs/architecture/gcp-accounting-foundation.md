@@ -112,3 +112,65 @@ The explicit fresh-install path reauthenticates every staged payload file and re
 ## Real-system behavior CI evidence (pending execution)
 
 Focused tests include actual local HTTP transport (strict JSON, no redirect, bounded body). The hosted CI workflow additionally installs only a UUID-named temporary runtime systemd unit running sleep, substitutes the fixture directory into the actual generated gate text, verifies start/maintenance/journal/proxy-hold and dangling-link behavior, verifies portal/proxy separation, and removes the temporary unit. It is not a real Hysteria installation, does not run production code as a service or modify /etc/hysteria, and does not certify a live upgrade, core handshake, metadata isolation or GCP accounting. The CI result must be checked before marking these checks passed.
+
+
+## Account-wide offline SKU reconciliation (experimental)
+
+The existing three-column parser remains compatible. A separate offline CLI
+accepts a normalized CSV grouped by billing account, project ID (empty for
+account-level rows), SKU and pricing unit. The operator must include all
+relevant account network byte usage across projects and regions, including
+historical/deleted projects, and preserve positive and negative quantities
+separately. Do not filter to known SKUs alone or net corrections before
+export. Non-network rows must be excluded by a reviewed query/source; any
+unreviewed included SKU blocks the estimate. No SKU is inferred from its
+description, price, credits or destination.
+
+CSV header:
+
+    billing_account_id,project_id,sku_id,pricing_unit,positive_usage,negative_usage
+
+Policy JSON (schema 1, exact fields): account, month, standard_skus,
+google_service_skus. The month is YYYY-MM in America/Los_Angeles usage time,
+not invoice month; SKU lists contain explicitly reviewed IDs, no production
+default list. The policy must be obtained and reviewed independently.
+
+Metadata JSON (schema 1, exact fields): account, month, scope (either
+all_projects_all_regions or partial), complete (boolean operator assertion),
+coverage_start, coverage_end, generated_at, export_watermark (UTC Unix
+seconds), csv_sha256, policy_sha256 (lowercase SHA-256). coverage_end is the
+operator-declared exclusive end of the usage window, not proof of completeness;
+export_watermark reflects the available export's last update, not a guarantee
+that every usage record has arrived. The caller provides the expected account
+and usage month independently. Both file digests bind the snapshot metadata
+but do not establish authenticity.
+
+    python3 -m gcp_node.reconcile --csv account-usage.csv \
+      --metadata metadata.json --policy reviewed-skus.json \
+      --account AAAAAA-BBBBBB-CCCCCC --month 2026-11
+
+Amounts are exact rational bytes, rounded up for Standard totals and down for
+Google-service informational totals. Projects are rounded separately for
+display; the account total is rounded only once. The conservative estimate
+uses 200 GiB across all projects and regions (pricing table account basis);
+the overview has a more granular regional/SKU description, so the model
+does not assume extra free allowances. Remaining is null when scope is
+partial, the month is historical, data/watermark is older than 24 hours,
+negative adjustments or unknown SKUs exist, or no Standard row is present.
+Even a fresh complete report may omit delayed usage. No report is a Google
+authenticated statement; authoritative remaining stays null and there is no
+automatic quota release, subtraction, or baseline reset. This is read-only
+manual reconciliation; no billing export is enabled or queried, and no paid
+resource is created. The portal continues to use local-only guard semantics. An explicit local CLI
+publication (--publish-directory) atomically replaces an owner-only report
+file; the authenticated management status includes a separate sanitized
+summary revalidated on every read, including current freshness. Account and
+project IDs are never included in the portal summary. Invalid/missing reports
+have no effect on the local guard, and legacy billing fields stay null. There
+is no web upload, external query, or automatic quota release.
+
+Official references:
+- https://cloud.google.com/vpc/network-pricing
+- https://cloud.google.com/network-tiers/pricing
+- https://cloud.google.com/network-tiers/docs/overview
+- https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/standard-usage

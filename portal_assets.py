@@ -5063,6 +5063,7 @@ const gcpEls = {
   remaining: document.getElementById('gcp-remaining'),
   tier: document.getElementById('gcp-tier'),
   meta: document.getElementById('gcp-meta'),
+  accountReport: document.getElementById('gcp-account-report'),
   progress: document.getElementById('gcp-progress-bar'),
   interfaces: document.getElementById('gcp-interfaces'),
   limitGiB: document.getElementById('gcp-limit-gib'),
@@ -5136,6 +5137,20 @@ function renderGcpQuota(q) {
   if (ifaces) meta += ' · 网卡 ' + ifaces;
   if (q.suspended === true) meta += ' · 当前仍有 GCP 本机熔断原因，需显式重置后恢复';
   if (gcpEls.meta) gcpEls.meta.textContent = meta;
+  if (gcpEls.accountReport) {
+    const report = q.offline_account_report;
+    let detail = '账单账户离线报告：尚未导入（独立于本机保护）';
+    if (report && report.status === 'invalid') detail = '账单账户离线报告：校验失败，余量未知';
+    else if (report && report.status === 'reported') {
+      detail = '人工账单报告（' + String(report.usage_month || '—') + '） · Standard 已报告 ' + gcpFmtBytes(report.reported_standard_bytes)
+        + ' · Google 服务已报告 ' + gcpFmtBytes(report.reported_google_service_bytes)
+        + ' · 保守余量估计 ' + gcpFmtBytes(report.reported_remaining_bytes);
+      if (report.coverage_end) detail += ' · 覆盖至 ' + new Date(Number(report.coverage_end) * 1000).toLocaleString();
+      if (report.reported_remaining_bytes == null) detail += ' · 范围、时效或 SKU/调整证据不足';
+      detail += '（非实时账单，不影响本机熔断）';
+    }
+    gcpEls.accountReport.textContent = detail;
+  }
   if (gcpEls.interfaces && !gcpEls.interfaces.value) {
     const available = Array.isArray(q.available_interfaces) ? q.available_interfaces : [];
     gcpEls.interfaces.value = ifaces || available.join(',');

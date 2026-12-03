@@ -74,6 +74,7 @@ except ImportError as _e:      # pragma: no cover - 只在部署缺文件时触�
 # Optional GCP runtime: legacy portal bundles remain usable without it;
 # an existing GCP configuration is handled fail-closed by the quota worker.
 try:
+    from gcp_node.reconcile import read_account_summary as _gcp_read_account_summary
     from gcp_node.accounting import GIB as _GCP_GIB
     from gcp_node.compute_api import read_network_tier as _gcp_read_network_tier
     from gcp_node.discovery import discover as _gcp_discover
@@ -3686,6 +3687,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
       </div>
       <div class="gcp-progress-track"><div class="gcp-progress-fill" id="gcp-progress-bar" style="width:0%"></div></div>
       <div class="gcp-meta" id="gcp-meta">尚未检查 Compute Engine 身份与网络等级。</div>
+      <div class="gcp-meta" id="gcp-account-report" role="status">账单账户离线报告：尚未导入（独立于本机保护）</div>
       <details class="gcp-settings">
         <summary>配置与操作</summary>
         <div class="gcp-form-grid">
@@ -19902,6 +19904,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 status['billing_account_remaining_bytes'] = None
                 status['candidate_exempt_bytes'] = None
                 status['verified_billing_bytes'] = None
+                status['offline_account_report'] = _gcp_read_account_summary(portal_path.parent)
                 status['warning'] = '本机原始 TX 保护，不代表 GCP 账单账户剩余额度；未扣除任何候选免费流量。'
                 return self.reply_json(200, {'ok': True, 'quota': status})
             except Exception as exc:
@@ -19966,6 +19969,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 status['billing_account_remaining_bytes'] = None
                 status['candidate_exempt_bytes'] = None
                 status['verified_billing_bytes'] = None
+                status['offline_account_report'] = _gcp_read_account_summary(portal_path.parent)
                 status['warning'] = '本机原始 TX 保护，不代表 GCP 账单账户剩余额度；未扣除任何候选免费流量。'
                 return status
 

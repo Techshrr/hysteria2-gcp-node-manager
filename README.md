@@ -214,3 +214,9 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 ### 独立签名安装验收（实验性）
 
 `release_install --apply-fresh` 由独立监督器执行，安装前重新验证完整暂存源码、检查 systemd 管理器及已有服务冲突；安装后核验已安装门户/GCP 源码、关键数据权限、独立导入、两个自有服务及本机 `/api/health`。私有暂存目录保存 `.install-receipt.json`（0600、不记录凭据）；失败或中断保留现场，不声称完整主机回滚。健康检查通过不代表真实代理连接、所有协议或 GCP 计费已验收。仅限授权隔离主机。
+
+### 账单账户离线 SKU 对账（实验性）
+
+`python3 -m gcp_node.reconcile --help` 提供独立离线账户用量核算。按账号、项目、SKU 与计价单位聚合正用量及负调整，支持项目为空的账号级用量；使用独立审阅的 SKU ID 清单、CSV/策略 SHA-256、Pacific 用量月份、覆盖范围、导出水位与新鲜度。默认保守合计 200 GiB / 账号 / 月，未知 SKU、负调整、不完整范围、过期报告或无 Standard 证据时不输出余量估计。输出明确是人工报告估计，不是 Google 已认证的账单或真实剩余额度。不会修改本机 195 GiB 保护、不自动创建导出或查询 BigQuery。参见架构说明中的输入格式。
+
+可显式增加 `--publish-directory /etc/hysteria`，以节点目录所有者权限将完整人工报告原子替换到私有文件 `gcp-account-report.json`。管理门户的 GCP 卡片只展示已报告 Standard / Google 服务用量、覆盖时间及保守余量估计，读取时重新核验时效与完整性，不显示账户或项目 ID；不改变旧 API 的本机保护字段。未导入、错误或过期不会停止本机保护。
