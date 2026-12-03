@@ -78,3 +78,7 @@ Keep the MIT license and notices. Preserve all upstream features. Do not point t
 
 - GOST 的域名 bypass 规则不能单独作为 DNS rebinding 防线。GOST 服务改为显式使用固定公共 DNS IP，并由 systemd cgroup `IPAddressDeny` 覆盖 loopback、RFC1918、CGNAT、link-local 与 IPv6 私有/链路本地网段；不通过放行 metadata IP 来恢复 DNS。
 - GOST 的 DNS 查询仍计入物理 TX 账本，不声明为免费流量。此项避免屏蔽 GCE metadata DNS 后导致 GOST 无法解析外部域名；仍需在隔离 GCE Linux 主机上验证实际 GOST 版本解析行为与 systemd cgroup 过滤效果。
+
+## Offline release catalog (not a live updater)
+
+- `release_catalog.py` stores complete authenticated packages under their signed manifest SHA-256, uses an owner-only locked catalog and atomically replaces a single durable current/previous selection record. Explicit expected-current comparison prevents concurrent stale updates. Rollback re-verifies both packages; corrupted or missing selection fails closed. It never executes a package, alters installed files, restarts services, or rolls back user/accounting data. A crash before first selection can leave an orphan requiring manual inspection. Trusted parent directories and independently pinned keys remain required. Live updater and migration are still release blockers.

@@ -4296,7 +4296,7 @@ PORTAL_FILES="portal.py portal_assets.py"
 # 改内容时换文件名，让 portal 的 spec_from_file_location 换模块而不是复用旧实例。
 METER_FILES="usage-meter-core-20261007-v1.py usage-meter-readers-20261007-v1.py usage-meter-runtime-20261007-v1.py usage-meter-xray-config-20261007-v1.py"
 # 独立 GCP 运行时包：签名产品包必须完整携带并与门户同版本部署。
-GCP_FILES="gcp_node/__init__.py gcp_node/accounting.py gcp_node/runtime.py gcp_node/release.py gcp_node/sampling.py gcp_node/state_store.py gcp_node/release_bundle.py gcp_node/discovery.py gcp_node/compute_api.py gcp_node/reconcile.py gcp_node/signature.py gcp_node/release_build.py gcp_node/release_stage.py gcp_node/release_install.py"
+GCP_FILES="gcp_node/__init__.py gcp_node/accounting.py gcp_node/runtime.py gcp_node/release.py gcp_node/sampling.py gcp_node/state_store.py gcp_node/release_bundle.py gcp_node/discovery.py gcp_node/compute_api.py gcp_node/reconcile.py gcp_node/signature.py gcp_node/release_build.py gcp_node/release_stage.py gcp_node/release_install.py gcp_node/release_catalog.py"
 
 # 校验一组门户文件是否完整可用（关键标记 + Python 语法编译）
 portal_files_ok() {
