@@ -2,6 +2,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 import json
+import hashlib
 
 from gcp_node.release_update import (
     DROPIN, DROPIN_DATA, PROXY_DROPIN_DATA, PROXY_HOLD, JOURNAL, MAINTENANCE,
@@ -271,6 +272,96 @@ class SystemdMaintenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no ledger'):
             create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
         self.assertEqual(list(self.output.iterdir()), [])
+
+    def encryption_fixture(self):
+        from gcp_node.release_update import create_data_snapshot, encrypt_data_snapshot
+        self.snapshot_fixture()
+        cert = self.root / 'recipient.pem'
+        key = self.root / 'recipient-key.pem'
+        self.ssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj',
+                 '/CN=ephemeral-test-recipient', '-days', '1', '-keyout', str(key), '-out', str(cert))
+        key.chmod(0o600)
+        cert.chmod(0o644)
+        fingerprint = hashlib.sha256(cert.read_bytes()).hexdigest()
+        snapshot = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        encrypted = encrypt_data_snapshot(snapshot['directory'], snapshot['manifest_sha256'],
+                                          certificate=cert, certificate_sha256=fingerprint,
+                                          parent=self.output)
+        return snapshot, encrypted, cert, key, fingerprint
+
+    def test_encrypted_snapshot_roundtrip_and_wrong_digest(self):
+        from gcp_node.release_update import decrypt_data_snapshot
+        snapshot, encrypted, cert, key, fingerprint = self.encryption_fixture()
+        ciphertext = Path(encrypted['file'])
+        self.assertEqual(ciphertext.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(b'fixture', ciphertext.read_bytes())
+        args = dict(certificate=cert, certificate_sha256=fingerprint, private_key=key,
+                    parent=self.output)
+        result = decrypt_data_snapshot(ciphertext, encrypted['ciphertext_sha256'],
+                                       snapshot['manifest_sha256'], **args)
+        self.assertEqual((Path(result['directory']) / 'portal.json').read_bytes(),
+                         self.config.read_bytes())
+        self.assertEqual((Path(result['directory']) / 'portal.json').stat().st_mode & 0o777, 0o600)
+        with self.assertRaisesRegex(ValueError, 'embedded snapshot manifest'):
+            decrypt_data_snapshot(ciphertext, encrypted['ciphertext_sha256'], '0' * 64, **args)
+        with self.assertRaisesRegex(ValueError, 'untrusted encrypted'):
+            decrypt_data_snapshot(ciphertext, '0' * 64, snapshot['manifest_sha256'], **args)
+
+    def test_encrypted_snapshot_tampering_key_and_recipient_pin(self):
+        from gcp_node.release_update import decrypt_data_snapshot, encrypt_data_snapshot
+        snapshot, encrypted, cert, key, fingerprint = self.encryption_fixture()
+        ciphertext = Path(encrypted['file'])
+        before = set(self.output.iterdir())
+        with self.assertRaisesRegex(ValueError, 'untrusted recipient'):
+            encrypt_data_snapshot(snapshot['directory'], snapshot['manifest_sha256'],
+                                  certificate=cert, certificate_sha256='0' * 64, parent=self.output)
+        key.chmod(0o644)
+        args = dict(certificate=cert, certificate_sha256=fingerprint, private_key=key,
+                    parent=self.output)
+        with self.assertRaisesRegex(ValueError, 'mode 0600'):
+            decrypt_data_snapshot(ciphertext, encrypted['ciphertext_sha256'], snapshot['manifest_sha256'], **args)
+        key.chmod(0o600)
+        other = self.root / 'wrong-key.pem'
+        self.ssl('genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-out', str(other))
+        other.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, 'cryptographic operation failed'):
+            decrypt_data_snapshot(ciphertext, encrypted['ciphertext_sha256'], snapshot['manifest_sha256'],
+                                  **(args | {'private_key': other}))
+        raw = ciphertext.read_bytes()
+        tampered = raw[:-1] + bytes([raw[-1] ^ 1])
+        ciphertext.write_bytes(tampered)
+        with self.assertRaisesRegex(ValueError, 'cryptographic operation failed'):
+            decrypt_data_snapshot(ciphertext, hashlib.sha256(tampered).hexdigest(),
+                                  snapshot['manifest_sha256'], **args)
+        self.assertEqual(set(self.output.iterdir()), before)
+
+    def test_encrypted_recovery_cli_is_independent_of_live_node(self):
+        import subprocess
+        import sys
+        snapshot, encrypted, cert, key, fingerprint = self.encryption_fixture()
+        process = subprocess.run([sys.executable, '-m', 'gcp_node.release_update',
+                                  'decrypt-data', '--ciphertext', encrypted['file'],
+                                  '--ciphertext-sha256', encrypted['ciphertext_sha256'],
+                                  '--manifest-sha256', snapshot['manifest_sha256'],
+                                  '--certificate', str(cert), '--certificate-sha256', fingerprint,
+                                  '--private-key', str(key), '--parent', str(self.output)],
+                                 cwd=Path(__file__).resolve().parents[1],
+                                 capture_output=True, text=True, timeout=30)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        result = json.loads(process.stdout)
+        self.assertFalse(result['live_data_modified'])
+        self.assertEqual((Path(result['directory']) / 'portal.json').read_bytes(),
+                         self.config.read_bytes())
+
+    def test_encrypted_payload_rejects_truncated_and_trailing_bytes(self):
+        from gcp_node.release_update import create_data_snapshot, _pack_snapshot, _unpack_snapshot
+        self.snapshot_fixture()
+        snapshot = create_data_snapshot(self.maintenance, self.old, version=VERSION, parent=self.output)
+        digest = snapshot['manifest_sha256']
+        payload = _pack_snapshot(snapshot['directory'], digest)
+        for invalid in (payload[:-1], payload + b'extra'):
+            with self.assertRaises(ValueError):
+                _unpack_snapshot(invalid, digest)
 
     def test_gate_has_boot_conditions_and_dangling_symlink_checks(self):
         for name in (MAINTENANCE, JOURNAL):

@@ -839,15 +839,7 @@ def verify_data_snapshot(directory, expected_sha256):
     raw, mode = _read(root / SNAPSHOT_MANIFEST, 65536)
     if mode != 0o600 or _digest(raw) != expected_sha256:
         raise ValueError('untrusted snapshot manifest')
-    obj = json.loads(raw, object_pairs_hook=_unique_object)
-    if (type(obj) is not dict or set(obj) != {'schema', 'release', 'files', 'excluded', 'scope'}
-            or type(obj['schema']) is not int or obj['schema'] != 1
-            or type(obj['release']) is not str or not re.fullmatch(r'[0-9a-f]{64}', obj['release'])
-            or obj['excluded'] != list(SNAPSHOT_EXCLUSIONS)
-            or obj['scope'] != 'partial_local_node_data_not_full_host_backup'
-            or type(obj['files']) is not dict
-            or not SNAPSHOT_REQUIRED <= set(obj['files']) <= SNAPSHOT_FILES):
-        raise ValueError('invalid snapshot manifest')
+    obj = _validate_snapshot_manifest(raw)
     expected_dirs = {str(Path(name).parent) for name in obj['files']} - {'.'}
     seen = set()
     for entry in root.iterdir():
@@ -859,6 +851,25 @@ def verify_data_snapshot(directory, expected_sha256):
             seen.add(entry.name)
     if seen != set(obj['files']) | {SNAPSHOT_MANIFEST}:
         raise ValueError('unexpected or missing snapshot files')
+    for name, meta in obj['files'].items():
+        payload, mode = _snapshot_read(root, name)
+        if mode != 0o600 or len(payload) != meta['size'] or _digest(payload) != meta['sha256']:
+            raise ValueError('snapshot file integrity failure: ' + name)
+    return obj
+
+
+def _validate_snapshot_manifest(raw):
+    if not 0 < len(raw) <= 65536:
+        raise ValueError('invalid snapshot manifest length')
+    obj = json.loads(raw, object_pairs_hook=_unique_object)
+    if (type(obj) is not dict or set(obj) != {'schema', 'release', 'files', 'excluded', 'scope'}
+            or type(obj['schema']) is not int or obj['schema'] != 1
+            or type(obj['release']) is not str or not re.fullmatch(r'[0-9a-f]{64}', obj['release'])
+            or obj['excluded'] != list(SNAPSHOT_EXCLUSIONS)
+            or obj['scope'] != 'partial_local_node_data_not_full_host_backup'
+            or type(obj['files']) is not dict
+            or not SNAPSHOT_REQUIRED <= set(obj['files']) <= SNAPSHOT_FILES):
+        raise ValueError('invalid snapshot manifest')
     total = 0
     for name, meta in obj['files'].items():
         if (type(meta) is not dict or set(meta) != {'size', 'sha256', 'mode'}
@@ -866,10 +877,7 @@ def verify_data_snapshot(directory, expected_sha256):
                 or type(meta['mode']) is not int or meta['mode'] not in (0o600, 0o644)
                 or type(meta['sha256']) is not str or not re.fullmatch(r'[0-9a-f]{64}', meta['sha256'])):
             raise ValueError('invalid snapshot file metadata')
-        payload, mode = _snapshot_read(root, name)
-        if mode != 0o600 or len(payload) != meta['size'] or _digest(payload) != meta['sha256']:
-            raise ValueError('snapshot file integrity failure: ' + name)
-        total += len(payload)
+        total += meta['size']
         if total > MAX_SNAPSHOT:
             raise ValueError('snapshot exceeds size limit')
     return obj
@@ -909,6 +917,181 @@ def stage_data_snapshot(directory, expected_sha256, parent):
             'files': len(meta['files']), 'live_data_modified': False}
 
 
+# OpenSSL CMS AuthEnvelopedData: AES-256-GCM with an RSA-OAEP SHA-256
+# recipient. No passphrases, keys or plaintext are passed as argv/environment.
+# The separately retained ciphertext and manifest digests bind the expected
+# backup; public-key encryption alone does not authenticate its sender.
+_CMS_MAGIC = b'HY2-DATA-CMS\x01'
+_CMS_MAX = MAX_SNAPSHOT + 1024 * 1024
+_AUTH_ENVELOPED_OID = bytes.fromhex('060b2a864886f70d0109100117')
+
+
+def _auth_enveloped(payload):
+    """Require a definite-length DER CMS AuthEnvelopedData outer content type."""
+    if len(payload) < 16 or payload[0] != 0x30:
+        raise ValueError('invalid CMS envelope')
+    size = payload[1]
+    offset = 2
+    if size & 0x80:
+        count = size & 0x7f
+        if not 1 <= count <= 4 or len(payload) < 2 + count:
+            raise ValueError('invalid CMS length')
+        encoded = payload[2:2 + count]
+        if encoded[0] == 0:
+            raise ValueError('invalid CMS length')
+        size = int.from_bytes(encoded, 'big')
+        if size < 128:
+            raise ValueError('invalid CMS length')
+        offset += count
+    if size != len(payload) - offset or not payload[offset:].startswith(_AUTH_ENVELOPED_OID):
+        raise ValueError('expected authenticated CMS envelope')
+
+
+@contextlib.contextmanager
+def _memory_file(name, payload):
+    """Linux anonymous file for OpenSSL key/certificate inputs; never on disk."""
+    fd = os.memfd_create(name, flags=os.MFD_CLOEXEC)
+    try:
+        with os.fdopen(os.dup(fd), 'wb') as handle:
+            handle.write(payload)
+        os.lseek(fd, 0, os.SEEK_SET)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _openssl_cms(args, payload, fds):
+    result = subprocess.run(['/usr/bin/openssl', 'cms', *args], input=payload,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            pass_fds=tuple(fds), timeout=90, check=False,
+                            env={**_ENV, 'OPENSSL_CONF': '/dev/null'})
+    if result.returncode != 0 or not 0 < len(result.stdout) <= _CMS_MAX:
+        # Never log OpenSSL output: some error paths can disclose input details.
+        raise ValueError('authenticated backup cryptographic operation failed')
+    return result.stdout
+
+
+def _recipient(certificate, expected_sha256):
+    raw, _ = _read(Path(certificate), 65536)
+    if _digest(raw) != expected_sha256:
+        raise ValueError('untrusted recipient certificate')
+    return raw
+
+
+def _pack_snapshot(directory, manifest_sha256):
+    root = Path(directory).absolute()
+    meta = verify_data_snapshot(root, manifest_sha256)
+    manifest, mode = _read(root / SNAPSHOT_MANIFEST, 65536)
+    if mode != 0o600 or _digest(manifest) != manifest_sha256:
+        raise ValueError('snapshot manifest changed')
+    parts = [_CMS_MAGIC, len(manifest).to_bytes(4, 'big'), manifest]
+    for name, record in sorted(meta['files'].items()):
+        payload, mode = _snapshot_read(root, name)
+        if mode != 0o600 or len(payload) != record['size'] or _digest(payload) != record['sha256']:
+            raise ValueError('snapshot changed during encryption')
+        parts.append(payload)
+    return b''.join(parts)
+
+
+def encrypt_data_snapshot(directory, manifest_sha256, *, certificate, certificate_sha256, parent):
+    """Encrypt a verified partial snapshot for a separately pinned RSA certificate.
+
+    The recipient private key is not needed for encryption. The source snapshot
+    remains unchanged; protect or remove that plaintext independently.
+    """
+    parent = _snapshot_destination(parent, Path(directory).absolute())
+    recipient = _recipient(certificate, certificate_sha256)
+    payload = _pack_snapshot(directory, manifest_sha256)
+    with _memory_file('recipient-cert', recipient) as fd:
+        ciphertext = _openssl_cms(
+            ['-encrypt', '-binary', '-outform', 'DER', '-aes-256-gcm',
+             '-recip', '/proc/self/fd/' + str(fd), '-keyopt', 'rsa_padding_mode:oaep',
+             '-keyopt', 'rsa_oaep_md:sha256', '-keyopt', 'rsa_mgf1_md:sha256'],
+            payload, (fd,))
+    _auth_enveloped(ciphertext)
+    destination = Path(tempfile.mkdtemp(prefix='node-encrypted-', dir=parent))
+    try:
+        path = destination / 'backup.cms'
+        _replace(path, ciphertext, 0o600)
+        _sync(parent)
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+    return {'file': str(path), 'ciphertext_sha256': _digest(ciphertext),
+            'manifest_sha256': manifest_sha256, 'recipient_sha256': certificate_sha256,
+            'scope': 'partial_local_node_data_not_full_host_backup'}
+
+
+def _unpack_snapshot(payload, manifest_sha256):
+    if not payload.startswith(_CMS_MAGIC) or len(payload) < len(_CMS_MAGIC) + 4:
+        raise ValueError('invalid encrypted backup payload')
+    offset = len(_CMS_MAGIC)
+    size = int.from_bytes(payload[offset:offset + 4], 'big')
+    offset += 4
+    if not 0 < size <= 65536 or offset + size > len(payload):
+        raise ValueError('invalid embedded snapshot manifest length')
+    manifest = payload[offset:offset + size]
+    offset += size
+    if _digest(manifest) != manifest_sha256:
+        raise ValueError('untrusted embedded snapshot manifest')
+    meta = _validate_snapshot_manifest(manifest)
+    files = {}
+    for name, record in sorted(meta['files'].items()):
+        end = offset + record['size']
+        if end > len(payload):
+            raise ValueError('truncated encrypted snapshot')
+        data = payload[offset:end]
+        if _digest(data) != record['sha256']:
+            raise ValueError('encrypted snapshot file integrity failure')
+        files[name] = data
+        offset = end
+    if offset != len(payload):
+        raise ValueError('trailing encrypted snapshot data')
+    return manifest, files
+
+
+def decrypt_data_snapshot(ciphertext_path, ciphertext_sha256, manifest_sha256, *,
+                          certificate, certificate_sha256, private_key, parent):
+    """Authenticate and decrypt in memory, then stage only into a new private tree.
+
+    An unencrypted owner-only PEM RSA key is required; protect it separately.
+    Do not transport the key with the backup. All digests must arrive via a
+    trusted independent channel. No live restore or quota reset is attempted.
+    """
+    parent = _snapshot_destination(parent, Path(ciphertext_path).absolute().parent)
+    recipient = _recipient(certificate, certificate_sha256)
+    key, mode = _read(Path(private_key), 65536)
+    if mode != 0o600:
+        raise ValueError('recipient private key must have mode 0600')
+    ciphertext, mode = _read(Path(ciphertext_path), _CMS_MAX)
+    if mode != 0o600 or _digest(ciphertext) != ciphertext_sha256:
+        raise ValueError('untrusted encrypted backup')
+    _auth_enveloped(ciphertext)
+    with _memory_file('recipient-cert', recipient) as cert_fd, _memory_file('recipient-key', key) as key_fd:
+        payload = _openssl_cms(
+            ['-decrypt', '-binary', '-inform', 'DER', '-recip', '/proc/self/fd/' + str(cert_fd),
+             '-inkey', '/proc/self/fd/' + str(key_fd), '-passin', 'pass:'],
+            ciphertext, (cert_fd, key_fd))
+    manifest, files = _unpack_snapshot(payload, manifest_sha256)
+    destination = Path(tempfile.mkdtemp(prefix='node-decrypted-', dir=parent))
+    try:
+        for name, data in files.items():
+            path = destination / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _replace(path, data, 0o600)
+        _replace(destination / SNAPSHOT_MANIFEST, manifest, 0o600)
+        verify_data_snapshot(destination, manifest_sha256)
+        for directory in {str(Path(name).parent) for name in files} - {'.'}:
+            _sync(destination / directory)
+        _sync(destination)
+        _sync(parent)
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+    return {'directory': str(destination), 'manifest_sha256': manifest_sha256,
+            'files': len(files), 'live_data_modified': False}
+
+
 def _artifact(args, prefix):
     return (read_regular(getattr(args, prefix + '_manifest'), MAX_MANIFEST),
             read_regular(getattr(args, prefix + '_archive'), MAX_ARCHIVE),
@@ -917,8 +1100,8 @@ def _artifact(args, prefix):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--public-key', required=True)
-    parser.add_argument('--key-sha256', required=True)
+    parser.add_argument('--public-key', help='required for signed node operations')
+    parser.add_argument('--key-sha256', help='required for signed node operations')
     parser.add_argument('--isolated-host', action='store_true',
                         help='explicit acknowledgement: authorized dedicated disposable test host')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -933,6 +1116,14 @@ def main(argv=None):
         command.add_argument('--snapshot', required=True)
         command.add_argument('--manifest-sha256', required=True)
     restore.add_argument('--parent', required=True)
+    encrypt = commands.add_parser('encrypt-data')
+    decrypt = commands.add_parser('decrypt-data')
+    for command in (encrypt, decrypt):
+        for name in ('parent', 'certificate', 'certificate-sha256', 'manifest-sha256'):
+            command.add_argument('--' + name, required=True)
+    encrypt.add_argument('--snapshot', required=True)
+    for name in ('ciphertext', 'ciphertext-sha256', 'private-key'):
+        decrypt.add_argument('--' + name, required=True)
     for action in ('apply', 'recover', 'leave', 'resume-portal', 'release-proxies'):
         command = commands.add_parser(action)
         for prefix in (('previous', 'candidate') if action in ('apply', 'recover') else ('selected',)):
@@ -941,10 +1132,31 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         node = Path('/etc/hysteria')
+        # Offline backup verification/recovery works on a clean Linux host,
+        # independently of the installed node and its release signing key.
+        if args.command in ('verify-data', 'stage-data', 'encrypt-data', 'decrypt-data'):
+            if args.command != 'verify-data':
+                _snapshot_destination(args.parent, node)
+            if args.command == 'verify-data':
+                result = verify_data_snapshot(args.snapshot, args.manifest_sha256)
+            elif args.command == 'stage-data':
+                result = stage_data_snapshot(args.snapshot, args.manifest_sha256, args.parent)
+            elif args.command == 'encrypt-data':
+                result = encrypt_data_snapshot(args.snapshot, args.manifest_sha256,
+                                               certificate=args.certificate,
+                                               certificate_sha256=args.certificate_sha256, parent=args.parent)
+            else:
+                result = decrypt_data_snapshot(args.ciphertext, args.ciphertext_sha256,
+                                               args.manifest_sha256, certificate=args.certificate,
+                                               certificate_sha256=args.certificate_sha256,
+                                               private_key=args.private_key, parent=args.parent)
+            print(json.dumps(result, sort_keys=True))
+            return 0
         # Run the trusted updater from an independent verified staging area.
-        # Never import or execute a partly updated live package for recovery.
         if not args.isolated_host or os.geteuid() != 0:
             raise PermissionError('root and explicit isolated-host acknowledgement required')
+        if not args.public_key or not args.key_sha256:
+            raise ValueError('signed node operations require public key and fingerprint')
         if Path(__file__).resolve().is_relative_to(node.resolve()):
             raise ValueError('use independently verified updater outside the installed node')
         updater = PortalUpdate(node, read_regular(args.public_key, 128), args.key_sha256)
@@ -954,11 +1166,6 @@ def main(argv=None):
         elif args.command == 'snapshot-data':
             result = create_data_snapshot(maintenance, _artifact(args, 'selected'),
                                           version=args.selected_version, parent=args.parent)
-        elif args.command == 'verify-data':
-            result = verify_data_snapshot(args.snapshot, args.manifest_sha256)
-        elif args.command == 'stage-data':
-            _snapshot_destination(args.parent, node)
-            result = stage_data_snapshot(args.snapshot, args.manifest_sha256, args.parent)
         elif args.command in ('leave', 'resume-portal', 'release-proxies'):
             operation = {'leave': maintenance.leave, 'resume-portal': maintenance.resume_portal,
                          'release-proxies': maintenance.release_proxies}[args.command]

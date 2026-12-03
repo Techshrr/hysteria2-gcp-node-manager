@@ -204,3 +204,9 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 ### 业务数据本机快照（实验性）
 
 维护状态下 `snapshot-data` 对签名旧版源码及固定业务数据文件进行核验并写入独立私有目录；`verify-data` 使用另行保存的清单 SHA-256 检查内容；`stage-data` 仅恢复到新建私有暂存目录。保留用户、配置、现有 GCP 账本，不覆盖运行节点。快照包含敏感明文，禁止外传；外部证书、AWG/WARP、系统服务与防火墙等不在此范围，不能作为完整主机备份或跨实例迁移使用。
+
+### 加密业务快照（实验性）
+
+`encrypt-data` 使用独立核验的 RSA 接收方证书（建议至少 3072 位）及 OpenSSL CMS AuthEnvelopedData（AES-256-GCM、RSA-OAEP SHA-256）加密已有快照；`decrypt-data` 仅验证并恢复到新建 0700 目录。密钥须独立保存，未加密 PEM 私钥仅允许 0600 权限；不通过命令参数传递密钥内容。证书、密文及清单 SHA-256 必须经独立可信渠道保存，公钥加密本身不证明发送者身份。原始明文快照不会自动删除，解密后仍需保护明文；不是完整主机迁移，也不允许覆盖活动数据或重置配额。
+
+离线 `verify-data`、`stage-data`、`encrypt-data`、`decrypt-data` 无需已安装节点、root 或发布签名私钥，可在干净的 Linux 主机上由可信工具独立执行；仍必须使用私有目录及经独立核验的输入。节点维护/快照操作继续要求隔离主机确认与发布签名公钥。
