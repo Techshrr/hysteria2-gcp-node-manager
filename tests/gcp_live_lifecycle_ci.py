@@ -237,7 +237,10 @@ def main():
                 held_start = subprocess.run(['/usr/bin/systemctl', 'start', 'hysteria-server.service'],
                                             capture_output=True, timeout=45)
                 require(held_start.returncode != 0, 'held core unexpectedly started')
-                cmd('/usr/bin/systemctl', 'reset-failed', 'hysteria-server.service')
+                # A rejected start must not leave a queued automatic retry.
+                # Do not reset or stop the unit here: that would conceal the bug.
+                require(maintenance._stopped(maintenance._show('hysteria-server.service')),
+                        'held core entered an automatic restart cycle')
                 maintenance.resume_portal(candidate, version=version)
                 released = maintenance.release_proxies(candidate, version=version)
                 require(released['previously_active_proxies'] == ['hysteria-server.service'],

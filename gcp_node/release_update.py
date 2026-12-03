@@ -333,10 +333,18 @@ DROPIN_DATA = (
     'ExecStartPre=/usr/bin/test ! -L /etc/hysteria/' + JOURNAL + '\n'
  ).encode('ascii')
 # A held proxy must fail start, not report a skipped condition as success.
-PROXY_DROPIN_DATA = DROPIN_DATA + (
+LEGACY_PROXY_DROPIN_DATA = DROPIN_DATA + (
     'ExecStartPre=/usr/bin/test ! -e /etc/hysteria/' + PROXY_HOLD + '\n'
     'ExecStartPre=/usr/bin/test ! -L /etc/hysteria/' + PROXY_HOLD + '\n'
 ).encode('ascii')
+# A failing ExecStartPre is subject to Restart=on-failure/always. Reject a
+# held start at the unit assertion stage instead, before any service job can
+# enter an automatic restart cycle. Keep the pre-start checks for races.
+PROXY_DROPIN_DATA = LEGACY_PROXY_DROPIN_DATA.replace(b'[Service]\n', (
+    'AssertPathExists=!/etc/hysteria/' + PROXY_HOLD + '\n'
+    'AssertPathIsSymbolicLink=!/etc/hysteria/' + PROXY_HOLD + '\n'
+    '[Service]\n'
+).encode('ascii'), 1)
 _ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
 
 
@@ -492,6 +500,8 @@ class SystemdMaintenance:
                 accepted = [(self._gate_data(unit), 0o644)]
                 if not require_gate:
                     accepted.append((DROPIN_DATA, 0o644))
+                    if unit != PORTAL_UNIT:
+                        accepted.append((LEGACY_PROXY_DROPIN_DATA, 0o644))
                 if actual not in accepted:
                     raise ValueError('foreign maintenance drop-in: ' + unit)
             if status['LoadState'] == 'not-found':

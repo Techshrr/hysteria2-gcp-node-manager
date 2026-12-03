@@ -7,7 +7,7 @@ import hashlib
 from gcp_node.release_update import (
     DROPIN, DROPIN_DATA, PROXY_DROPIN_DATA, PROXY_HOLD, JOURNAL, MAINTENANCE,
     PORTAL_UNIT, UNITS, SystemdMaintenance, GCP_START_DROPIN, GCP_START_DATA,
-    SELFHEAL_UNIT, SELFHEAL_EXEC,
+    SELFHEAL_UNIT, SELFHEAL_EXEC, LEGACY_PROXY_DROPIN_DATA,
 )
 import test_gcp_release_update as fixtures
 from test_gcp_release_bundle import VERSION
@@ -329,10 +329,13 @@ class SystemdMaintenanceTests(unittest.TestCase):
     def test_legacy_proxy_gate_is_upgraded(self):
         path = self.systemd / 'hysteria-server.service.d' / DROPIN
         path.parent.mkdir()
-        path.write_bytes(DROPIN_DATA)
-        path.chmod(0o644)
-        self.maintenance.enter()
-        self.assertEqual(path.read_bytes(), PROXY_DROPIN_DATA)
+        for old_gate in (DROPIN_DATA, LEGACY_PROXY_DROPIN_DATA):
+            with self.subTest(old_gate=old_gate):
+                path.write_bytes(old_gate)
+                path.chmod(0o644)
+                self.maintenance.enter()
+                self.assertEqual(path.read_bytes(), PROXY_DROPIN_DATA)
+                self.assertTrue(self.maintenance.quiesced())
 
     def test_wrong_selected_package_refused(self):
         self.leave_to_hold()
@@ -779,6 +782,11 @@ class SystemdMaintenanceTests(unittest.TestCase):
             self.assertIn(('ConditionPathExists=!/etc/hysteria/' + name).encode(), DROPIN_DATA)
             self.assertIn(('ExecStartPre=/usr/bin/test ! -L /etc/hysteria/' + name).encode(), DROPIN_DATA)
         self.assertNotIn(PROXY_HOLD.encode(), DROPIN_DATA)
+        unit_section, service_section = PROXY_DROPIN_DATA.split(b'[Service]\n', 1)
+        for check in ('AssertPathExists', 'AssertPathIsSymbolicLink'):
+            assertion = (check + '=!/etc/hysteria/' + PROXY_HOLD).encode()
+            self.assertIn(assertion, unit_section)
+            self.assertNotIn(assertion, service_section)
         self.assertIn(('ExecStartPre=/usr/bin/test ! -e /etc/hysteria/' + PROXY_HOLD).encode(), PROXY_DROPIN_DATA)
         self.assertIn(('ExecStartPre=/usr/bin/test ! -L /etc/hysteria/' + PROXY_HOLD).encode(), PROXY_DROPIN_DATA)
 
