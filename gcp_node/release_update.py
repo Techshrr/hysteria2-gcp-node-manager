@@ -1195,6 +1195,172 @@ def restore_configuration(maintenance, package, *, version, before, before_sha25
             'services_started': [], 'host_configuration_validated_by_tool': False}
 
 
+# Offline customer migration staging; never apply this candidate with the
+# restricted configuration restore transaction. Snapshots do not prove source
+# shutdown or the final unmeasured tail of usage.
+_MIGRATION_USER = re.compile(r'[A-Za-z0-9_.-]{1,64}\Z')
+_MIGRATION_MASTER = 'admin_master'
+_MIGRATION_PROTOCOLS = ('reality_config', 'vmess_config', 'vlessenc_config',
+                        'anytls_config', 'tuic_config', 'proxy_services', 'awg_config')
+
+
+def _migration_inputs(directory, digest):
+    root = Path(directory).absolute()
+    meta = verify_data_snapshot(root, digest)
+    files = {}
+    for name, record in sorted(meta['files'].items()):
+        data, mode = _snapshot_read(root, name)
+        if mode != 0o600 or len(data) != record['size'] or _digest(data) != record['sha256']:
+            raise ValueError('migration input changed')
+        files[name] = (data, record['mode'])
+    portal = json.loads(files['portal.json'][0], object_pairs_hook=_unique_object)
+    if (type(portal) is not dict or type(portal.get('users')) is not dict
+            or type(portal.get('port')) is not int or not 1 <= portal['port'] <= 65535
+            or any(type(portal.get(k)) is not str or not portal[k] for k in ('token', 'auth_hash'))):
+        raise ValueError('invalid migration portal')
+    suspension = portal.get('traffic_suspend', {})
+    if (type(suspension) is not dict or (suspension and
+            (set(suspension) != {'suspended'} or suspension['suspended'] is not False))):
+        raise ValueError('suspension requires dedicated migration')
+    if portal.get('_pending_revocations', []) != []:
+        raise ValueError('pending revocations require review')
+    quota = portal.get('node_traffic_quota', {'enabled': False})
+    if (type(quota) is not dict or quota.get('enabled') is not False
+            or quota.get('tripped', False) is not False):
+        raise ValueError('local quota requires dedicated migration')
+    if 'gcp-node-manager-state/ledger.json' in files:
+        raise ValueError('GCP ledger requires cross-instance accounting migration')
+    if 'gcp-node-manager.json' in files:
+        from .runtime import validate_config
+        cfg = validate_config(json.loads(files['gcp-node-manager.json'][0], object_pairs_hook=_unique_object))
+        if cfg['enabled']:
+            raise ValueError('enabled GCP quota requires dedicated migration')
+    if {'xray.json', 'gost.yml', 'anytls.json', 'tuic.json'} & set(files) or any(
+            portal.get(key) not in (None, {}, []) for key in _MIGRATION_PROTOCOLS):
+        raise ValueError('auxiliary protocols require dedicated migration')
+    users = portal['users']
+    passwords = set()
+    for uid, user in users.items():
+        if (not _MIGRATION_USER.fullmatch(uid) or not uid.strip('.') or uid == 'placeholder'
+                or type(user) is not dict):
+            raise ValueError('invalid migration user')
+        pwd = user.get('password')
+        if (type(pwd) is not str or not 1 <= len(pwd) <= 256 or pwd != pwd.strip()
+                or any(ord(c) < 32 or ord(c) == 127 for c in pwd) or pwd in passwords):
+            raise ValueError('invalid or duplicate user password')
+        passwords.add(pwd)
+        if any(type(user.get(k, 0)) is not int or user.get(k, 0) < 0
+               for k in ('used_bytes', 'limit_bytes', 'ip_limit')):
+            raise ValueError('invalid migration usage or limits')
+        expiry = user.get('expires_at')
+        if expiry is not None and (type(expiry) is not int or expiry < 0):
+            raise ValueError('invalid expiration')
+        if type(user.get('status', 'active')) is not str:
+            raise ValueError('invalid user status')
+    meter = portal.get('usage_meter', {})
+    if type(meter) is not dict:
+        raise ValueError('invalid meter')
+    totals, adjustments, cursors = (meter.get(k, {}) for k in ('totals', 'adjustments', 'sources'))
+    if any(type(x) is not dict for x in (totals, adjustments, cursors)):
+        raise ValueError('invalid meter fields')
+    if not set(totals) <= set(users) or not set(adjustments) <= set(users):
+        raise ValueError('orphaned accounting requires review')
+    for uid in users:
+        bucket, offset = totals.get(uid, {}), adjustments.get(uid, 0)
+        if (type(bucket) is not dict or not set(bucket) <= {'hysteria', 'reality'}
+                or any(type(v) is not int or v < 0 for v in bucket.values())
+                or type(offset) is not int):
+            raise ValueError('invalid meter quantities')
+        if uid in totals or uid in adjustments:
+            if sum(bucket.values()) + offset != users[uid].get('used_bytes', 0):
+                raise ValueError('recorded usage differs from ledger')
+    retired = meter.get('retired_users', [])
+    if type(retired) is not list or any(type(uid) is not str for uid in retired):
+        raise ValueError('invalid retired users')
+    return meta, files, portal, meter
+
+
+def prepare_customer_migration(source, source_sha256, destination, destination_sha256, parent):
+    """Stage exact customer records, not a live transfer or activation.
+
+    Both snapshot digests must be independently trusted. Equal release
+    identifiers are required; this function does not verify a release key.
+    The source VM and external protocol state are not represented completely
+    by these partial snapshots. No GCP ledger is copied or reset.
+    """
+    source, destination = Path(source).absolute(), Path(destination).absolute()
+    if source.resolve() == destination.resolve():
+        raise ValueError('source and destination must differ')
+    parent = _snapshot_destination(parent, source)
+    _snapshot_destination(parent, destination)
+    sm, sf, sp, smeter = _migration_inputs(source, source_sha256)
+    dm, df, dp, dmeter = _migration_inputs(destination, destination_sha256)
+    if sm['release'] != dm['release']:
+        raise ValueError('different snapshot release identifiers')
+    su, du = sp['users'], dp['users']
+    if set(du) - {_MIGRATION_MASTER}:
+        raise ValueError('destination contains existing customers')
+    customers = {uid: user for uid, user in su.items() if uid != _MIGRATION_MASTER}
+    if not customers:
+        raise ValueError('source contains no customers')
+    if {u['password'] for u in customers.values()} & {u['password'] for u in du.values()}:
+        raise ValueError('destination master password conflicts')
+    if set(customers) & (set(smeter.get('retired_users', [])) | set(dmeter.get('retired_users', []))):
+        raise ValueError('customer lifecycle requires review')
+    for record in dmeter.get('sources', {}).values():
+        if (type(record) is not dict or type(record.get('counters')) is not dict
+                or not set(record['counters']) <= set(du)
+                or type(record.get('sampled_users', [])) is not list
+                or any(type(uid) is not str or uid not in du for uid in record.get('sampled_users', []))):
+            raise ValueError('destination cursors require review')
+    gaps = dmeter.get('gaps', [])
+    if type(gaps) is not list:
+        raise ValueError('invalid meter gaps')
+    # Destination admin and host settings remain exactly as parsed. Preserve
+    # historical recorded usage rather than transplant source raw cursors.
+    dp['users'].update(customers)
+    totals = dmeter.setdefault('totals', {})
+    offsets = dmeter.setdefault('adjustments', {})
+    st, sa = smeter.get('totals', {}), smeter.get('adjustments', {})
+    for uid, user in customers.items():
+        if uid in st:
+            totals[uid] = st[uid]
+        offsets[uid] = sa.get(uid, 0) if uid in st or uid in sa else user.get('used_bytes', 0)
+    dmeter['gaps'] = (gaps + [{'source': 'hysteria', 'at': int(time.time()),
+                              'reason': 'cross_host_migration_unsampled_tail_unknown'}])[-100:]
+    dp['usage_meter'] = dmeter
+    raw = json.dumps(dp, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                     separators=(',', ':')).encode('utf-8')
+    if len(raw) > MAX_FILE:
+        raise ValueError('migration candidate too large')
+    df['portal.json'] = (raw, df['portal.json'][1])
+    if sum(len(data) for data, _ in df.values()) > MAX_SNAPSHOT:
+        raise ValueError('migration candidate too large')
+    manifest = json.dumps(_snapshot_meta(df, dm['release']), sort_keys=True,
+                          separators=(',', ':')).encode('ascii')
+    target = Path(tempfile.mkdtemp(prefix='node-migration-', dir=parent))
+    try:
+        for name, (data, _) in sorted(df.items()):
+            path = target / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _replace(path, data, 0o600)
+        _replace(target / SNAPSHOT_MANIFEST, manifest, 0o600)
+        for directory in {str(Path(name).parent) for name in df} - {'.'}:
+            _sync(target / directory)
+        _sync(target)
+        _sync(parent)
+        verify_data_snapshot(target, _digest(manifest))
+    except BaseException:
+        shutil.rmtree(target)
+        raise
+    return {'directory': str(target), 'manifest_sha256': _digest(manifest),
+            'source_manifest_sha256': source_sha256, 'destination_manifest_sha256': destination_sha256,
+            'customer_count': len(customers), 'recorded_used_bytes': sum(u.get('used_bytes', 0) for u in customers.values()),
+            'live_data_modified': False, 'source_shutdown_verified': False,
+            'source_final_usage_verified': False, 'activation_supported': False,
+            'scope': 'offline_customer_migration_candidate'}
+
+
 # OpenSSL CMS AuthEnvelopedData: AES-256-GCM with an RSA-OAEP SHA-256
 # recipient. No passphrases, keys or plaintext are passed as argv/environment.
 # The separately retained ciphertext and manifest digests bind the expected
@@ -1394,6 +1560,9 @@ def main(argv=None):
         command.add_argument('--snapshot', required=True)
         command.add_argument('--manifest-sha256', required=True)
     restore.add_argument('--parent', required=True)
+    migration = commands.add_parser('prepare-customer-migration')
+    for name in ('source', 'source-sha256', 'destination', 'destination-sha256', 'parent'):
+        migration.add_argument('--' + name, required=True)
     encrypt = commands.add_parser('encrypt-data')
     decrypt = commands.add_parser('decrypt-data')
     for command in (encrypt, decrypt):
@@ -1420,6 +1589,12 @@ def main(argv=None):
         node = Path('/etc/hysteria')
         # Offline backup verification/recovery works on a clean Linux host,
         # independently of the installed node and its release signing key.
+        if args.command == 'prepare-customer-migration':
+            _snapshot_destination(args.parent, node)
+            result = prepare_customer_migration(args.source, args.source_sha256,
+                args.destination, args.destination_sha256, args.parent)
+            print(json.dumps(result, sort_keys=True))
+            return 0
         if args.command in ('verify-data', 'stage-data', 'encrypt-data', 'decrypt-data'):
             if args.command != 'verify-data':
                 _snapshot_destination(args.parent, node)
