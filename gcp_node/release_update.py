@@ -614,6 +614,53 @@ class SystemdMaintenance:
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             return False
 
+    def _migrate_startup_guards(self, files):
+        """Remove obsolete owned guards only while persistent maintenance holds.
+
+        An older signed runtime cannot enforce the new startup guard. Never
+        remove that protection for an enabled, malformed or ambiguous policy.
+        Leave all counters, config, and other drop-ins untouched. A partial
+        removal is safe while maintenance remains active; enter can reload
+        and retry after an interruption.
+        """
+        units = self._owned_units(require_gate=True)
+        gates = [self._gate_path(unit).parent / GCP_START_DROPIN
+                 for unit in units if unit != PORTAL_UNIT]
+        gates = [path for path in gates if os.path.lexists(path)]
+        if not gates:
+            return []
+        config = self.root / 'gcp-node-manager.json'
+        ledger = self.root / 'gcp-node-manager-state' / 'ledger.json'
+        try:
+            syntax = ast.parse(files['gcp_node/runtime.py'])
+        except (KeyError, SyntaxError, ValueError):
+            syntax = None
+        supports_guard = syntax is not None and any(
+            isinstance(node, ast.FunctionDef) and node.name == 'enforce_startup_guard'
+            for node in syntax.body)
+        # A missing configuration cannot be treated as disabled if accounting
+        # state survives; that would conceal a damaged or removed policy.
+        if not os.path.lexists(config) and os.path.lexists(ledger):
+            raise RuntimeError('GCP ledger without configuration; maintenance retained')
+        if supports_guard and os.path.lexists(config):
+            from .runtime import load_config
+            load_config(config)
+            return []
+        reason = proxy_release_policy(self.root)
+        if reason is not None:
+            raise RuntimeError('obsolete startup guard cannot be removed: ' + reason)
+        if not self.quiesced():
+            raise RuntimeError('guard migration requires quiescent maintenance')
+        for path in gates:
+            if _read(path, 4096) != (GCP_START_DATA, 0o644):
+                raise ValueError('foreign GCP startup guard')
+            path.unlink()
+            _sync(path.parent)
+        _must_run(self.run, 'daemon-reload')
+        if not self.quiesced():
+            raise RuntimeError('maintenance no longer quiescent after guard migration')
+        return sorted(path.parent.name.removesuffix('.d') for path in gates)
+
     def leave(self, package, *, version, validate=offline_validate):
         """Verify selected code before clearing the maintenance marker.
 
@@ -630,6 +677,7 @@ class SystemdMaintenance:
             self.updater._snapshot(files)
             if validate(self.root) is not True or not self.quiesced():
                 raise RuntimeError('offline validation failed; maintenance retained')
+            migrated_guards = self._migrate_startup_guards(files)
             marker = self._marker()
             hold = {'schema': 1, 'release': identifier, 'units': marker['units'], 'active': marker['active']}
             path = self.root / PROXY_HOLD
@@ -642,7 +690,8 @@ class SystemdMaintenance:
             (self.root / MAINTENANCE).unlink()
             _sync(self.root)
         return {'verified_release': identifier, 'previously_active': marker['active'],
-                'services_started': [], 'proxies_held': True}
+                'services_started': [], 'proxies_held': True,
+                'obsolete_startup_guards_removed': migrated_guards}
 
     def _hold(self):
         raw, mode = _read(self.root / PROXY_HOLD, 4096)

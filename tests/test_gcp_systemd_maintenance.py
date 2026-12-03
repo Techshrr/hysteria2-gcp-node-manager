@@ -249,6 +249,55 @@ class SystemdMaintenanceTests(unittest.TestCase):
                 self.assertEqual(gate.read_bytes(), GCP_START_DATA)
         self.assertEqual([c[1] for c in self.commands if c[0] == 'start'], [PORTAL_UNIT])
 
+    def _install_fixture_startup_guards(self):
+        self.maintenance.enter()
+        for unit in self.states:
+            if unit == PORTAL_UNIT:
+                continue
+            path = self.systemd / (unit + '.d') / GCP_START_DROPIN
+            path.write_bytes(GCP_START_DATA)
+            path.chmod(0o644)
+        self.assertTrue(self.maintenance.quiesced())
+
+    def test_legacy_release_removes_only_owned_obsolete_guards_while_held(self):
+        self._install_fixture_startup_guards()
+        self.config.write_text(json.dumps({'port': 12345, 'traffic_suspend': {'suspended': False},
+                                           'node_traffic_quota': {'enabled': False}}))
+        from gcp_node.runtime import save_config
+        from test_gcp_runtime import make_config
+        save_config(self.ledger, make_config(enabled=False))
+        before = self.ledger.read_bytes()
+        result = self.maintenance.leave(self.old, version=VERSION, validate=lambda _: True)
+        self.assertEqual(result['obsolete_startup_guards_removed'],
+                         ['hy2-tuic.service', 'hysteria-server.service'])
+        self.assertEqual(self.ledger.read_bytes(), before)
+        self.assertTrue((self.node / PROXY_HOLD).exists())
+        self.assertFalse(any(c[0] == 'start' for c in self.commands))
+        for unit in self.states:
+            self.assertFalse((self.systemd / (unit + '.d') / GCP_START_DROPIN).exists())
+            self.assertTrue((self.systemd / (unit + '.d') / DROPIN).exists())
+
+    def test_legacy_release_refuses_enabled_or_missing_config_with_ledger(self):
+        from gcp_node.runtime import save_config, initialize_state
+        from test_gcp_runtime import make_config, sample
+        self._install_fixture_startup_guards()
+        self.config.write_text(json.dumps({'port': 12345, 'traffic_suspend': {'suspended': False},
+                                           'node_traffic_quota': {'enabled': False}}))
+        config = make_config(enabled=True)
+        save_config(self.ledger, config)
+        state_dir = self.node / 'gcp-node-manager-state'
+        initialize_state(config, state_dir, sample_reader=lambda _: sample(100))
+        before = (state_dir / 'ledger.json').read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'gcp_quota_enabled'):
+            self.maintenance.leave(self.old, version=VERSION, validate=lambda _: True)
+        self.ledger.unlink()
+        with self.assertRaisesRegex(RuntimeError, 'ledger without configuration'):
+            self.maintenance.leave(self.old, version=VERSION, validate=lambda _: True)
+        self.assertEqual((state_dir / 'ledger.json').read_bytes(), before)
+        self.assertTrue((self.node / MAINTENANCE).exists())
+        self.assertFalse((self.node / PROXY_HOLD).exists())
+        self.assertTrue((self.systemd / 'hysteria-server.service.d' / GCP_START_DROPIN).exists())
+
     def test_legacy_proxy_gate_is_upgraded(self):
         path = self.systemd / 'hysteria-server.service.d' / DROPIN
         path.parent.mkdir()

@@ -192,6 +192,16 @@ class GcpRuntimeTests(unittest.TestCase):
                               sample_reader=lambda _: current, clock=lambda: now)
         self.assertEqual(read_status(self.config_path, self.state_dir)['used_bytes'], 0)
 
+    def test_startup_check_refuses_stale_durable_collector_even_with_fresh_counters(self):
+        config = make_config(limit=100)
+        save_config(self.config_path, config)
+        initialize_state(config, self.state_dir, sample_reader=lambda _: sample(100))
+        before = (self.state_dir / 'ledger.json').read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'durable collector sample is stale'):
+            startup_check(self.config_path, self.state_dir,
+                          sample_reader=lambda _: sample(101, 1031), clock=lambda: 1031)
+        self.assertEqual((self.state_dir / 'ledger.json').read_bytes(), before)
+
     def test_startup_check_disabled_is_explicit_and_missing_state_refused(self):
         save_config(self.config_path, make_config(enabled=False))
         self.assertFalse(startup_check(self.config_path, self.state_dir)['enabled'])

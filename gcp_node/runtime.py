@@ -255,6 +255,10 @@ def startup_check(config_path, state_directory, *, sample_reader=read_sample, cl
     store = StateStore(state_directory)
     with store.locked():
         prior = store.load()
+        # A stale durable sample cannot establish that the portal's collector
+        # is keeping up. The maintenance release path polls before this check.
+        if not 0 <= now - prior.sample.timestamp <= 30:
+            raise RuntimeError('GCP durable collector sample is stale or invalid')
         if [row[0] for row in prior.sample.interfaces] != config['interfaces']:
             raise RuntimeError('GCP configured interfaces differ from ledger')
         current = sample_reader(config['interfaces'])
