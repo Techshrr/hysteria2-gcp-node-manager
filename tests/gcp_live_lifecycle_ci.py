@@ -91,11 +91,11 @@ def credential_state(root):
     }
 
 
-def test_real_connection(root, work, label):
+def test_real_connection(root, work, label, *, user_id='admin_master'):
     portal = read_json(root, 'portal.json')
     meta = read_json(root, 'client_meta.json')
     meter = read_json(root, 'usage-meter-config.json')['hysteria']
-    password = portal['users']['admin_master']['password']
+    password = portal['users'][user_id]['password']
     auth = {'auth': password, 'addr': '127.0.0.1:12345', 'tx': 0}
     require(json_request(portal['port'], '/auth', body=auth).get('ok') is True,
             'valid portal authentication rejected')
@@ -124,7 +124,7 @@ def test_real_connection(root, work, label):
                 if proc.poll() is not None:
                     raise RuntimeError('real Hysteria client exited early')
                 count = json_request(19996, '/online', headers={'Authorization': meter['secret']})
-                return type(count.get('admin_master')) is int and count['admin_master'] > 0
+                return type(count.get(user_id)) is int and count[user_id] > 0
             wait_for(online, 'actual QUIC authenticated client online')
             # The destination is a synthetic listener on this test host only.
             # The server ACL must deny a client's request to reach it.
@@ -241,6 +241,119 @@ def exercise_data_recovery(maintenance, selected, version, root, work, original)
     print('PASS real encrypted backup, configuration restore, recovery and commit', flush=True)
 
 
+def exercise_customer_migration(maintenance, selected, version, root, work, original):
+    """Real destination transaction with an offline synthetic source snapshot.
+
+    There is no running source, remote shutdown proof or final source meter.
+    All fixture credentials are generated privately on the disposable runner.
+    """
+    from gcp_node.release_update import (
+        create_data_snapshot, verify_data_snapshot, prepare_customer_migration,
+        apply_customer_migration, _snapshot_collect, _snapshot_meta, _replace,
+        SNAPSHOT_MANIFEST, JOURNAL, MAINTENANCE, PROXY_HOLD,
+    )
+    print('RUN restricted customer migration into real destination', flush=True)
+    maintenance.enter()
+    require(maintenance.quiesced(), 'migration destination not quiesced')
+    parent = work / 'migration'
+    parent.mkdir(mode=0o700)
+    destination = create_data_snapshot(maintenance, selected, version=version, parent=parent)
+    destination_meta = verify_data_snapshot(destination['directory'], destination['manifest_sha256'])
+    target_data = read_json(root, 'portal.json')
+    require(set(target_data['users']) == {'admin_master'}, 'destination fixture not empty')
+    before_bytes = (root / 'portal.json').read_bytes()
+    now = int(time.time())
+    def customer(used, limit):
+        return dict(password=secrets.token_hex(24), used_bytes=used, limit_bytes=limit,
+                    ip_limit=0, expires_at=now + 86400, status='active', created_at=now,
+                    note='isolated migration fixture', view_nonce=secrets.token_hex(8))
+    users = {'ci_migrated': customer(80, 1024 * 1024 * 1024),
+             'ci_exhausted': customer(100, 100)}
+    source_data = json.loads(before_bytes)
+    source_data['token'] = secrets.token_hex(32)
+    source_data['auth_hash'] = secrets.token_hex(32)
+    source_data['api_key'] = secrets.token_hex(24)
+    source_data['users']['admin_master']['password'] = secrets.token_hex(24)
+    source_data['users'].update(users)
+    source_data['usage_meter'] = {
+        'totals': {'ci_migrated': {'hysteria': 100}, 'ci_exhausted': {'hysteria': 100}},
+        'adjustments': {'ci_migrated': -20, 'ci_exhausted': 0}, 'sources': {},
+    }
+    files = _snapshot_collect(root)
+    files['portal.json'] = (json.dumps(source_data).encode('utf-8'), files['portal.json'][1])
+    source = parent / 'synthetic-source'
+    source.mkdir(mode=0o700)
+    for name, (payload, _) in files.items():
+        path = source / name
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _replace(path, payload, 0o600)
+    manifest = json.dumps(_snapshot_meta(files, destination_meta['release']),
+                          sort_keys=True, separators=(',', ':')).encode('ascii')
+    _replace(source / SNAPSHOT_MANIFEST, manifest, 0o600)
+    source_digest = hashlib.sha256(manifest).hexdigest()
+    verify_data_snapshot(source, source_digest)
+    candidate = prepare_customer_migration(source, source_digest, destination['directory'],
+                                           destination['manifest_sha256'], parent)
+    require(candidate['customer_count'] == 2 and candidate['recorded_used_bytes'] == 180,
+            'migration plan lost recorded usage')
+    require(candidate['source_shutdown_verified'] is False and
+            candidate['source_final_usage_verified'] is False, 'source fixture overclaimed evidence')
+    args = dict(version=version, source=source, source_sha256=source_digest,
+                destination=destination['directory'], destination_sha256=destination['manifest_sha256'],
+                candidate=candidate['directory'], candidate_sha256=candidate['manifest_sha256'],
+                migration_at=candidate['migration_at'])
+    try:
+        apply_customer_migration(maintenance, selected, **args)
+    except PermissionError:
+        pass
+    else:
+        raise RuntimeError('migration accepted without source isolation acknowledgement')
+    require((root / 'portal.json').read_bytes() == before_bytes, 'rejected migration wrote live data')
+    result = apply_customer_migration(maintenance, selected, source_isolated=True, **args)
+    require(result['migration_state'] == 'review_pending' and (root / JOURNAL).exists(),
+            'migration journal missing')
+    try:
+        maintenance.leave(selected, version=version)
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError('uncommitted migration permitted service resumption')
+    apply_customer_migration(maintenance, selected, recover=True, **args)
+    require((root / 'portal.json').read_bytes() == before_bytes and not (root / JOURNAL).exists(),
+            'migration rollback did not restore destination exactly')
+    apply_customer_migration(maintenance, selected, source_isolated=True, **args)
+    migrated = read_json(root, 'portal.json')
+    require(all(migrated['users'][uid] == user for uid, user in users.items()),
+            'customer records changed in migration')
+    require(migrated['usage_meter']['totals']['ci_migrated']['hysteria'] == 100 and
+            migrated['usage_meter']['adjustments']['ci_migrated'] == -20,
+            'historical usage components changed')
+    require(credential_state(root) == original, 'destination identity changed')
+    result = apply_customer_migration(maintenance, selected, commit=True, source_isolated=True,
+                                      target_reviewed=True, **args)
+    require(result['migration_state'] == 'committed_held' and maintenance.quiesced(),
+            'migration commit did not retain maintenance')
+    maintenance.leave(selected, version=version)
+    maintenance.resume_portal(selected, version=version)
+    released = maintenance.release_proxies(selected, version=version)
+    require(released['previously_active_proxies'] == ['hysteria-server.service'],
+            'unexpected migration resumption scope')
+    cmd('/usr/bin/systemctl', 'start', 'hysteria-server.service')
+    require(not any(os.path.lexists(root / n) for n in (MAINTENANCE, JOURNAL, PROXY_HOLD)),
+            'migration left unfinished operation')
+    test_real_connection(root, work, 'migrated customer', user_id='ci_migrated')
+    denied = json_request(target_data['port'], '/auth',
+                          body={'auth': users['ci_exhausted']['password'],
+                                'addr': '127.0.0.1:12346', 'tx': 0})
+    require(denied.get('ok') is False, 'migrated exhausted account accepted')
+    persisted = read_json(root, 'portal.json')
+    require(persisted['users']['ci_migrated']['used_bytes'] >= 80 and
+            persisted['users']['ci_exhausted']['used_bytes'] >= 100,
+            'migrated historical usage reset on service restart')
+    require(credential_state(root) == original, 'migration changed destination credentials')
+    print('PASS real destination migration, rollback, customer authentication and quota denial', flush=True)
+
+
 def package(path):
     return tuple((Path(path) / name).read_bytes()
                  for name in ('manifest.json', 'bundle.zip', 'manifest.sig'))
@@ -339,6 +452,8 @@ def main():
                 if label == 'upgrade':
                     phase = 'encrypted backup and configuration recovery'
                     exercise_data_recovery(maintenance, candidate, version, root, work, before)
+                    phase = 'restricted customer migration'
+                    exercise_customer_migration(maintenance, candidate, version, root, work, before)
             print('PASS real signed installation, upgrade and rollback lifecycle', flush=True)
     except Exception as error:
         print('FAIL phase=' + phase + ' class=' + type(error).__name__, file=sys.stderr, flush=True)
