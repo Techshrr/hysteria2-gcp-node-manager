@@ -158,6 +158,89 @@ def test_real_connection(root, work, label):
     print('PASS ' + label + ': real QUIC authentication, negative auth, loopback ACL rejection', flush=True)
 
 
+def exercise_data_recovery(maintenance, selected, version, root, work, original):
+    """Exercise encrypted backup and real configuration recovery on this runner.
+
+    The damaged configuration is a disposable fixture, never started. The
+    candidate is the exact earlier working configuration from encrypted backup.
+    """
+    from gcp_node.release_update import (
+        create_data_snapshot, verify_data_snapshot, encrypt_data_snapshot,
+        decrypt_data_snapshot, restore_configuration, MAINTENANCE, JOURNAL,
+        PROXY_HOLD, _replace, _read,
+    )
+    print('RUN real encrypted backup and configuration recovery', flush=True)
+    maintenance.enter()
+    require(maintenance.quiesced(), 'backup requires stopped services')
+    backup_dir = work / 'recovery'
+    backup_dir.mkdir(mode=0o700)
+    snapshot = create_data_snapshot(maintenance, selected, version=version, parent=backup_dir)
+    cert = work / 'backup-recipient.pem'
+    key = work / 'backup-recipient-key.pem'
+    cmd('/usr/bin/openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+        '-subj', '/CN=isolated-lifecycle-recipient', '-days', '1',
+        '-keyout', str(key), '-out', str(cert))
+    key.chmod(0o600)
+    pin = hashlib.sha256(cert.read_bytes()).hexdigest()
+    digest = snapshot['manifest_sha256']
+    encrypted = encrypt_data_snapshot(snapshot['directory'], digest, certificate=cert,
+                                      certificate_sha256=pin, parent=backup_dir)
+    recovered = decrypt_data_snapshot(encrypted['file'], encrypted['ciphertext_sha256'], digest,
+                                      certificate=cert, certificate_sha256=pin,
+                                      private_key=key, parent=backup_dir)
+    recovered_dir = Path(recovered['directory'])
+    meta = verify_data_snapshot(recovered_dir, digest)
+    for name, record in meta['files'].items():
+        data, mode = _read(recovered_dir / name)
+        require(mode == 0o600 and (data, record['mode']) == _read(root / name),
+                'encrypted backup did not preserve live snapshot bytes or original mode')
+    require(recovered['live_data_modified'] is False, 'decrypt modified live node')
+    print('PASS real partial snapshot encryption and byte-exact recovery staging', flush=True)
+
+    config = root / 'config.yaml'
+    good, mode = _read(config)
+    require(hashlib.sha256(good).digest() == original['config_digest'], 'baseline configuration changed')
+    damaged = good + b'\n[ deliberately-invalid-ci-fixture\n'
+    _replace(config, damaged, mode)
+    before = create_data_snapshot(maintenance, selected, version=version, parent=backup_dir)
+    args = dict(version=version, before=before['directory'],
+                before_sha256=before['manifest_sha256'], candidate=recovered_dir,
+                candidate_sha256=digest)
+    result = restore_configuration(maintenance, selected, **args)
+    require(result['changed_files'] == ['config.yaml'] and result['review_pending'],
+            'unexpected recovery transaction scope')
+    require(_read(config) == (good, mode) and (root / JOURNAL).exists(),
+            'configuration restore or persistent journal missing')
+    try:
+        maintenance.leave(selected, version=version)
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError('unfinished configuration restore permitted maintenance exit')
+    require(maintenance.quiesced(), 'unfinished restore lost maintenance gate')
+    restore_configuration(maintenance, selected, recover=True, **args)
+    require(_read(config) == (damaged, mode) and not (root / JOURNAL).exists(),
+            'configuration recovery did not restore exact before image')
+    restore_configuration(maintenance, selected, **args)
+    # Independent review in this fixture is exact equality to the known
+    # previously running configuration plus all protected snapshot data.
+    require(credential_state(root) == original, 'restored credentials/configuration differ')
+    restore_configuration(maintenance, selected, commit=True, reviewed=True, **args)
+    require(not (root / JOURNAL).exists() and maintenance.quiesced(),
+            'committed configuration restore lost maintenance')
+    maintenance.leave(selected, version=version)
+    maintenance.resume_portal(selected, version=version)
+    released = maintenance.release_proxies(selected, version=version)
+    require(released['previously_active_proxies'] == ['hysteria-server.service'],
+            'unexpected recovery resumption scope')
+    cmd('/usr/bin/systemctl', 'start', 'hysteria-server.service')
+    require(not any(os.path.lexists(root / n) for n in (MAINTENANCE, JOURNAL, PROXY_HOLD)),
+            'unfinished configuration recovery')
+    require(credential_state(root) == original, 'configuration recovery changed credentials')
+    test_real_connection(root, work, 'configuration recovery')
+    print('PASS real encrypted backup, configuration restore, recovery and commit', flush=True)
+
+
 def package(path):
     return tuple((Path(path) / name).read_bytes()
                  for name in ('manifest.json', 'bundle.zip', 'manifest.sig'))
@@ -253,6 +336,9 @@ def main():
                         'unexpected unfinished operation')
                 require(credential_state(root) == before, 'host config or credentials changed')
                 test_real_connection(root, work, label)
+                if label == 'upgrade':
+                    phase = 'encrypted backup and configuration recovery'
+                    exercise_data_recovery(maintenance, candidate, version, root, work, before)
             print('PASS real signed installation, upgrade and rollback lifecycle', flush=True)
     except Exception as error:
         print('FAIL phase=' + phase + ' class=' + type(error).__name__, file=sys.stderr, flush=True)
