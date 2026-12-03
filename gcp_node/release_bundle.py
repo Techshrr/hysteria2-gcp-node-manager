@@ -25,7 +25,7 @@ REQUIRED = frozenset({
     'gcp_node/__init__.py', 'gcp_node/accounting.py', 'gcp_node/runtime.py', 'gcp_node/release.py',
     'gcp_node/sampling.py', 'gcp_node/state_store.py', 'gcp_node/release_bundle.py',
     'gcp_node/discovery.py', 'gcp_node/compute_api.py', 'gcp_node/reconcile.py', 'gcp_node/signature.py',
-    'gcp_node/release_build.py', 'gcp_node/release_stage.py', 'gcp_node/release_install.py', 'gcp_node/release_catalog.py',
+    'gcp_node/release_build.py', 'gcp_node/release_stage.py', 'gcp_node/release_install.py', 'gcp_node/release_catalog.py', 'gcp_node/release_update.py',
     'usage-meter-config.json.example',
 })
 _SHA256 = re.compile(r'[0-9a-f]{64}\Z')
@@ -56,7 +56,7 @@ def _matches(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
-def verify_bundle(manifest, archive, trusted_manifest_sha256, *, expected_version):
+def verify_bundle(manifest, archive, trusted_manifest_sha256, *, expected_version, required_files=REQUIRED):
     """Return verified file bytes; never write or execute them.
 
     Reject partial bundles, wrong release identity, unsafe zip members and
@@ -78,7 +78,7 @@ def verify_bundle(manifest, archive, trusted_manifest_sha256, *, expected_versio
     if not _matches(_SHA1, obj['commit']) or not _matches(_SHA256, obj['archive_sha256']) or _digest(archive) != obj['archive_sha256']:
         raise ValueError('invalid commit or archive digest')
     files = obj['files']
-    if type(files) is not dict or not REQUIRED.issubset(files) or len(files) > 256:
+    if type(files) is not dict or not required_files.issubset(files) or len(files) > 256:
         raise ValueError('incomplete or oversized bundle manifest')
     total = 0
     for path, meta in files.items():

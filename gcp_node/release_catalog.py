@@ -126,9 +126,19 @@ class ReleaseCatalog:
                 pass
 
     def _verify(self, manifest, archive, signature, version):
+        # Existing authenticated catalog packages remain readable when the
+        # fixed development payload gains the portal-update module.
+        previous = REQUIRED - {'gcp_node/release_update.py'}
+        required = REQUIRED
+        if type(manifest) is bytes and 0 < len(manifest) <= MAX_MANIFEST:
+            obj = json.loads(manifest, object_pairs_hook=_unique_object)
+            if (type(obj) is dict and type(obj.get('files')) is dict
+                    and set(obj['files']) == previous):
+                required = previous
         files = verify_signed_bundle(manifest, archive, signature, self.public_key,
-                                     self.key_sha256, expected_version=version)
-        if set(files) != REQUIRED:
+                                     self.key_sha256, expected_version=version,
+                                     required_files=required)
+        if set(files) != required:
             raise ValueError('unexpected release payload')
 
     def _package(self, identifier):

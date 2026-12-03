@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from .release_bundle import MAX_MANIFEST, verify_bundle
+from .release_bundle import MAX_MANIFEST, REQUIRED, verify_bundle
 
 _OPENSSL = '/usr/bin/openssl'
 # RFC 8410 SubjectPublicKeyInfo, Ed25519 OID, 32-byte public key.
@@ -42,6 +42,6 @@ def verify_manifest_signature(manifest, signature, public_key_der, trusted_key_s
             raise ValueError('release signature verification failed')
 
 
-def verify_signed_bundle(manifest, archive, signature, public_key_der, trusted_key_sha256, *, expected_version):
+def verify_signed_bundle(manifest, archive, signature, public_key_der, trusted_key_sha256, *, expected_version, required_files=REQUIRED):
     verify_manifest_signature(manifest, signature, public_key_der, trusted_key_sha256)
-    return verify_bundle(manifest, archive, hashlib.sha256(manifest).hexdigest(), expected_version=expected_version)
+    return verify_bundle(manifest, archive, hashlib.sha256(manifest).hexdigest(), expected_version=expected_version, required_files=required_files)
