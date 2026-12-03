@@ -11342,8 +11342,16 @@ def serve(path):
         try:
             save_data()
         except AtomicWriteDurabilityError:
+            if suspend and 'gcp_quota' in _next_reasons:
+                _suspend_call_ctx['gcp_save_pending'] = True
             raise
         except OSError:
+            if suspend and 'gcp_quota' in _next_reasons:
+                # A failed state write must never restart services stopped for
+                # an unsafe GCP accounting condition. Keep the in-memory stop
+                # record (including the original active units) and retry it.
+                _suspend_call_ctx['gcp_save_pending'] = True
+                raise
             with data_lock:
                 if previous_suspend_exists:
                     data['traffic_suspend'] = previous_suspend
@@ -11367,6 +11375,8 @@ def serve(path):
                 except Exception:
                     pass
             raise
+        if _reason == 'gcp_quota' or 'gcp_quota' in _next_reasons:
+            _suspend_call_ctx.pop('gcp_save_pending', None)
         return new_state, results
 
     _gcp_identity_cache = {'at': 0.0, 'value': None}
@@ -11407,7 +11417,7 @@ def serve(path):
             set_traffic_suspension(False, reason='gcp_quota')
         elif tripped and active:
             revived = [unit for unit in TRAFFIC_SUSPEND_UNITS if _unit_active(unit)]
-            if revived:
+            if revived or _suspend_call_ctx.get('gcp_save_pending', False):
                 set_traffic_suspension(True, reason='gcp_quota')
 
     # 计量每 5 秒对每个来源采样一次。若每次都整份落盘（portal.json 含整页 HTML，

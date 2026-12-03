@@ -354,6 +354,40 @@ def exercise_customer_migration(maintenance, selected, version, root, work, orig
     print('PASS real destination migration, rollback, customer authentication and quota denial', flush=True)
 
 
+def exercise_orphaned_gcp_state(root):
+    """Real portal/systemd fail-closed check, without a metadata or billing call."""
+    from gcp_node.release_update import http_health
+    config = root / 'gcp-node-manager.json'
+    state = root / 'gcp-node-manager-state'
+    require(not os.path.lexists(config) and not os.path.lexists(state),
+            'unexpected GCP fixture state')
+    require(subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet',
+                           'hysteria-server.service'], capture_output=True).returncode == 0,
+            'core must be active before GCP fault injection')
+    state.mkdir(mode=0o700)
+    # An orphaned directory alone must be treated as uncertain evidence.
+    # Never manufacture a verified GCP identity on a non-GCP runner.
+    def tripped():
+        portal = read_json(root, 'portal.json')
+        suspension = portal.get('traffic_suspend', {})
+        status = cmd('/usr/bin/systemctl', 'show', '--property=ActiveState',
+                     '--property=Job', 'hysteria-server.service').decode('utf-8')
+        fields = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
+        stopped = fields.get('ActiveState') in ('inactive', 'failed') and fields.get('Job') in ('', '0')
+        return (suspension.get('suspended') is True and
+                'gcp_quota' in suspension.get('reasons', []) and stopped)
+    wait_for(tripped, 'orphaned GCP state stops real service', timeout=45)
+    require(http_health(read_json(root, 'portal.json')['port']), 'GCP fault stopped portal')
+    require(not os.path.lexists(config), 'GCP fault silently recreated configuration')
+    # A service-only restart is not a full VM reboot. The portal must retain
+    # the persisted stop reason and continue enforcing it after restart.
+    cmd('/usr/bin/systemctl', 'restart', 'hysteria-portal.service')
+    wait_for(lambda: http_health(read_json(root, 'portal.json')['port']),
+             'portal healthy after restart', timeout=45)
+    require(tripped(), 'portal restart lost GCP suspension')
+    print('PASS orphaned GCP state stops real core and survives portal restart', flush=True)
+
+
 def package(path):
     return tuple((Path(path) / name).read_bytes()
                  for name in ('manifest.json', 'bundle.zip', 'manifest.sig'))
@@ -455,6 +489,18 @@ def main():
                     phase = 'restricted customer migration'
                     exercise_customer_migration(maintenance, candidate, version, root, work, before)
             print('PASS real signed installation, upgrade and rollback lifecycle', flush=True)
+            # Reinstall the current signed code before injecting an intentionally
+            # unrecoverable test fault. Leave it stopped for runner disposal.
+            phase = 'signed upgrade for GCP fault acceptance'
+            maintenance.enter()
+            updater.apply(old, new, previous_version=version, candidate_version=version,
+                          quiesced=maintenance.quiesced, validate=offline_validate)
+            maintenance.leave(new, version=version)
+            maintenance.resume_portal(new, version=version)
+            maintenance.release_proxies(new, version=version)
+            cmd('/usr/bin/systemctl', 'start', 'hysteria-server.service')
+            phase = 'orphaned GCP state'
+            exercise_orphaned_gcp_state(root)
     except Exception as error:
         print('FAIL phase=' + phase + ' class=' + type(error).__name__, file=sys.stderr, flush=True)
         if isinstance(error, RuntimeError):

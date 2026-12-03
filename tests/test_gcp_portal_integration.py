@@ -128,6 +128,57 @@ class GcpPortalIntegrationTests(unittest.TestCase):
                 self.assertEqual(proxy_release_policy(root, allow_gcp_enabled=allow_gcp),
                                  'gcp_configuration_missing_with_retained_state')
 
+    def test_gcp_stop_does_not_restart_proxy_after_persistence_failure(self):
+        import copy
+        import threading
+        import time
+        tree = ast.parse(PORTAL.read_text(encoding='utf-8'))
+        names = {'suspend_state', 'suspend_reasons', 'set_traffic_suspension',
+                 '_set_traffic_suspension', '_gcp_apply_suspension'}
+        nodes = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in names]
+        self.assertEqual(len(nodes), len(names))
+        for error_type in (OSError, type('AtomicWriteDurabilityError', (OSError,), {})):
+            with self.subTest(error=error_type):
+                data = {}
+                context = {'reason': 'controller'}
+                units = {'hysteria-server': True}
+                calls, writes = [], []
+                def systemctl(args, **kwargs):
+                    calls.append(tuple(args))
+                    if args[1] in ('start', 'stop'):
+                        units[args[2]] = args[1] == 'start'
+                    return SimpleNamespace(returncode=0)
+                def save():
+                    writes.append(copy.deepcopy(data))
+                    if len(writes) == 1:
+                        raise error_type('fixture write failure')
+                ns = dict(data=data, data_lock=threading.RLock(),
+                          traffic_suspend_lock=threading.Lock(), _suspend_call_ctx=context,
+                          copy=copy, time=time, re=re,
+                          TRAFFIC_SUSPEND_REASONS=('controller', 'local_quota', 'gcp_quota'),
+                          TRAFFIC_SUSPEND_UNIT_RE=re.compile(r'^[A-Za-z0-9_.@:-]+$'),
+                          TRAFFIC_SUSPEND_UNITS=('hysteria-server',),
+                          _unit_active=lambda unit: units.get(unit, False),
+                          subprocess=SimpleNamespace(run=systemctl, SubprocessError=RuntimeError),
+                          AtomicWriteDurabilityError=(error_type if error_type is not OSError
+                                                      else type('DurabilityError', (OSError,), {})),
+                          ANYTLS_SERVICE='hy2-anytls', TUIC_SERVICE='hy2-tuic',
+                          save_data=save)
+                exec(compile(ast.Module(body=nodes, type_ignores=[]), str(PORTAL), 'exec'), ns)
+                with self.assertRaises(error_type):
+                    ns['_gcp_apply_suspension'](True)
+                self.assertFalse(units['hysteria-server'])
+                self.assertTrue(context['gcp_save_pending'])
+                self.assertEqual(data['traffic_suspend']['units'], ['hysteria-server'])
+                self.assertEqual(data['traffic_suspend']['reasons'], ['gcp_quota'])
+                ns['_gcp_apply_suspension'](True)
+                self.assertEqual(len(writes), 2)
+                self.assertNotIn('gcp_save_pending', context)
+                self.assertEqual(data['traffic_suspend']['units'], ['hysteria-server'])
+                self.assertFalse(any(c[1] == 'start' for c in calls))
+                ns['_gcp_apply_suspension'](True)
+                self.assertEqual(len(writes), 2)
+
     def test_gcp_ui_is_explicit_opt_in_and_discloses_scope(self):
         portal = PORTAL.read_text(encoding='utf-8')
         assets = ASSETS.read_text(encoding='utf-8')
