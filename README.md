@@ -29,7 +29,7 @@
 
 独立发布设计：固定提交构建 ZIP 和清单，使用离线签名密钥签署清单；节点从独立可信渠道获得验证器、公钥及其固定指纹，先验签，再逐文件验 SHA-256。只在完整验收后的正式发布流程中执行安装或升级。
 
-开发者可使用 `python3 -m gcp_node.release_stage --help` 查看已实现的本地签名包暂存接口。该接口只验证及暂存，不启动安装、不修改系统服务。另有 `python3 -m gcp_node.release_install --help` 实验性全新节点入口：默认仅暂存，显式 `--apply-fresh` 才交接给已验签的本地安装器，拒绝已有节点（包括已知核心二进制及 systemd 单元）并禁止门户/控制脚本缺失时回退网络源码。已安装 GCP 运行时的节点会拒绝旧版 Web / 终端六文件在线更新，防止跨版本混装；这是一项临时安全门禁，并非独立签名升级器已完成。官方核心更新路径保持独立。尚无真实主机安装验收、正式签名密钥或正式安装包，禁止生产使用。详见 [架构说明](docs/architecture/gcp-accounting-foundation.md)。
+开发者可使用 `python3 -m gcp_node.release_stage --help` 查看已实现的本地签名包暂存接口。该接口只验证及暂存，不启动安装、不修改系统服务。另有 `python3 -m gcp_node.release_install --help` 实验性全新节点入口：默认仅暂存，显式 `--apply-fresh` 才由独立监督器执行已验签的本地安装器并进行安装后检查，拒绝已有节点（包括已知核心二进制及 systemd 单元）并禁止门户/控制脚本缺失时回退网络源码。已安装 GCP 运行时的节点会拒绝旧版 Web / 终端六文件在线更新，防止跨版本混装；这是一项临时安全门禁，并非独立签名升级器已完成。官方核心更新路径保持独立。尚无真实主机安装验收、正式签名密钥或正式安装包，禁止生产使用。详见 [架构说明](docs/architecture/gcp-accounting-foundation.md)。
 
 另提供离线签名包版本目录 `python3 -m gcp_node.release_catalog --help`：支持显式版本选择、并发冲突拒绝与重新验签回退。此处的选择仅代表离线发布目录，**不等于运行节点已升级**，不会修改系统服务或业务数据。
 
@@ -210,3 +210,7 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 `encrypt-data` 使用独立核验的 RSA 接收方证书（建议至少 3072 位）及 OpenSSL CMS AuthEnvelopedData（AES-256-GCM、RSA-OAEP SHA-256）加密已有快照；`decrypt-data` 仅验证并恢复到新建 0700 目录。密钥须独立保存，未加密 PEM 私钥仅允许 0600 权限；不通过命令参数传递密钥内容。证书、密文及清单 SHA-256 必须经独立可信渠道保存，公钥加密本身不证明发送者身份。原始明文快照不会自动删除，解密后仍需保护明文；不是完整主机迁移，也不允许覆盖活动数据或重置配额。
 
 离线 `verify-data`、`stage-data`、`encrypt-data`、`decrypt-data` 无需已安装节点、root 或发布签名私钥，可在干净的 Linux 主机上由可信工具独立执行；仍必须使用私有目录及经独立核验的输入。节点维护/快照操作继续要求隔离主机确认与发布签名公钥。
+
+### 独立签名安装验收（实验性）
+
+`release_install --apply-fresh` 由独立监督器执行，安装前重新验证完整暂存源码、检查 systemd 管理器及已有服务冲突；安装后核验已安装门户/GCP 源码、关键数据权限、独立导入、两个自有服务及本机 `/api/health`。私有暂存目录保存 `.install-receipt.json`（0600、不记录凭据）；失败或中断保留现场，不声称完整主机回滚。健康检查通过不代表真实代理连接、所有协议或 GCP 计费已验收。仅限授权隔离主机。

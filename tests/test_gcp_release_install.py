@@ -4,7 +4,8 @@ import unittest
 from unittest.mock import patch
 import subprocess
 
-from gcp_node.release_install import check_fresh_host, installer_environment, handoff, main
+from gcp_node.release_install import (check_fresh_host, installer_environment, handoff, main,
+                                     supervised_install, RECEIPT, CORE_UNIT)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -74,20 +75,93 @@ class FreshInstallTests(unittest.TestCase):
             argv.extend(['--'+name, 'fixture'])
         with patch('gcp_node.release_install.read_regular', return_value=b'x'), \
              patch('gcp_node.release_install.stage_release', return_value=Path('/fixture/stage')), \
-             patch('gcp_node.release_install.handoff') as run, \
+             patch('gcp_node.release_install.supervised_install') as run, \
              patch('gcp_node.release_install.check_fresh_host'):
             self.assertEqual(main(argv), 0)
             run.assert_not_called()
             main(argv+['--apply-fresh'])
-            run.assert_called_once_with(Path('/fixture/stage'))
+            run.assert_called_once_with(Path('/fixture/stage'), (b'x', b'x', b'x'), b'x', 'fixture', version='fixture')
         with patch('gcp_node.release_install.read_regular', return_value=b'x'), \
              patch('gcp_node.release_install.stage_release', side_effect=ValueError('bad signature')), \
-             patch('gcp_node.release_install.handoff') as run, \
+             patch('gcp_node.release_install.supervised_install') as run, \
              patch('gcp_node.release_install.check_fresh_host'):
             with self.assertRaises(SystemExit) as error:
                 main(argv+['--apply-fresh'])
             self.assertEqual(error.exception.code, 1)
             run.assert_not_called()
+
+    def test_supervised_install_records_failures_and_success(self):
+        import json
+        from types import SimpleNamespace
+        checks = {'signed_source_verified': True, 'portal_http_healthy': True,
+                  'active_services': ['hysteria-portal.service', CORE_UNIT]}
+        for exit_code, postflight, expected in ((17, {}, 'failed_or_interrupted'),
+                (0, {}, 'failed_or_interrupted'), (0, checks, 'postflight_passed')):
+            with self.subTest(exit_code=exit_code, expected=expected), tempfile.TemporaryDirectory() as d:
+                stage = Path(d)
+                package = (b'{"commit":"fixture"}', b'archive', b'signature')
+                with patch('gcp_node.release_install._fresh_install_lock'), \
+                     patch('gcp_node.release_install.check_fresh_host'), \
+                     patch('gcp_node.release_install._systemd_preflight'), \
+                     patch('gcp_node.release_install._verify_stage', return_value={}):
+                    def execute(*args, **kwargs):
+                        self.assertEqual(json.loads((stage / RECEIPT).read_bytes())['state'],
+                                         'installation_started')
+                        return SimpleNamespace(returncode=exit_code)
+                    args = dict(version='fixture', execute=execute, postflight=lambda *a: postflight)
+                    if expected == 'postflight_passed':
+                        supervised_install(stage, package, b'key', 'pin', **args)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            supervised_install(stage, package, b'key', 'pin', **args)
+                    receipt = json.loads((stage / RECEIPT).read_bytes())
+                    self.assertEqual(receipt['state'], expected)
+                    self.assertEqual(receipt['installer_exit_code'], exit_code)
+                    self.assertEqual((stage / RECEIPT).stat().st_mode & 0o777, 0o600)
+                    if expected == 'postflight_passed':
+                        self.assertFalse(receipt['postflight']['protocol_connectivity_verified'])
+
+    def test_stage_reverification_detects_changed_or_extra_files(self):
+        import hashlib
+        from gcp_node.release_install import _verify_stage
+        from gcp_node.release_stage import stage_release
+        from test_gcp_release_bundle import VERSION
+        from test_gcp_release_update import PortalUpdateTests
+        fixture = PortalUpdateTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        public = (fixture.root / 'public.der').read_bytes()
+        pin = hashlib.sha256(public).hexdigest()
+        stage = stage_release(fixture.root, *fixture.new, public, pin, expected_version=VERSION)
+        self.assertEqual(_verify_stage(stage, fixture.new, public, pin, VERSION), fixture.new_files)
+        path = stage / 'install.sh'
+        path.write_bytes(b'tampered')
+        with self.assertRaisesRegex(ValueError, 'source mismatch'):
+            _verify_stage(stage, fixture.new, public, pin, VERSION)
+        path.write_bytes(fixture.new_files['install.sh'])
+        (stage / 'extra').write_bytes(b'unknown')
+        with self.assertRaisesRegex(ValueError, 'unexpected'):
+            _verify_stage(stage, fixture.new, public, pin, VERSION)
+
+    def test_fresh_install_lock_refuses_concurrent_run(self):
+        from gcp_node.release_install import _fresh_install_lock
+        with tempfile.TemporaryDirectory() as d:
+            lock = Path(d) / 'lock'
+            with _fresh_install_lock(lock):
+                with self.assertRaises(BlockingIOError):
+                    with _fresh_install_lock(lock):
+                        self.fail('concurrent lock acquired')
+            with _fresh_install_lock(lock):
+                self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+
+    def test_fresh_preflight_rejects_optional_protocol_runtime_dropin(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root/'etc').mkdir()
+            (root/'etc/os-release').write_text('ID=ubuntu\n')
+            (root/'run/systemd/system/hy2-tuic.service.d').mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, 'existing'):
+                check_fresh_host(root=root, uid=0)
 
     def test_missing_signed_bundle_files_do_not_fetch_network(self):
         source = (ROOT/'install.sh').read_text(encoding='utf-8')
