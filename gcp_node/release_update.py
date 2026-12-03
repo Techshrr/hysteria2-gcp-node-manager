@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -17,6 +18,7 @@ from pathlib import Path
 import stat
 import subprocess
 import tempfile
+import time
 
 from .release_bundle import REQUIRED, MAX_ARCHIVE, MAX_FILE, MAX_MANIFEST, _unique_object
 from .release_stage import read_regular
@@ -298,6 +300,8 @@ class PortalUpdate:
 # conditions apply before service start, including at boot. Unknown or foreign
 # services are refused rather than stopped or rewritten.
 MAINTENANCE = '.signed-portal-maintenance.json'
+PROXY_HOLD = '.signed-portal-proxy-hold.json'
+PORTAL_UNIT = 'hysteria-portal.service'
 DROPIN = '90-hy2-signed-maintenance.conf'
 UNITS = {
     'hysteria-portal.service': '/usr/bin/python3 /etc/hysteria/portal.py serve /etc/hysteria/portal.json',
@@ -316,6 +320,11 @@ DROPIN_DATA = (
     '[Service]\n'
     'ExecStartPre=/usr/bin/test ! -L /etc/hysteria/' + MAINTENANCE + '\n'
     'ExecStartPre=/usr/bin/test ! -L /etc/hysteria/' + JOURNAL + '\n'
+ ).encode('ascii')
+# A held proxy must fail start, not report a skipped condition as success.
+PROXY_DROPIN_DATA = DROPIN_DATA + (
+    'ExecStartPre=/usr/bin/test ! -e /etc/hysteria/' + PROXY_HOLD + '\n'
+    'ExecStartPre=/usr/bin/test ! -L /etc/hysteria/' + PROXY_HOLD + '\n'
 ).encode('ascii')
 _ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
 
@@ -354,6 +363,60 @@ def offline_validate(root):
                                 cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, timeout=45, check=False, env=_ENV)
     return result.returncode == 0
+
+
+def portal_port(root):
+    raw, _ = _read(root / 'portal.json')
+    obj = json.loads(raw, object_pairs_hook=_unique_object)
+    if type(obj) is not dict:
+        raise ValueError('invalid portal configuration')
+    port = obj.get('port')
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError('invalid portal health port')
+    return port
+
+
+def http_health(port):
+    """Bounded loopback HTTP probe, no redirects or proxy settings."""
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError('invalid portal health port')
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+    try:
+        connection.request('GET', '/api/health', headers={'Connection': 'close'})
+        response = connection.getresponse()
+        if response.status != 200:
+            return False
+        payload = response.read(1025)
+        if len(payload) > 1024:
+            return False
+        obj = json.loads(payload, object_pairs_hook=_unique_object)
+        return type(obj) is dict and set(obj) == {'ok'} and obj['ok'] is True
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def proxy_release_policy(root):
+    """Do not automatically clear any enabled or uncertain quota policy."""
+    raw, _ = _read(root / 'portal.json')
+    obj = json.loads(raw, object_pairs_hook=_unique_object)
+    if type(obj) is not dict:
+        raise ValueError('invalid portal configuration')
+    suspension = obj.get('traffic_suspend', {})
+    if type(suspension) is not dict or (suspension and
+            (set(suspension) != {'suspended'} or suspension['suspended'] is not False)):
+        return 'traffic_suspension_present_or_uncertain'
+    quota = obj.get('node_traffic_quota', {'enabled': False})
+    if (type(quota) is not dict or quota.get('enabled') is not False
+            or quota.get('tripped', False) is not False):
+        return 'local_quota_enabled_or_uncertain'
+    config = root / 'gcp-node-manager.json'
+    if os.path.lexists(config):
+        from .runtime import load_config
+        if load_config(config)['enabled'] is not False:
+            return 'gcp_quota_enabled'
+    return None
 
 
 class SystemdMaintenance:
@@ -398,6 +461,9 @@ class SystemdMaintenance:
     def _gate_path(self, unit):
         return self.units_root / (unit + '.d') / DROPIN
 
+    def _gate_data(self, unit):
+        return DROPIN_DATA if unit == PORTAL_UNIT else PROXY_DROPIN_DATA
+
     def _owned_units(self, *, require_gate=False):
         _directory(self.units_root)
         _directory(self.root, private=True)
@@ -411,7 +477,11 @@ class SystemdMaintenance:
             if os.path.lexists(gate.parent):
                 _directory(gate.parent)
             if os.path.lexists(gate):
-                if _read(gate, 4096) != (DROPIN_DATA, 0o644):
+                actual = _read(gate, 4096)
+                accepted = [(self._gate_data(unit), 0o644)]
+                if not require_gate:
+                    accepted.append((DROPIN_DATA, 0o644))
+                if actual not in accepted:
                     raise ValueError('foreign maintenance drop-in: ' + unit)
             if status['LoadState'] == 'not-found':
                 if (os.path.lexists(path) or status['FragmentPath']
@@ -486,16 +556,22 @@ class SystemdMaintenance:
                 if any(s['ActiveState'] not in ('active', 'inactive', 'failed') or s['Job']
                        for s in units.values()):
                     raise RuntimeError('service transition in progress')
-                marker = {'schema': 1, 'units': sorted(units),
-                          'active': sorted(u for u, s in units.items() if s['ActiveState'] == 'active')}
+                if os.path.lexists(self.root / PROXY_HOLD):
+                    held = self._hold()
+                    if set(held['units']) != set(units):
+                        raise RuntimeError('held service set changed')
+                    marker = {'schema': 1, 'units': held['units'], 'active': held['active']}
+                else:
+                    marker = {'schema': 1, 'units': sorted(units),
+                              'active': sorted(u for u, s in units.items() if s['ActiveState'] == 'active')}
             for unit in units:
                 gate = self._gate_path(unit)
                 if not os.path.lexists(gate.parent):
                     gate.parent.mkdir(mode=0o755)
                     _sync(self.units_root)
                 _directory(gate.parent)
-                if not os.path.lexists(gate):
-                    _replace(gate, DROPIN_DATA, 0o644)
+                if not os.path.lexists(gate) or _read(gate, 4096) != (self._gate_data(unit), 0o644):
+                    _replace(gate, self._gate_data(unit), 0o644)
             _must_run(self.run, 'daemon-reload')
             loaded = self._owned_units(require_gate=True)
             if set(loaded) != set(marker['units']):
@@ -539,9 +615,97 @@ class SystemdMaintenance:
             if validate(self.root) is not True or not self.quiesced():
                 raise RuntimeError('offline validation failed; maintenance retained')
             marker = self._marker()
+            hold = {'schema': 1, 'release': identifier, 'units': marker['units'], 'active': marker['active']}
+            path = self.root / PROXY_HOLD
+            if os.path.lexists(path):
+                existing = self._hold()
+                if existing['units'] != hold['units'] or existing['active'] != hold['active']:
+                    raise ValueError('existing hold differs from maintenance snapshot')
+            # Persist proxy hold before permitting portal startup.
+            _replace(path, json.dumps(hold, sort_keys=True).encode('ascii'), 0o600)
             (self.root / MAINTENANCE).unlink()
             _sync(self.root)
         return {'verified_release': identifier, 'previously_active': marker['active'],
+                'services_started': [], 'proxies_held': True}
+
+    def _hold(self):
+        raw, mode = _read(self.root / PROXY_HOLD, 4096)
+        obj = json.loads(raw, object_pairs_hook=_unique_object)
+        if (mode != 0o600 or type(obj) is not dict
+                or set(obj) != {'schema', 'release', 'units', 'active'}
+                or type(obj['schema']) is not int or obj['schema'] != 1
+                or type(obj['release']) is not str or not re.fullmatch(r'[0-9a-f]{64}', obj['release'])
+                or type(obj['units']) is not list or type(obj['active']) is not list
+                or any(type(unit) is not str or unit not in UNITS for unit in obj['units'] + obj['active'])
+                or obj['units'] != sorted(set(obj['units']))
+                or obj['active'] != sorted(set(obj['active']))
+                or not set(obj['active']) <= set(obj['units'])
+                or PORTAL_UNIT not in obj['units']):
+            raise ValueError('invalid proxy hold state')
+        return obj
+
+    def _verify_held(self, identifier, files):
+        if os.path.lexists(self.root / MAINTENANCE) or os.path.lexists(self.root / JOURNAL):
+            raise RuntimeError('unfinished maintenance or update')
+        hold = self._hold()
+        if hold['release'] != identifier:
+            raise ValueError('selected release differs from proxy hold')
+        units = self._owned_units(require_gate=True)
+        if set(units) != set(hold['units']):
+            raise RuntimeError('service set changed during resumption')
+        if any(not self._stopped(s) for name, s in units.items() if name != PORTAL_UNIT):
+            raise RuntimeError('a held proxy is unexpectedly running')
+        self.updater._snapshot(files)
+        return hold, units
+
+    def _wait_portal(self, port, probe, sleep):
+        for attempt in range(10):
+            before = self._show(PORTAL_UNIT)
+            if before['ActiveState'] == 'active' and not before['Job'] and probe(port) is True:
+                after = self._show(PORTAL_UNIT)
+                if after['ActiveState'] == 'active' and not after['Job']:
+                    return
+            if attempt < 9:
+                sleep(1)
+        raise RuntimeError('portal failed loopback HTTP health validation')
+
+    def resume_portal(self, package, *, version, probe=http_health, sleep=time.sleep):
+        """Start only a previously running portal, keeping all proxies held."""
+        identifier, files = _verify(package, self.updater.public_key,
+                                    self.updater.pin, version, previous=True)
+        with self.updater._locked():
+            hold, units = self._verify_held(identifier, files)
+            if PORTAL_UNIT not in hold['active']:
+                raise RuntimeError('portal was not previously active')
+            port = portal_port(self.root)
+            try:
+                if units[PORTAL_UNIT]['ActiveState'] != 'active':
+                    _must_run(self.run, 'start', PORTAL_UNIT)
+                self._wait_portal(port, probe, sleep)
+                self._verify_held(identifier, files)
+            except Exception:
+                _must_run(self.run, 'stop', PORTAL_UNIT)
+                raise
+        return {'verified_release': identifier, 'portal_healthy': True, 'proxies_held': True}
+
+    def release_proxies(self, package, *, version, probe=http_health):
+        """Explicit gate removal only; no automatic proxy start or quota reset."""
+        identifier, files = _verify(package, self.updater.public_key,
+                                    self.updater.pin, version, previous=True)
+        with self.updater._locked():
+            hold, units = self._verify_held(identifier, files)
+            if units[PORTAL_UNIT]['ActiveState'] != 'active' or units[PORTAL_UNIT]['Job']:
+                raise RuntimeError('portal must be running before proxy release')
+            if probe(portal_port(self.root)) is not True:
+                raise RuntimeError('portal health check failed')
+            reason = proxy_release_policy(self.root)
+            if reason is not None:
+                raise RuntimeError('proxy hold retained: ' + reason)
+            self._verify_held(identifier, files)
+            (self.root / PROXY_HOLD).unlink()
+            _sync(self.root)
+        return {'verified_release': identifier, 'proxies_held': False,
+                'previously_active_proxies': [u for u in hold['active'] if u != PORTAL_UNIT],
                 'services_started': []}
 
 
@@ -559,9 +723,9 @@ def main(argv=None):
                         help='explicit acknowledgement: authorized dedicated disposable test host')
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('enter')
-    for action in ('apply', 'recover', 'leave'):
+    for action in ('apply', 'recover', 'leave', 'resume-portal', 'release-proxies'):
         command = commands.add_parser(action)
-        for prefix in (('previous', 'candidate') if action != 'leave' else ('selected',)):
+        for prefix in (('previous', 'candidate') if action in ('apply', 'recover') else ('selected',)):
             for suffix in ('manifest', 'archive', 'signature', 'version'):
                 command.add_argument('--' + prefix + '-' + suffix, required=True)
     args = parser.parse_args(argv)
@@ -577,8 +741,10 @@ def main(argv=None):
         maintenance = SystemdMaintenance(updater)
         if args.command == 'enter':
             result = maintenance.enter()
-        elif args.command == 'leave':
-            result = maintenance.leave(_artifact(args, 'selected'), version=args.selected_version)
+        elif args.command in ('leave', 'resume-portal', 'release-proxies'):
+            operation = {'leave': maintenance.leave, 'resume-portal': maintenance.resume_portal,
+                         'release-proxies': maintenance.release_proxies}[args.command]
+            result = operation(_artifact(args, 'selected'), version=args.selected_version)
         else:
             previous = _artifact(args, 'previous')
             candidate = _artifact(args, 'candidate')

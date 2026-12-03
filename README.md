@@ -196,3 +196,7 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 ## 📄 许可证
 
 [MIT License](LICENSE)
+
+### 实验性升级恢复门禁
+
+`leave` 先持久化代理 hold 再解除门户维护；`resume-portal` 只恢复原先活跃的门户并检查本地 HTTP `/api/health`；失败停止门户并保留 hold，可重新进入维护。`release-proxies` 仅在明确无本地/GCP 配额或停用状态、门户健康且签名版本匹配时解除 hold，不启动代理。配额启用节点仍需独立策略感知恢复方案。尚未进行真实 systemd 验收，禁止生产使用。

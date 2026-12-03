@@ -1,9 +1,11 @@
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+import json
 
 from gcp_node.release_update import (
-    DROPIN, DROPIN_DATA, JOURNAL, MAINTENANCE, UNITS, SystemdMaintenance,
+    DROPIN, DROPIN_DATA, PROXY_DROPIN_DATA, PROXY_HOLD, JOURNAL, MAINTENANCE,
+    PORTAL_UNIT, UNITS, SystemdMaintenance,
 )
 import test_gcp_release_update as fixtures
 from test_gcp_release_bundle import VERSION
@@ -43,6 +45,10 @@ class SystemdMaintenanceTests(unittest.TestCase):
             if args[1] == self.fail_stop:
                 return SimpleNamespace(returncode=1, stdout='')
             self.states[args[1]] = 'inactive'
+        elif args[0] == 'start':
+            if args[1] != PORTAL_UNIT:
+                raise AssertionError('proxy start is not authorized')
+            self.states[args[1]] = 'active'
         elif args[0] == 'show':
             name = args[-1]
             present = name in self.states
@@ -67,7 +73,7 @@ class SystemdMaintenanceTests(unittest.TestCase):
                          'hysteria-portal.service')
         for name in self.states:
             gate = self.systemd / (name + '.d') / DROPIN
-            self.assertEqual(gate.read_bytes(), DROPIN_DATA)
+            self.assertEqual(gate.read_bytes(), DROPIN_DATA if name == PORTAL_UNIT else PROXY_DROPIN_DATA)
             self.assertEqual(gate.stat().st_mode & 0o777, 0o644)
         self.updater.apply(self.old, self.new, **self.args(quiesced=self.maintenance.quiesced))
         self.assert_code(self.new_files)
@@ -75,6 +81,7 @@ class SystemdMaintenanceTests(unittest.TestCase):
         result = self.maintenance.leave(self.new, version=VERSION, validate=lambda _: True)
         self.assertEqual(result['services_started'], [])
         self.assertFalse((self.node / MAINTENANCE).exists())
+        self.assertTrue((self.node / PROXY_HOLD).exists())
         self.assertTrue(all(s == 'inactive' for s in self.states.values()))
         self.assertFalse(any(c[0] in ('start', 'restart', 'enable') for c in self.commands))
 
@@ -145,10 +152,72 @@ class SystemdMaintenanceTests(unittest.TestCase):
         from gcp_node.release_update import offline_validate
         self.assertTrue(offline_validate(Path(__file__).resolve().parents[1]))
 
+    def leave_to_hold(self):
+        self.maintenance.enter()
+        self.maintenance.leave(self.old, version=VERSION, validate=lambda _: True)
+        self.config.write_text(json.dumps({'port': 12345, 'users': {},
+                                           'traffic_suspend': {'suspended': False},
+                                           'node_traffic_quota': {'enabled': False}}))
+        self.ledger.unlink()
+
+    def test_portal_health_then_explicit_proxy_release(self):
+        self.leave_to_hold()
+        result = self.maintenance.resume_portal(self.old, version=VERSION,
+                                                probe=lambda port: port == 12345,
+                                                sleep=lambda _: None)
+        self.assertTrue(result['portal_healthy'])
+        self.assertTrue((self.node / PROXY_HOLD).exists())
+        result = self.maintenance.release_proxies(self.old, version=VERSION, probe=lambda _: True)
+        self.assertEqual(result['previously_active_proxies'], ['hysteria-server.service'])
+        self.assertFalse((self.node / PROXY_HOLD).exists())
+        self.assertEqual([c[1] for c in self.commands if c[0] == 'start'], [PORTAL_UNIT])
+
+    def test_unhealthy_portal_is_stopped_and_hold_persists(self):
+        self.leave_to_hold()
+        with self.assertRaisesRegex(RuntimeError, 'HTTP health'):
+            self.maintenance.resume_portal(self.old, version=VERSION, probe=lambda _: False,
+                                            sleep=lambda _: None)
+        self.assertEqual(self.states[PORTAL_UNIT], 'inactive')
+        self.assertTrue((self.node / PROXY_HOLD).exists())
+        marker = self.maintenance.enter()
+        self.assertIn(PORTAL_UNIT, marker['active'])
+        self.assertTrue(self.maintenance.quiesced())
+
+    def test_proxy_release_refuses_active_or_uncertain_policy(self):
+        self.leave_to_hold()
+        self.maintenance.resume_portal(self.old, version=VERSION, probe=lambda _: True)
+        for change in ({'traffic_suspend': {'suspended': True}},
+                       {'traffic_suspend': 'corrupt'},
+                       {'node_traffic_quota': {'enabled': True}},
+                       {'node_traffic_quota': {'enabled': False, 'tripped': True}}):
+            obj = {'port': 12345, 'traffic_suspend': {'suspended': False},
+                   'node_traffic_quota': {'enabled': False}} | change
+            self.config.write_text(json.dumps(obj))
+            with self.assertRaisesRegex(RuntimeError, 'proxy hold retained'):
+                self.maintenance.release_proxies(self.old, version=VERSION, probe=lambda _: True)
+            self.assertTrue((self.node / PROXY_HOLD).exists())
+
+    def test_legacy_proxy_gate_is_upgraded(self):
+        path = self.systemd / 'hysteria-server.service.d' / DROPIN
+        path.parent.mkdir()
+        path.write_bytes(DROPIN_DATA)
+        path.chmod(0o644)
+        self.maintenance.enter()
+        self.assertEqual(path.read_bytes(), PROXY_DROPIN_DATA)
+
+    def test_wrong_selected_package_refused(self):
+        self.leave_to_hold()
+        with self.assertRaisesRegex(ValueError, 'selected release differs'):
+            self.maintenance.resume_portal(self.new, version=VERSION, probe=lambda _: True)
+        self.assertTrue((self.node / PROXY_HOLD).exists())
+
     def test_gate_has_boot_conditions_and_dangling_symlink_checks(self):
         for name in (MAINTENANCE, JOURNAL):
             self.assertIn(('ConditionPathExists=!/etc/hysteria/' + name).encode(), DROPIN_DATA)
             self.assertIn(('ExecStartPre=/usr/bin/test ! -L /etc/hysteria/' + name).encode(), DROPIN_DATA)
+        self.assertNotIn(PROXY_HOLD.encode(), DROPIN_DATA)
+        self.assertIn(('ExecStartPre=/usr/bin/test ! -e /etc/hysteria/' + PROXY_HOLD).encode(), PROXY_DROPIN_DATA)
+        self.assertIn(('ExecStartPre=/usr/bin/test ! -L /etc/hysteria/' + PROXY_HOLD).encode(), PROXY_DROPIN_DATA)
 
 
 if __name__ == '__main__':
