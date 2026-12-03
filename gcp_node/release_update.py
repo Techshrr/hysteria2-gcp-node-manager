@@ -431,6 +431,8 @@ def proxy_release_policy(root, *, allow_gcp_enabled=False):
             or quota.get('tripped', False) is not False):
         return 'local_quota_enabled_or_uncertain'
     config = root / 'gcp-node-manager.json'
+    if not os.path.lexists(config) and os.path.lexists(root / 'gcp-node-manager-state'):
+        return 'gcp_configuration_missing_with_retained_state'
     if os.path.lexists(config):
         from .runtime import load_config
         if load_config(config)['enabled'] is not False and not allow_gcp_enabled:

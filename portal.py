@@ -11562,7 +11562,7 @@ def serve(path):
         """独立 5 秒守护：配置存在即执行；状态损坏、采样失败或身份变化一律熔断。"""
         while True:
             try:
-                if os.path.lexists(GCP_QUOTA_CONFIG_PATH):
+                if os.path.lexists(GCP_QUOTA_CONFIG_PATH) or os.path.lexists(GCP_QUOTA_STATE_DIR):
                     if not _GCP_RUNTIME_AVAILABLE:
                         raise RuntimeError('GCP runtime import failed: ' + _GCP_RUNTIME_IMPORT_ERROR)
                     try:
@@ -11583,7 +11583,7 @@ def serve(path):
             except (SystemExit, KeyboardInterrupt):
                 raise
             except Exception as exc:
-                if os.path.lexists(GCP_QUOTA_CONFIG_PATH):
+                if os.path.lexists(GCP_QUOTA_CONFIG_PATH) or os.path.lexists(GCP_QUOTA_STATE_DIR):
                     try:
                         _gcp_apply_suspension(True)
                     except Exception:
@@ -19911,6 +19911,8 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                               if _gcp_load_config(GCP_QUOTA_CONFIG_PATH)['enabled']
                               else _gcp_quota_status(_gcp_load_config(GCP_QUOTA_CONFIG_PATH)))
                 else:
+                    if os.path.lexists(GCP_QUOTA_STATE_DIR):
+                        raise RuntimeError('GCP configuration missing with retained state')
                     status = _gcp_quota_status(_gcp_default_config())
                 with data_lock:
                     reasons = suspend_reasons(suspend_state(data))
@@ -19973,6 +19975,8 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 self._extend_deadline(120)
 
             def _status_payload():
+                if not os.path.lexists(GCP_QUOTA_CONFIG_PATH) and os.path.lexists(GCP_QUOTA_STATE_DIR):
+                    raise RuntimeError('GCP configuration missing with retained state')
                 config = (_gcp_load_config(GCP_QUOTA_CONFIG_PATH)
                           if os.path.lexists(GCP_QUOTA_CONFIG_PATH) else _gcp_default_config())
                 status = (_gcp_read_status(GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR)
@@ -20003,6 +20007,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _apply_gcp_quota_action(self, action, params, _status_payload):
             """Called only under the GCP policy transaction lock."""
             try:
+                if not os.path.lexists(GCP_QUOTA_CONFIG_PATH) and os.path.lexists(GCP_QUOTA_STATE_DIR):
+                    _gcp_apply_suspension(True)
+                    return self.reply_json(409, {'ok': False,
+                        'error': 'GCP 配置缺失但历史状态仍存在；拒绝重建，请恢复可信配置与账本'})
                 config = (_gcp_load_config(GCP_QUOTA_CONFIG_PATH)
                           if os.path.lexists(GCP_QUOTA_CONFIG_PATH) else _gcp_default_config())
 
@@ -20055,8 +20063,13 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     candidate.update({'enabled': True, 'interfaces': sorted(interfaces),
                                       'limit_bytes': int(raw_limit) * _GCP_GIB})
                     _gcp_validate_config(candidate)
-                    _gcp_ensure_private_directory(GCP_QUOTA_STATE_DIR)
                     ledger_path = GCP_QUOTA_STATE_DIR / 'ledger.json'
+                    if not os.path.lexists(ledger_path) and (
+                            config['enabled'] or os.path.lexists(GCP_QUOTA_STATE_DIR)):
+                        _gcp_apply_suspension(True)
+                        return self.reply_json(409, {'ok': False,
+                            'error': '历史 GCP 账本缺失；拒绝隐式清零，请恢复账本或执行明确的重置流程'})
+                    _gcp_ensure_private_directory(GCP_QUOTA_STATE_DIR)
                     if os.path.lexists(ledger_path):
                         store = _GCPStateStore(GCP_QUOTA_STATE_DIR)
                         with store.locked():
@@ -20068,8 +20081,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     else:
                         _gcp_initialize_state(candidate, GCP_QUOTA_STATE_DIR)
                     _gcp_save_config(GCP_QUOTA_CONFIG_PATH, candidate)
-                    status = _status_payload()
-                    _gcp_apply_suspension(bool(status.get('tripped')))
+                    # Existing baselines can have unaccounted TX since the last
+                    # sample. Never release suspension from cached usage alone.
+                    _gcp_poll_once(GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR,
+                                   _gcp_apply_suspension, identity_reader=_gcp_worker_identity)
                     return self.reply_json(200, {'ok': True, 'quota': _status_payload(),
                                                   'message': 'GCP 本机原始 TX 保护已启用'})
 
