@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import uuid
+from urllib.parse import urlencode
 
 
 def require(condition, message):
@@ -1115,7 +1116,9 @@ def exercise_singbox_security(root, work):
         # Synthetic eligible customer plus the actual test master. Do not
         # modify portal.json or the product's live customer state.
         customer = dict(data['users']['admin_master'], status='active',
-                        used_bytes=0, limit_bytes=0, expires_at=0)
+                        used_bytes=0, limit_bytes=0, expires_at=None)
+        from portal import user_access_allowed
+        require(user_access_allowed(customer), 'synthetic sing-box customer not eligible')
         data['users']['ci_aux_customer'] = customer
         modes = {
             'anytls': (ANYTLS_SERVICE, ANYTLS_UNIT_CONTENT, anytls_users,
@@ -1305,6 +1308,74 @@ def exercise_singbox_security(root, work):
         cmd('/usr/sbin/ip', 'address', 'del', address + '/32', 'dev', 'lo')
 
 
+def exercise_portal_http(root):
+    """Real local HTTP management authentication and non-mutating API checks."""
+    portal = read_json(root, 'portal.json')
+    access = read_json(root, 'portal-access.json')
+    prefix = '/' + portal['token'] + '/'
+    quota_path = prefix + 'gcp-traffic-quota'
+    proxy_path = prefix + 'proxy-services'
+    credentials = base64.b64encode(
+        (access['username'] + ':' + access['password']).encode('utf-8')).decode('ascii')
+
+    def request(method, path, *, body=None, headers=None):
+        connection = http.client.HTTPConnection('127.0.0.1', portal['port'], timeout=8)
+        try:
+            connection.request(method, path, body=body, headers=headers or {})
+            response = connection.getresponse()
+            payload = response.read(2 * 1024 * 1024 + 1)
+            require(len(payload) <= 2 * 1024 * 1024, 'oversized portal test response')
+            return response.status, dict(response.getheaders()), payload
+        finally:
+            connection.close()
+
+    for path in (quota_path, proxy_path):
+        code, _, _ = request('GET', path)
+        require(code == 401, 'anonymous management read was not denied')
+        code, _, _ = request('GET', path, headers={'Authorization': 'Basic invalid'})
+        require(code == 401, 'invalid management credentials were not denied')
+    code, _, _ = request('POST', quota_path, body=b'{"action":"invalid-ci-fixture"}',
+                         headers={'Content-Type': 'application/json'})
+    require(code == 401, 'anonymous management mutation was not denied')
+    form = {'username': access['username'], 'password': 'wrong-ci-password'}
+    code, headers, _ = request('POST', prefix + 'login', body=urlencode(form),
+                               headers={'Content-Type': 'application/x-www-form-urlencoded'})
+    require(code == 200 and 'Set-Cookie' not in headers, 'wrong login issued session')
+    form['password'] = access['password']
+    code, headers, _ = request('POST', prefix + 'login', body=urlencode(form),
+                               headers={'Content-Type': 'application/x-www-form-urlencoded',
+                                        'X-Forwarded-Proto': 'https'})
+    require(code == 302 and 'Set-Cookie' in headers, 'valid portal login failed')
+    cookie = headers['Set-Cookie']
+    for attr in ('HttpOnly', 'SameSite=Strict', 'Secure', 'Path=' + prefix):
+        require(attr in cookie, 'session cookie attribute missing')
+    session = {'Cookie': cookie.split(';', 1)[0]}
+    for path in (quota_path, proxy_path):
+        code, headers, payload = request('GET', path, headers=session)
+        require(code == 200 and json.loads(payload)['ok'] is True,
+                'authenticated management read failed')
+        require(headers.get('Cache-Control') == 'no-store' and
+                headers.get('X-Frame-Options') == 'DENY',
+                'management security headers missing')
+    code, _, payload = request('GET', quota_path, headers={'Authorization': 'Basic ' + credentials})
+    require(code == 200, 'valid management Basic credentials rejected')
+    status = json.loads(payload)['quota']
+    require(status['enabled'] is False and status['billing_account_remaining_bytes'] is None
+            and status['account_scope'] == 'instance_local_only',
+            'fresh node misrepresented GCP account evidence')
+    code, _, _ = request('POST', quota_path, body=b'{"action":"invalid-ci-fixture"}',
+                         headers=dict(session, **{'Content-Type': 'application/json'}))
+    require(code == 400, 'invalid management action was not rejected')
+    require(not os.path.lexists(root / 'gcp-node-manager.json') and
+            not os.path.lexists(root / 'gcp-node-manager-state'),
+            'invalid request unexpectedly created GCP policy')
+    code, _, _ = request('POST', prefix + 'logout', body=b'', headers=session)
+    require(code == 302, 'portal logout failed')
+    code, _, _ = request('GET', quota_path, headers=session)
+    require(code == 401, 'logged-out cookie remained valid')
+    print('PASS real portal HTTP login, cookie attributes, authenticated reads, invalid action, logout and session revocation', flush=True)
+
+
 def package(path):
     return tuple((Path(path) / name).read_bytes()
                  for name in ('manifest.json', 'bundle.zip', 'manifest.sig'))
@@ -1390,6 +1461,8 @@ def main():
                         'external ingress fence was lost during GOST acceptance')
                 return
             if mode == 'fresh-current':
+                phase = 'current fresh install: portal HTTP management'
+                exercise_portal_http(root)
                 phase = 'current fresh install: boot guard'
                 exercise_fresh_core_guard(root, maintenance)
                 return
