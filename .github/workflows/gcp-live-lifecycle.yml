@@ -11,6 +11,7 @@ on:
       - 'portal_assets.py'
       - 'usage-meter-*.py'
       - 'tests/gcp_live_lifecycle_ci.py'
+      - 'tests/reality_tls_fixture.go'
       - '.github/workflows/gcp-live-lifecycle.yml'
   workflow_dispatch:
 
@@ -23,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [lifecycle, fresh-current, gost-security, xray-security]
+        mode: [lifecycle, fresh-current, gost-security, xray-security, singbox-security]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -40,6 +41,11 @@ jobs:
           work="$(mktemp -d)"
           trap 'rm -rf -- "$work"' EXIT
           mkdir -m 700 "$work/builds"
+          if [[ '${{ matrix.mode }}' == xray-security ]]; then
+            # Standard library only; no toolchain or module downloads.
+            GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 \
+              go build -trimpath -o "$work/reality-tls-fixture" tests/reality_tls_fixture.go
+          fi
           version="$(python3 -c 'from gcp_node.release import PRODUCT_VERSION; print(PRODUCT_VERSION)')"
           # This fixed previous development commit contains the full signed
           # product, but predates the customer migration apply transaction.
@@ -56,5 +62,6 @@ jobs:
           # creates an ingress fence before installing any network service.
           sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
             GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            HY2_CI_REALITY_TLS_FIXTURE="$work/reality-tls-fixture" \
             /usr/bin/python3 -I -B "$PWD/tests/gcp_live_lifecycle_ci.py" \
             "$PWD" "$old" "$new" "$work/public.der" "$version" "${{ matrix.mode }}"

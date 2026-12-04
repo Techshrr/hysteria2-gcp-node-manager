@@ -941,10 +941,11 @@ def exercise_xray_security(root, work):
                 # No third-party target: use a local TLS 1.3 fixture whose
                 # certificate and hostname were verified above.
                 with (work / 'xray-local-tls.log').open('wb') as log:
+                    fixture = Path(os.environ['HY2_CI_REALITY_TLS_FIXTURE'])
+                    require(fixture.is_file() and not fixture.is_symlink(),
+                            'local TLS fixture binary missing')
                     decoy = subprocess.Popen([
-                        '/usr/bin/openssl', 's_server', '-accept', '127.0.0.1:' + str(decoy_port),
-                        '-cert', str(leaf), '-key', str(leaf_key), '-tls1_3',
-                        '-alpn', 'h2,http/1.1', '-www', '-quiet'],
+                        str(fixture), '127.0.0.1:' + str(decoy_port), str(leaf), str(leaf_key)],
                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
                 tls_context = ssl.create_default_context(cafile=str(ca))
                 tls_context.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -957,6 +958,7 @@ def exercise_xray_security(root, work):
                             return (secured.version() == 'TLSv1.3' and
                                     secured.selected_alpn_protocol() == 'h2')
                 wait_for(tls_ready, 'local Reality TLS fixture')
+                print('PASS local Reality TLS 1.3 / HTTP2 fixture', flush=True)
                 clients = reality_clients(read_json(root, 'portal.json'))
                 uid = reality_uuid_for_user('admin_master')
                 require(any(c['id'] == uid for c in clients), 'master Reality fixture not eligible')
@@ -977,6 +979,7 @@ def exercise_xray_security(root, work):
                     raise RuntimeError('real Reality transaction failed: ' +
                                        type(error).__name__) from None
                 require(active(), 'Reality service not active')
+                print('PASS Reality configuration preflight and service start', flush=True)
             with socket.socket() as target:
                 target.bind((address, 0))
                 target.listen(4)
@@ -985,7 +988,10 @@ def exercise_xray_security(root, work):
                         require(sock is not None, 'valid VMess CONNECT failed')
                         sock.sendall(b'vmess-request')
                         target.settimeout(5)
-                        peer, _ = target.accept()
+                        try:
+                            peer, _ = target.accept()
+                        except TimeoutError:
+                            raise RuntimeError('Xray ' + transport + ' authenticated target connection timed out') from None
                         with peer:
                             peer.settimeout(5)
                             require(peer.recv(13, socket.MSG_WAITALL) == b'vmess-request',
@@ -1064,6 +1070,241 @@ def exercise_xray_security(root, work):
         cmd('/usr/sbin/ip', 'address', 'del', address + '/32', 'dev', 'lo')
 
 
+def exercise_singbox_security(root, work):
+    """Both product sing-box services on the fenced disposable hosted runner."""
+    from portal import (
+        install_singbox, ANYTLS_BINARY, ANYTLS_UNIT_CONTENT, TUIC_UNIT_CONTENT,
+        ANYTLS_SERVICE, TUIC_SERVICE, anytls_users, tuic_users,
+        build_anytls_config, build_tuic_config, apply_anytls_config,
+        sync_anytls_users, sync_tuic_users,
+    )
+    address = '192.0.2.12'
+    services = (ANYTLS_SERVICE, TUIC_SERVICE)
+    require(not os.path.lexists(ANYTLS_BINARY), 'unexpected pre-existing sing-box binary')
+    for service, filename in zip(services, ('anytls.json', 'tuic.json')):
+        require(not os.path.lexists(root / filename) and
+                not os.path.lexists(Path('/etc/systemd/system') / (service + '.service')),
+                'unexpected existing sing-box configuration or unit')
+    cmd('/usr/sbin/ip', 'address', 'add', address + '/32', 'dev', 'lo')
+    try:
+        ok, _ = install_singbox()
+        require(ok, 'official checksum-verified sing-box installation failed')
+        ca = work / 'singbox-ca.pem'
+        ca_key = work / 'singbox-ca-key.pem'
+        leaf = work / 'singbox-leaf.pem'
+        leaf_key = work / 'singbox-leaf-key.pem'
+        csr = work / 'singbox-leaf.csr'
+        ext = work / 'singbox-leaf.ext'
+        name = 'singbox-ci.invalid'
+        cmd('/usr/bin/openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+            '-subj', '/CN=isolated-singbox-ca', '-days', '1',
+            '-addext', 'basicConstraints=critical,CA:TRUE',
+            '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
+            '-keyout', str(ca_key), '-out', str(ca))
+        cmd('/usr/bin/openssl', 'req', '-new', '-newkey', 'rsa:2048', '-nodes',
+            '-subj', '/CN=' + name, '-keyout', str(leaf_key), '-out', str(csr))
+        ext.write_text('basicConstraints=critical,CA:FALSE\n'
+                       'keyUsage=critical,digitalSignature,keyEncipherment\n'
+                       'extendedKeyUsage=serverAuth\nsubjectAltName=DNS:' + name + '\n')
+        cmd('/usr/bin/openssl', 'x509', '-req', '-in', str(csr),
+            '-CA', str(ca), '-CAkey', str(ca_key), '-CAcreateserial',
+            '-days', '1', '-extfile', str(ext), '-out', str(leaf))
+        ca_key.unlink()
+        cmd('/usr/bin/openssl', 'verify', '-CAfile', str(ca), '-verify_hostname', name, str(leaf))
+        data = read_json(root, 'portal.json')
+        # Synthetic eligible customer plus the actual test master. Do not
+        # modify portal.json or the product's live customer state.
+        customer = dict(data['users']['admin_master'], status='active',
+                        used_bytes=0, limit_bytes=0, expires_at=0)
+        data['users']['ci_aux_customer'] = customer
+        modes = {
+            'anytls': (ANYTLS_SERVICE, ANYTLS_UNIT_CONTENT, anytls_users,
+                       build_anytls_config, sync_anytls_users, socket.SOCK_STREAM),
+            'tuic': (TUIC_SERVICE, TUIC_UNIT_CONTENT, tuic_users,
+                     build_tuic_config, sync_tuic_users, socket.SOCK_DGRAM),
+        }
+        for protocol, (service, unit_text, users_fn, builder, _, socktype) in modes.items():
+            section = {'enabled': True, 'secret': secrets.token_hex(32), 'sni': name,
+                       'port': free_port(socktype, outside_hopping=True)}
+            data[protocol + '_config'] = section
+            users = users_fn(data)
+            require(any(user['name'] == 'ci_aux_customer' for user in users),
+                    'test customer not eligible for ' + protocol)
+            config = builder(section, users, str(leaf), str(leaf_key))
+            # Restrict fixture ingress further than the normal public unit.
+            config['inbounds'][0]['listen'] = '127.0.0.1'
+            unit_path = Path('/etc/systemd/system') / (service + '.service')
+            unit_path.write_text(unit_text)
+            unit_path.chmod(0o644)
+            cmd('/usr/bin/systemctl', 'daemon-reload')
+            try:
+                apply_anytls_config(config, root / (protocol + '.json'), service=service)
+            except Exception as error:
+                raise RuntimeError(protocol + ' config transaction failed: ' +
+                                   type(error).__name__) from None
+            print('PASS ' + protocol + ' product configuration and real service start', flush=True)
+
+        def active(service):
+            return subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet', service],
+                                  capture_output=True, timeout=5).returncode == 0
+
+        @contextlib.contextmanager
+        def client(protocol, user, *, wrong_password=False, trust=True):
+            port = free_port(socket.SOCK_STREAM)
+            tls = {'enabled': True, 'server_name': name}
+            if trust:
+                tls['certificate_path'] = str(ca)
+            outbound = {'type': protocol, 'tag': 'test-out',
+                        'server': '127.0.0.1',
+                        'server_port': data[protocol + '_config']['port'],
+                        'password': 'wrong-ci-password' if wrong_password else user['password'],
+                        'tls': tls}
+            if protocol == 'tuic':
+                outbound.update(uuid=user['uuid'], congestion_control='bbr')
+                tls['alpn'] = ['h3']
+            config = {'log': {'level': 'warn'},
+                      'inbounds': [{'type': 'socks', 'listen': '127.0.0.1',
+                                    'listen_port': port}],
+                      'outbounds': [outbound],
+                      'route': {'final': 'test-out'}}
+            path = work / 'singbox-client.json'
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            with (work / 'singbox-client.log').open('wb') as log:
+                proc = subprocess.Popen([ANYTLS_BINARY, 'run', '-c', str(path)],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    env={'PATH': '/usr/bin:/bin', 'HOME': str(work)})
+                try:
+                    def ready():
+                        if proc.poll() is not None:
+                            raise RuntimeError(protocol + ' client exited early')
+                        with socket.create_connection(('127.0.0.1', port), timeout=1):
+                            return True
+                    wait_for(ready, protocol + ' local SOCKS listener')
+                    yield port
+                    require(proc.poll() is None, protocol + ' client exited')
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                    path.unlink(missing_ok=True)
+
+        @contextlib.contextmanager
+        def request(port, destination, target_port):
+            with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:
+                sock.sendall(b'\x05\x01\x00')
+                require(sock.recv(2, socket.MSG_WAITALL) == b'\x05\x00',
+                        'sing-box local SOCKS negotiation failed')
+                encoded = (b'\x03\x09localhost' if destination == 'localhost'
+                           else b'\x01' + socket.inet_aton(destination))
+                sock.sendall(b'\x05\x01\x00' + encoded + target_port.to_bytes(2, 'big'))
+                header = sock.recv(4, socket.MSG_WAITALL)
+                if len(header) != 4 or header[0] != 5 or header[1] != 0:
+                    yield None
+                    return
+                if header[3] in (1, 4):
+                    size = 4 if header[3] == 1 else 16
+                elif header[3] == 3:
+                    raw = sock.recv(1, socket.MSG_WAITALL)
+                    require(len(raw) == 1, 'missing SOCKS bound address length')
+                    size = raw[0]
+                else:
+                    raise RuntimeError('invalid SOCKS bound address')
+                require(len(sock.recv(size + 2, socket.MSG_WAITALL)) == size + 2,
+                        'incomplete SOCKS bound address')
+                yield sock
+
+        def deny(port, destination, target):
+            try:
+                with request(port, destination, target.getsockname()[1]) as sock:
+                    if sock is not None:
+                        sock.sendall(b'isolated-denial-probe')
+                        sock.settimeout(2)
+                        try:
+                            sock.recv(1)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            target.settimeout(1)
+            try:
+                peer, _ = target.accept()
+            except TimeoutError:
+                return
+            peer.close()
+            raise RuntimeError('denied sing-box request reached target')
+
+        def transfer(protocol, user, target):
+            with client(protocol, user) as port:
+                with request(port, address, target.getsockname()[1]) as sock:
+                    require(sock is not None, protocol + ' valid CONNECT rejected')
+                    sock.sendall(b'aux-request')
+                    target.settimeout(5)
+                    try:
+                        peer, _ = target.accept()
+                    except TimeoutError:
+                        raise RuntimeError(protocol + ' authenticated target connection timed out') from None
+                    with peer:
+                        peer.settimeout(5)
+                        require(peer.recv(11, socket.MSG_WAITALL) == b'aux-request',
+                                protocol + ' request data mismatch')
+                        peer.sendall(b'aux-response')
+                        require(sock.recv(12, socket.MSG_WAITALL) == b'aux-response',
+                                protocol + ' response data mismatch')
+
+        # Both services must remain active throughout independent tests.
+        credentials = {}
+        with socket.socket() as target:
+            target.bind((address, 0))
+            target.listen(4)
+            for protocol, (service, _, users_fn, _, sync, _) in modes.items():
+                users = {user['name']: user for user in users_fn(data)}
+                credentials[protocol] = users
+                user = users['ci_aux_customer']
+                transfer(protocol, user, target)
+                for options in ({'wrong_password': True}, {'trust': False}):
+                    with client(protocol, user, **options) as port:
+                        deny(port, address, target)
+                with socket.socket() as protected:
+                    protected.bind(('127.0.0.1', 0))
+                    protected.listen(2)
+                    with client(protocol, user) as port:
+                        deny(port, '127.0.0.1', protected)
+                        deny(port, 'localhost', protected)
+                before = (root / (protocol + '.json')).read_bytes()
+                invalid = json.loads(before)
+                invalid['inbounds'][0]['type'] = 'invalid-ci-fixture'
+                try:
+                    apply_anytls_config(invalid, root / (protocol + '.json'), service=service)
+                except (RuntimeError, ValueError, subprocess.SubprocessError):
+                    pass
+                else:
+                    raise RuntimeError(protocol + ' invalid candidate accepted')
+                require((root / (protocol + '.json')).read_bytes() == before and
+                        all(active(unit) for unit in services),
+                        'invalid candidate disturbed active sing-box services')
+                print('PASS real ' + protocol + ': verified TLS, data transfer, wrong password, untrusted CA, protected destination and invalid candidate', flush=True)
+            data['users']['ci_aux_customer']['status'] = 'disabled'
+            for protocol, (service, _, _, _, sync, _) in modes.items():
+                require(sync(root, data, force_ids=('ci_aux_customer',)),
+                        protocol + ' revocation did not update configuration')
+                require(all(active(unit) for unit in services),
+                        'revocation interrupted another sing-box service')
+                with client(protocol, credentials[protocol]['ci_aux_customer']) as port:
+                    deny(port, address, target)
+                transfer(protocol, credentials[protocol]['admin_master'], target)
+                print('PASS real ' + protocol + ': revoked customer denied, master retained', flush=True)
+    finally:
+        for service in services:
+            if Path('/etc/systemd/system', service + '.service').exists():
+                cmd('/usr/bin/systemctl', 'stop', service)
+        cmd('/usr/sbin/ip', 'address', 'del', address + '/32', 'dev', 'lo')
+
+
 def package(path):
     return tuple((Path(path) / name).read_bytes()
                  for name in ('manifest.json', 'bundle.zip', 'manifest.sig'))
@@ -1075,7 +1316,7 @@ def main():
             'authorized GitHub-hosted root runner required')
     require(len(sys.argv) == 7 and Path('/run/systemd/system').is_dir(), 'invalid CI runtime')
     repo, old_path, new_path, public_path, version, mode = sys.argv[1:]
-    require(mode in ('lifecycle', 'fresh-current', 'gost-security', 'xray-security'), 'invalid test mode')
+    require(mode in ('lifecycle', 'fresh-current', 'gost-security', 'xray-security', 'singbox-security'), 'invalid test mode')
     sys.path.insert(0, str(Path(repo).resolve(strict=True)))
     from gcp_node.release_install import supervised_install, check_fresh_host, RECEIPT
     from gcp_node.release_stage import stage_release
@@ -1130,8 +1371,14 @@ def main():
             test_real_connection(root, work, 'fresh install')
             updater = PortalUpdate(root, public, pin)
             maintenance = SystemdMaintenance(updater)
+            if mode == 'singbox-security':
+                phase = 'real AnyTLS and TUIC authentication and destination protection'
+                exercise_singbox_security(root, work)
+                require(b'ct state !=' in cmd('/usr/sbin/nft', 'list', 'table', 'inet', fence),
+                        'external ingress fence was lost during sing-box acceptance')
+                return
             if mode == 'xray-security':
-                phase = 'real Xray VMess authentication and destination protection'
+                phase = 'real Xray protocol authentication and destination protection'
                 exercise_xray_security(root, work)
                 require(b'ct state !=' in cmd('/usr/sbin/nft', 'list', 'table', 'inet', fence),
                         'external ingress fence was lost during Xray acceptance')
@@ -1254,6 +1501,10 @@ def main():
                 units.insert(0, 'gost.service')
             if mode == 'xray-security' and Path('/etc/systemd/system/xray.service').exists():
                 units.insert(0, 'xray.service')
+            if mode == 'singbox-security':
+                for auxiliary in ('hy2-anytls.service', 'hy2-tuic.service'):
+                    if Path('/etc/systemd/system', auxiliary).exists():
+                        units.insert(0, auxiliary)
             stopped = subprocess.run(['/usr/bin/systemctl', 'stop', *units],
                                      capture_output=True, timeout=45)
             if stopped.returncode == 0:
