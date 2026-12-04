@@ -105,3 +105,32 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: PYTHONPATH="$PWD" python3 tests/gcp_systemd_ci_smoke.py
+
+      - name: Prepare reproducible UNSIGNED development candidate
+        if: github.event_name == 'push' && github.ref == 'refs/heads/feat/gcp-accounting-foundation'
+        id: unsigned-candidate
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          commit="$(git rev-parse HEAD)"
+          test "$commit" = "$GITHUB_SHA"
+          version="$(python3 -c 'from gcp_node.release import PRODUCT_VERSION; print(PRODUCT_VERSION)')"
+          parent="$(mktemp -d "$RUNNER_TEMP/unsigned-candidate.XXXXXXXX")"
+          artifact="$(python3 -m gcp_node.release_build --repo . --commit "$commit" --version "$version" --parent "$parent")"
+          python3 -m gcp_node.release_build --repo . --commit "$commit" --version "$version" --review-dir "$artifact"
+          test "$(find "$artifact" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 2
+          printf 'path=%s\n' "$artifact" >> "$GITHUB_OUTPUT"
+
+      - name: Upload UNSIGNED candidate for independent review (not a release)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/feat/gcp-accounting-foundation'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: UNSIGNED-development-candidate-${{ github.sha }}
+          path: |
+            ${{ steps.unsigned-candidate.outputs.path }}/manifest.json
+            ${{ steps.unsigned-candidate.outputs.path }}/bundle.zip
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

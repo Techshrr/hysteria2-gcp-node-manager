@@ -16,7 +16,9 @@ import subprocess
 import zipfile
 
 from .release import PRODUCT_REPOSITORY
-from .release_bundle import REQUIRED, MAX_FILE, MAX_TOTAL, _SHA1, _VERSION, verify_bundle
+from .release_bundle import (REQUIRED, MAX_FILE, MAX_TOTAL, MAX_MANIFEST, MAX_ARCHIVE,
+                             _SHA1, _VERSION, verify_bundle)
+from .release_stage import read_regular
 
 
 def _git(repo, *args):
@@ -103,16 +105,46 @@ def write_release(repo, commit, version, parent):
     return destination
 
 
+def review_release(repo, commit, version, candidate):
+    """Compare an untrusted unsigned candidate with a trusted reviewed Git commit.
+
+    Run from an independently obtained and reviewed source checkout, not from
+    the downloaded candidate. The commit and version must be selected through
+    the operator's trusted review process. No candidate code is imported or
+    executed, no signing occurs, and no candidate file is modified.
+    """
+    root = Path(candidate)
+    if not stat.S_ISDIR(root.lstat().st_mode):
+        raise ValueError('candidate must be a real directory')
+    # The caller must keep the candidate directory and its ancestors stable
+    # during review. No recursive walking, archive extraction, or extra files.
+    if {entry.name for entry in root.iterdir()} != {'manifest.json', 'bundle.zip'}:
+        raise ValueError('unexpected unsigned candidate file set')
+    manifest = read_regular(root / 'manifest.json', MAX_MANIFEST)
+    archive = read_regular(root / 'bundle.zip', MAX_ARCHIVE)
+    expected_manifest, expected_archive = build_from_commit(repo, commit, version)
+    if manifest != expected_manifest or archive != expected_archive:
+        raise ValueError('unsigned candidate differs from reviewed commit and version')
+    return hashlib.sha256(manifest).hexdigest()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('repo', 'commit', 'version', 'parent'):
+    for name in ('repo', 'commit', 'version'):
         parser.add_argument('--' + name, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--parent', help='private directory for a newly built unsigned pair')
+    mode.add_argument('--review-dir', help='compare downloaded unsigned pair with reviewed Git objects')
     args = parser.parse_args(argv)
     try:
-        result = write_release(args.repo, args.commit, args.version, args.parent)
+        if args.review_dir is not None:
+            digest = review_release(args.repo, args.commit, args.version, args.review_dir)
+            print('Reviewed unsigned manifest SHA-256: ' + digest)
+        else:
+            result = write_release(args.repo, args.commit, args.version, args.parent)
+            print(result)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        parser.exit(1, 'Release build failed: ' + str(error) + '\n')
-    print(result)
+        parser.exit(1, 'Release build/review failed: ' + str(error) + '\n')
     return 0
 
 
