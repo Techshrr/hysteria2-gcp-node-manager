@@ -689,9 +689,9 @@ def exercise_gost_security(root, work, stage):
 def exercise_xray_security(root, work):
     """Real pinned Xray core and product routing/config transaction.
 
-    A loopback-only VMess TCP fixture deliberately avoids a public certificate,
-    external Reality decoy or external DNS lookup. This is not acceptance of
-    VMess-WS/TLS, Reality, VLESS Encryption or the Web configuration endpoint.
+    Test both bare TCP and WebSocket over a verified local TLS chain.
+    No public certificate, external decoy or external DNS lookup is needed.
+    This does not exercise Reality, VLESS Encryption or the Web endpoint.
     """
     from portal import (install_xray_binary, write_xray_unit,
                         add_private_network_guard, apply_xray_config_transaction,
@@ -711,6 +711,34 @@ def exercise_xray_security(root, work):
         uid = vmess_uuid_for_user('admin_master')
         clients = vmess_clients(read_json(root, 'portal.json'))
         require(any(c['id'] == uid for c in clients), 'master VMess fixture not eligible')
+        # An ephemeral CA signs a distinct leaf with a DNS SAN. Neither
+        # key nor CA is installed into the system trust store.
+        ca = work / 'xray-ca.pem'
+        ca_key = work / 'xray-ca-key.pem'
+        leaf = work / 'xray-leaf.pem'
+        leaf_key = work / 'xray-leaf-key.pem'
+        csr = work / 'xray-leaf.csr'
+        ext = work / 'xray-leaf.ext'
+        dns_name = 'vmess-ci.invalid'
+        ws_path = '/ci-' + secrets.token_hex(12)
+        cmd('/usr/bin/openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+            '-subj', '/CN=isolated-xray-ci-ca', '-days', '1',
+            '-addext', 'basicConstraints=critical,CA:TRUE',
+            '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
+            '-keyout', str(ca_key), '-out', str(ca))
+        cmd('/usr/bin/openssl', 'req', '-new', '-newkey', 'rsa:2048', '-nodes',
+            '-subj', '/CN=' + dns_name, '-keyout', str(leaf_key), '-out', str(csr))
+        ext.write_text('basicConstraints=critical,CA:FALSE\n'
+                       'keyUsage=critical,digitalSignature,keyEncipherment\n'
+                       'extendedKeyUsage=serverAuth\n'
+                       'subjectAltName=DNS:' + dns_name + '\n')
+        cmd('/usr/bin/openssl', 'x509', '-req', '-in', str(csr),
+            '-CA', str(ca), '-CAkey', str(ca_key), '-CAcreateserial',
+            '-days', '1', '-extfile', str(ext), '-out', str(leaf))
+        ca_key.unlink()
+        cmd('/usr/bin/openssl', 'verify', '-CAfile', str(ca), '-verify_hostname',
+            dns_name, str(leaf))
+
         config = add_private_network_guard({
             'log': {'loglevel': 'warning'},
             'inbounds': [{'tag': VMESS_INBOUND_TAG, 'listen': '127.0.0.1',
@@ -732,7 +760,7 @@ def exercise_xray_security(root, work):
         require(active(), 'Xray not active after product config transaction')
 
         @contextlib.contextmanager
-        def client(identity):
+        def client(identity, *, transport='tcp', trust=True, hostname=None, path_override=None):
             port = free_port(socket.SOCK_STREAM)
             client_config = {
                 'log': {'loglevel': 'warning'},
@@ -743,6 +771,14 @@ def exercise_xray_security(root, work):
                                    'port': server_port,
                                    'users': [{'id': identity, 'security': 'auto'}]}]}}],
             }
+            if transport == 'ws':
+                tls = {'serverName': hostname or dns_name, 'disableSystemRoot': True}
+                if trust:
+                    tls['certificates'] = [{'usage': 'verify', 'certificateFile': str(ca)}]
+                client_config['outbounds'][0]['streamSettings'] = {
+                    'network': 'ws', 'security': 'tls', 'tlsSettings': tls,
+                    'wsSettings': {'path': path_override or ws_path},
+                }
             path = work / 'xray-client.json'
             path.write_text(json.dumps(client_config))
             path.chmod(0o600)
@@ -822,44 +858,66 @@ def exercise_xray_security(root, work):
                 accepted.close()
                 raise RuntimeError('denied Xray request reached test target')
 
-        with socket.socket() as target:
-            target.bind((address, 0))
-            target.listen(4)
-            with client(uid) as port:
-                with request(port, address, target.getsockname()[1]) as sock:
-                    require(sock is not None, 'valid VMess CONNECT failed')
-                    sock.sendall(b'vmess-request')
-                    target.settimeout(5)
-                    peer, _ = target.accept()
-                    with peer:
-                        peer.settimeout(5)
-                        require(peer.recv(13, socket.MSG_WAITALL) == b'vmess-request',
-                                'real VMess request data mismatch')
-                        peer.sendall(b'vmess-response')
-                        require(sock.recv(14, socket.MSG_WAITALL) == b'vmess-response',
-                                'real VMess response data mismatch')
-            with client(str(uuid.uuid4())) as port:
-                deny(port, address, [target])
-        with client(uid) as port, contextlib.ExitStack() as stack:
-            ipv4 = stack.enter_context(socket.socket())
-            ipv4.bind(('127.0.0.1', 0))
-            ipv4.listen(2)
-            targets = [ipv4]
-            # Cover localhost resolving to either address family. A hosted
-            # runner with IPv6 disabled is not treated as a dual-stack pass.
-            if socket.has_ipv6:
+        for transport in ('tcp', 'ws'):
+            if transport == 'ws':
+                config['inbounds'][0]['streamSettings'] = {
+                    'network': 'ws', 'security': 'tls',
+                    'tlsSettings': {'serverName': dns_name, 'certificates': [{
+                        'certificateFile': str(leaf), 'keyFile': str(leaf_key)}]},
+                    'wsSettings': {'path': ws_path},
+                }
+                config['inbounds'][0]['sniffing'] = {
+                    'enabled': True, 'destOverride': ['http', 'tls', 'quic']}
                 try:
-                    ipv6 = stack.enter_context(socket.socket(socket.AF_INET6))
-                    ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                    ipv6.bind(('::1', ipv4.getsockname()[1]))
-                    ipv6.listen(2)
-                    targets.append(ipv6)
-                except OSError:
-                    pass
-            deny(port, '127.0.0.1', targets)
-            deny(port, 'localhost', targets)
-        require(active(), 'Xray service failed during acceptance')
-        print('PASS real Xray VMess TCP: bidirectional transfer, wrong UUID denial, literal and localhost destination denial', flush=True)
+                    apply_xray_config_transaction(config, enable=False)
+                except Exception as error:
+                    raise RuntimeError('real Xray WS/TLS transaction failed: ' + type(error).__name__) from None
+                require(active(), 'Xray WS/TLS service not active')
+            with socket.socket() as target:
+                target.bind((address, 0))
+                target.listen(4)
+                with client(uid, transport=transport) as port:
+                    with request(port, address, target.getsockname()[1]) as sock:
+                        require(sock is not None, 'valid VMess CONNECT failed')
+                        sock.sendall(b'vmess-request')
+                        target.settimeout(5)
+                        peer, _ = target.accept()
+                        with peer:
+                            peer.settimeout(5)
+                            require(peer.recv(13, socket.MSG_WAITALL) == b'vmess-request',
+                                    'real VMess request data mismatch')
+                            peer.sendall(b'vmess-response')
+                            require(sock.recv(14, socket.MSG_WAITALL) == b'vmess-response',
+                                    'real VMess response data mismatch')
+                with client(str(uuid.uuid4()), transport=transport) as port:
+                    deny(port, address, [target])
+                if transport == 'ws':
+                    for options in ({'trust': False}, {'hostname': 'wrong-ci.invalid'},
+                                    {'path_override': '/invalid-ci-path'}):
+                        with client(uid, transport=transport, **options) as port:
+                            deny(port, address, [target])
+                    print('PASS real Xray VMess WS/TLS: untrusted CA, wrong hostname and wrong path denied', flush=True)
+            with client(uid, transport=transport) as port, contextlib.ExitStack() as stack:
+                ipv4 = stack.enter_context(socket.socket())
+                ipv4.bind(('127.0.0.1', 0))
+                ipv4.listen(2)
+                targets = [ipv4]
+                # Cover localhost resolving to either address family. A hosted
+                # runner with IPv6 disabled is not treated as a dual-stack pass.
+                if socket.has_ipv6:
+                    try:
+                        ipv6 = stack.enter_context(socket.socket(socket.AF_INET6))
+                        ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                        ipv6.bind(('::1', ipv4.getsockname()[1]))
+                        ipv6.listen(2)
+                        targets.append(ipv6)
+                    except OSError:
+                        pass
+                deny(port, '127.0.0.1', targets)
+                deny(port, 'localhost', targets)
+            require(active(), 'Xray service failed during acceptance')
+            print('PASS real Xray VMess ' + transport.upper() +
+                  ': bidirectional transfer, wrong UUID denial, literal and localhost destination denial', flush=True)
 
         # Invalid candidate must never replace the known working config.
         before = (root / 'xray.json').read_bytes()
