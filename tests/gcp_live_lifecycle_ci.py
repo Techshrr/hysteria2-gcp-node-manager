@@ -133,6 +133,35 @@ def credential_state(root):
     }
 
 
+def recv_exact(sock, length):
+    """Read a bounded protocol field without accepting a truncated response."""
+    data = bytearray()
+    while len(data) < length:
+        part = sock.recv(length - len(data))
+        require(bool(part), 'truncated local fixture response')
+        data.extend(part)
+    return bytes(data)
+
+
+def local_socks_connect(sock, address, port):
+    """Connect only to the isolated documentation-address fixture."""
+    require(address == '192.0.2.13', 'unexpected local fixture destination')
+    sock.sendall(b'\x05\x01\x00')
+    require(recv_exact(sock, 2) == b'\x05\x00', 'positive SOCKS5 negotiation failed')
+    sock.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(address) + port.to_bytes(2, 'big'))
+    head = recv_exact(sock, 4)
+    require(head[:3] == b'\x05\x00\x00', 'local permitted fixture connection failed')
+    if head[3] == 1:
+        recv_exact(sock, 4)
+    elif head[3] == 4:
+        recv_exact(sock, 16)
+    elif head[3] == 3:
+        recv_exact(sock, recv_exact(sock, 1)[0])
+    else:
+        raise RuntimeError('invalid SOCKS5 response address type')
+    recv_exact(sock, 2)
+
+
 def test_real_connection(root, work, label, *, user_id='admin_master'):
     portal = read_json(root, 'portal.json')
     meta = read_json(root, 'client_meta.json')
@@ -161,13 +190,57 @@ def test_real_connection(root, work, label, *, user_id='admin_master'):
         proc = subprocess.Popen(['/usr/local/bin/hysteria', 'client', '-c', str(client_path)],
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                 env={'PATH': '/usr/bin:/bin', 'HOME': str(work)})
+        diagnostics = {'client_listener_ready': False, 'local_transfer_passed': False,
+                       'stats_response_received': False, 'expected_user_online': False}
         try:
-            def online():
+            def listener_ready():
                 if proc.poll() is not None:
                     raise RuntimeError('real Hysteria client exited early')
-                count = json_request(19996, '/online', headers={'Authorization': meter['secret']})
-                return type(count.get(user_id)) is int and count[user_id] > 0
-            wait_for(online, 'actual QUIC authenticated client online')
+                with socket.create_connection(('127.0.0.1', port), timeout=1):
+                    return True
+
+            wait_for(listener_ready, 'real local client listener')
+            diagnostics['client_listener_ready'] = True
+
+            address = '192.0.2.13'
+            cmd('/usr/sbin/ip', 'address', 'add', address + '/32', 'dev', 'lo')
+            try:
+                route = cmd('/usr/sbin/ip', '-4', 'route', 'get', address).split()
+                require(route[:2] == [b'local', address.encode('ascii')] and
+                        b'dev' in route and route[route.index(b'dev') + 1] == b'lo',
+                        'fixture route is not confined to this host')
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as target:
+                    target.bind((address, 0))
+                    target.listen(1)
+                    target.settimeout(5)
+                    with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:
+                        local_socks_connect(sock, address, target.getsockname()[1])
+                        with target.accept()[0] as peer:
+                            peer.settimeout(5)
+                            request_payload = secrets.token_bytes(32)
+                            response_payload = secrets.token_bytes(32)
+                            sock.sendall(request_payload)
+                            require(recv_exact(peer, len(request_payload)) == request_payload,
+                                    'local fixture request payload mismatch')
+                            peer.sendall(response_payload)
+                            require(recv_exact(sock, len(response_payload)) == response_payload,
+                                    'local fixture response payload mismatch')
+                            diagnostics['local_transfer_passed'] = True
+
+                            def online():
+                                if proc.poll() is not None:
+                                    raise RuntimeError('real Hysteria client exited early')
+                                count = json_request(19996, '/online',
+                                                     headers={'Authorization': meter['secret']})
+                                diagnostics['stats_response_received'] = isinstance(count, dict)
+                                require(isinstance(count, dict), 'invalid online stats response')
+                                matched = type(count.get(user_id)) is int and count[user_id] > 0
+                                diagnostics['expected_user_online'] = matched
+                                return matched
+
+                            wait_for(online, 'actual QUIC authenticated client online')
+            finally:
+                cmd('/usr/sbin/ip', 'address', 'del', address + '/32', 'dev', 'lo')
             # The destination is a synthetic listener on this test host only.
             # The server ACL must deny a client's request to reach it.
             with socket.socket() as target:
@@ -190,6 +263,12 @@ def test_real_connection(root, work, label, *, user_id='admin_master'):
                 else:
                     accepted.close()
                     raise RuntimeError('proxy reached protected loopback listener')
+        except Exception:
+            # Fixed fields only; never print credentials or raw client logs.
+            diagnostics['client_exited'] = proc.poll() is not None
+            print('local QUIC acceptance diagnostics: ' +
+                  json.dumps(diagnostics, sort_keys=True), file=sys.stderr, flush=True)
+            raise
         finally:
             proc.terminate()
             try:
@@ -197,7 +276,8 @@ def test_real_connection(root, work, label, *, user_id='admin_master'):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
-    print('PASS ' + label + ': real QUIC authentication, negative auth, loopback ACL rejection', flush=True)
+    print('PASS ' + label + ': real QUIC bidirectional local transfer, authenticated online stats, '
+          'negative auth, loopback ACL rejection', flush=True)
 
 
 def exercise_data_recovery(maintenance, selected, version, root, work, original):
