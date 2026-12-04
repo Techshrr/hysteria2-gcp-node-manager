@@ -7909,11 +7909,32 @@ def install_xray_binary():
     return True, 'Xray-core 安装完成'
 
 
+# Reviewed availability fallback. Official latest and exact-tag APIs agreed
+# on these digests on 2026-12-05. Update only through reviewed product source.
+SINGBOX_FALLBACK_TAG = 'v1.14.7'
+SINGBOX_FALLBACK_SHA256 = {
+    'amd64': 'f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a',
+    'arm64': '281d1ac13395622b14c79db146403fdae6d16b1eb7ac421dfbc29e55a6e0d54a',
+    'armv7': '3695bf5b0aad5479743337f300fe561c4334ea185ba83d4ac7579422386143d6',
+}
+
+
+def _singbox_fallback_release():
+    tag = SINGBOX_FALLBACK_TAG
+    ver = tag.lstrip('v')
+    return {'tag_name': tag, 'assets': [
+        {'name': f'sing-box-{ver}-linux-{arch}.tar.gz', 'digest': 'sha256:' + digest}
+        for arch, digest in SINGBOX_FALLBACK_SHA256.items()
+    ]}
+
+
 def install_singbox():
     """从 SagerNet/sing-box 官方 Release 安装 sing-box，返回 (ok, message)。
 
     sing-box 的 Release 没有 checksums 文件，预期摘要取 GitHub API 给每个
     资产记录的 sha256 digest（只信 api.github.com，镜像只作传输候选）。
+    官方 API 临时不可用时，仅允许使用源码中已核验的固定版本和摘要；
+    官方返回畸形元数据或摘要缺失时仍拒绝安装。
     """
     current = _singbox_version()
     if current and current >= ANYTLS_MIN_SINGBOX:
@@ -7923,13 +7944,29 @@ def install_singbox():
             'armv7l': 'armv7', 'armv7': 'armv7', 'armhf': 'armv7'}.get(machine)
     if not arch:
         return False, '不支持的 CPU 架构: %s' % machine
+    fallback = False
     try:
         req = urllib.request.Request('https://api.github.com/repos/SagerNet/sing-box/releases/latest',
                                      headers={'User-Agent': 'hy2-portal'})
         with urllib.request.urlopen(req, timeout=15) as r:
             release = json.loads(_read_bounded_bytes(r, _MAX_REMOTE_META_BYTES).decode('utf-8', errors='replace'))
+    except urllib.error.HTTPError as exc:
+        # A public metadata endpoint may throttle shared runner addresses.
+        # Do not use fallback for 401, 404 or malformed successful responses.
+        status = exc.code
+        exc.close()
+        if status not in (403, 429, 500, 502, 503, 504):
+            return False, '取不到 sing-box 最新版本信息: HTTP %s' % status
+        fallback = True
+        release = _singbox_fallback_release()
+    except (TimeoutError, urllib.error.URLError) as exc:
+        # Certificate verification failures remain fail-closed.
+        if isinstance(getattr(exc, 'reason', exc), ssl.SSLError):
+            return False, '取不到 sing-box 最新版本信息: TLS 验证失败'
+        fallback = True
+        release = _singbox_fallback_release()
     except Exception as exc:
-        return False, '取不到 sing-box 最新版本信息: %s' % exc
+        return False, '取不到 sing-box 最新版本信息: %s' % type(exc).__name__
     if not isinstance(release, dict):
         return False, '取不到 sing-box 最新版本信息: 响应结构不是 JSON 对象'
     tag = str(release.get('tag_name') or '').strip()
@@ -7998,9 +8035,12 @@ def install_singbox():
                     version = _singbox_version(str(staged))
                     if not version or version < ANYTLS_MIN_SINGBOX:
                         return False, 'sing-box 版本 %s 不支持 AnyTLS（需要 1.12.0+）' % ver
+                    if fallback and '.'.join(map(str, version)) != ver:
+                        return False, 'sing-box 固定回退版本与实际二进制不一致'
                     os.replace(str(staged), ANYTLS_BINARY)
                     replaced = True
-                    return True, 'sing-box %s 安装完成' % ver
+                    return True, 'sing-box %s 安装完成%s' % (
+                        ver, '（官方元数据不可用，已核验固定版本及 SHA256）' if fallback else '')
                 finally:
                     if not replaced:
                         try:

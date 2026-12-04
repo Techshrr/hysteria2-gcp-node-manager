@@ -1206,8 +1206,22 @@ def exercise_singbox_security(root, work):
                 'unexpected existing sing-box configuration or unit')
     cmd('/usr/sbin/ip', 'address', 'add', address + '/32', 'dev', 'lo')
     try:
-        ok, _ = install_singbox()
-        require(ok, 'official checksum-verified sing-box installation failed')
+        ok, install_message = install_singbox()
+        if not ok:
+            # Log only fixed categories, not raw exception details or URLs.
+            if install_message.startswith('取不到 sing-box 最新版本信息'):
+                category = 'official metadata unavailable or invalid'
+            elif '官方 SHA256' in install_message:
+                category = 'official digest unavailable'
+            elif install_message.startswith('下载 sing-box 失败'):
+                category = 'download or integrity or extraction failure'
+            elif '版本' in install_message:
+                category = 'version validation failure'
+            else:
+                category = 'other installation failure'
+            raise RuntimeError('official checksum-verified sing-box installation failed: ' + category)
+        print('PASS sing-box verified binary installation; pinned metadata fallback=' +
+              str('固定版本' in install_message), flush=True)
         ca = work / 'singbox-ca.pem'
         ca_key = work / 'singbox-ca-key.pem'
         leaf = work / 'singbox-leaf.pem'
