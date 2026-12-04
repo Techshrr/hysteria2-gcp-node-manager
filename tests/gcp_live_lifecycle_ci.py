@@ -448,13 +448,25 @@ def exercise_gost_security(root, work, stage):
     cmd('/usr/sbin/ip', 'address', 'add', address + '/32', 'dev', 'lo')
     try:
         username, password = secrets.token_hex(12), secrets.token_hex(24)
-        port = free_port(socket.SOCK_STREAM, outside_hopping=True)
+        ports = set()
+        while len(ports) < 3:
+            ports.add(free_port(socket.SOCK_STREAM, outside_hopping=True))
+        port, socks_port, tls_port = sorted(ports)
+        services = []
+        for name, listen_port, handler, listener in (
+            ('ci-http', port, 'http', {'type': 'tcp'}),
+            ('ci-socks', socks_port, 'socks5', {'type': 'tcp'}),
+            ('ci-https', tls_port, 'http', {'type': 'tls', 'tls': {
+                'certFile': str(root / 'gost-cert/cert.pem'),
+                'keyFile': str(root / 'gost-cert/key.pem')}}),
+        ):
+            services.append({'name': name, 'addr': address + ':' + str(listen_port),
+                             'handler': {'type': handler, 'auth': {
+                                 'username': username, 'password': password}},
+                             'listener': listener, 'bypass': GOST_PRIVATE_BYPASS,
+                             'resolver': GOST_PUBLIC_RESOLVER})
         config = {
-            'services': [{'name': 'ci-http', 'addr': address + ':' + str(port),
-                          'handler': {'type': 'http', 'auth': {
-                              'username': username, 'password': password}},
-                          'listener': {'type': 'tcp'}, 'bypass': GOST_PRIVATE_BYPASS,
-                          'resolver': GOST_PUBLIC_RESOLVER}],
+            'services': services,
             'resolvers': [{'name': GOST_PUBLIC_RESOLVER,
                            'nameservers': [{'addr': addr} for addr in GOST_PUBLIC_DNS]}],
             'bypasses': [{'name': GOST_PRIVATE_BYPASS,
@@ -474,10 +486,21 @@ def exercise_gost_security(root, work, stage):
         auth = base64.b64encode((username + ':' + password).encode('ascii')).decode('ascii')
         wrong = base64.b64encode((username + ':wrong').encode('ascii')).decode('ascii')
 
-        def connect(target, target_port, credential):
-            sock = socket.create_connection((address, port), timeout=8,
+        tls_cert = ssl.PEM_cert_to_DER_cert((root / 'gost-cert/cert.pem').read_text())
+        tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        # Trust only the generated test certificate via an exact DER pin.
+        # This context is confined to the disposable local acceptance fixture.
+        tls_context.check_hostname = False
+        tls_context.verify_mode = ssl.CERT_NONE
+
+        def connect(target, target_port, credential, *, tls=False):
+            sock = socket.create_connection((address, tls_port if tls else port), timeout=8,
                                             source_address=(address, 0))
             try:
+                if tls:
+                    sock = tls_context.wrap_socket(sock, server_hostname='gost-proxy')
+                    require(sock.getpeercert(binary_form=True) == tls_cert,
+                            'GOST HTTPS test certificate mismatch')
                 host = target + ':' + str(target_port)
                 headers = ['CONNECT ' + host + ' HTTP/1.1', 'Host: ' + host]
                 if credential is not None:
@@ -541,6 +564,118 @@ def exercise_gost_security(root, work, stage):
                     require(code != 200, 'GOST accepted protected destination')
             no_connection(target, 'GOST reached protected loopback listener')
         print('PASS real GOST HTTP CONNECT: valid auth, missing/wrong auth denial, loopback destination denial', flush=True)
+        # Exercise TLS transport as well as HTTP authentication.
+        with socket.socket() as target:
+            target.bind((address, 0))
+            target.listen(4)
+            destination = target.getsockname()[1]
+            for credential in (None, wrong):
+                sock, code = connect(address, destination, credential, tls=True)
+                with sock:
+                    require(code == 407, 'HTTPS proxy accepted invalid credentials')
+                no_connection(target, 'unauthenticated HTTPS reached target')
+            sock, code = connect(address, destination, auth, tls=True)
+            with sock:
+                require(code == 200, 'valid HTTPS proxy authentication failed')
+                target.settimeout(5)
+                accepted, _ = target.accept()
+                with accepted:
+                    accepted.sendall(b'tls-gost-ci')
+                    received = b''
+                    while len(received) < 11:
+                        chunk = sock.recv(11 - len(received))
+                        if not chunk:
+                            break
+                        received += chunk
+                    require(received == b'tls-gost-ci',
+                            'HTTPS proxy data transfer failed')
+        with socket.socket() as target:
+            target.bind(('127.0.0.1', 0))
+            target.listen(1)
+            try:
+                sock, code = connect('127.0.0.1', target.getsockname()[1], auth, tls=True)
+            except OSError:
+                pass
+            else:
+                with sock:
+                    require(code != 200, 'HTTPS proxy accepted protected destination')
+            no_connection(target, 'HTTPS proxy reached protected loopback listener')
+        print('PASS real GOST HTTPS CONNECT: pinned TLS, auth and destination denial', flush=True)
+
+        def socks_connect(target, target_port, credential):
+            sock = socket.create_connection((address, socks_port), timeout=8,
+                                            source_address=(address, 0))
+            try:
+                sock.sendall(b'\x05\x01\x02' if credential is not None else b'\x05\x01\x00')
+                method = sock.recv(2, socket.MSG_WAITALL)
+                if credential is None:
+                    require(method != b'\x05\x00', 'SOCKS5 accepted no-auth method')
+                    return sock, False
+                require(method == b'\x05\x02', 'SOCKS5 user/password method missing')
+                user = username.encode('ascii')
+                secret = credential.encode('ascii')
+                sock.sendall(b'\x01' + bytes([len(user)]) + user + bytes([len(secret)]) + secret)
+                response = sock.recv(2, socket.MSG_WAITALL)
+                if credential != password:
+                    require(response != b'\x01\x00', 'SOCKS5 accepted incorrect password')
+                    return sock, False
+                require(response == b'\x01\x00', 'SOCKS5 rejected valid credentials')
+                sock.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(target)
+                             + target_port.to_bytes(2, 'big'))
+                header = sock.recv(4, socket.MSG_WAITALL)
+                if not header:
+                    return sock, False
+                require(len(header) == 4 and header[0] == 5, 'invalid SOCKS5 response')
+                if header[1] != 0:
+                    return sock, False
+                atyp = header[3]
+                if atyp == 1:
+                    size = 4
+                elif atyp == 4:
+                    size = 16
+                elif atyp == 3:
+                    raw = sock.recv(1, socket.MSG_WAITALL)
+                    require(len(raw) == 1, 'incomplete SOCKS5 bound address')
+                    size = raw[0]
+                else:
+                    raise RuntimeError('invalid SOCKS5 bound address type')
+                require(len(sock.recv(size + 2, socket.MSG_WAITALL)) == size + 2,
+                        'incomplete SOCKS5 bound address')
+                return sock, True
+            except BaseException:
+                sock.close()
+                raise
+
+        with socket.socket() as target:
+            target.bind((address, 0))
+            target.listen(4)
+            destination = target.getsockname()[1]
+            for credential in (None, 'wrong'):
+                sock, accepted = socks_connect(address, destination, credential)
+                with sock:
+                    require(not accepted, 'SOCKS5 accepted invalid credentials')
+                no_connection(target, 'unauthenticated SOCKS5 reached target')
+            sock, accepted = socks_connect(address, destination, password)
+            with sock:
+                require(accepted, 'valid SOCKS5 tunnel rejected')
+                target.settimeout(5)
+                peer, _ = target.accept()
+                with peer:
+                    peer.sendall(b'socks-gost-ci')
+                    require(sock.recv(13, socket.MSG_WAITALL) == b'socks-gost-ci',
+                            'SOCKS5 proxy data transfer failed')
+        with socket.socket() as target:
+            target.bind(('127.0.0.1', 0))
+            target.listen(1)
+            try:
+                sock, accepted = socks_connect('127.0.0.1', target.getsockname()[1], password)
+            except OSError:
+                pass
+            else:
+                with sock:
+                    require(not accepted, 'SOCKS5 accepted protected destination')
+            no_connection(target, 'SOCKS5 reached protected loopback listener')
+        print('PASS real GOST SOCKS5: user/password auth, data transfer, destination denial', flush=True)
     finally:
         # Stop before removing the address; outer cleanup retains its fence
         # if the service cannot be stopped.
