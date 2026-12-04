@@ -1347,7 +1347,7 @@ def exercise_singbox_security(root, work):
 
 
 def exercise_portal_http(root):
-    """Real local HTTP management authentication and non-mutating API checks."""
+    """Real local HTTP authentication and customer management acceptance."""
     portal = read_json(root, 'portal.json')
     access = read_json(root, 'portal-access.json')
     prefix = '/' + portal['token'] + '/'
@@ -1407,6 +1407,106 @@ def exercise_portal_http(root):
     require(not os.path.lexists(root / 'gcp-node-manager.json') and
             not os.path.lexists(root / 'gcp-node-manager-state'),
             'invalid request unexpectedly created GCP policy')
+    # Exercise actual management mutations on the disposable current node.
+    # Do not persist any fixture credentials in CI output, and do not mutate
+    # the administrator or any production account.
+    user_id = 'ci_web_' + secrets.token_hex(6)
+    password = secrets.token_hex(24)
+    before = credential_state(root)
+    form_headers = dict(session, **{'Content-Type': 'application/x-www-form-urlencoded'})
+    form_data = {'action': 'create', 'user_id': user_id, 'password': password,
+                 'duration_days': '2', 'traffic_gb': '1', 'ip_limit': '0',
+                 'note': 'isolated management acceptance'}
+
+    def web_user(fields, expected, *, authenticated=True):
+        hdr = form_headers if authenticated else {
+            'Content-Type': 'application/x-www-form-urlencoded'}
+        status, response_headers, _ = request('POST', prefix + 'manage-user',
+                                                body=urlencode(fields), headers=hdr)
+        require(status == expected,
+                'unexpected web user action status: ' + str(status) +
+                ' expected=' + str(expected))
+        if expected == 302:
+            require(response_headers.get('Location') == prefix + '#users',
+                    'wrong management redirect')
+
+    def user_record():
+        record = read_json(root, 'portal.json')['users'].get(user_id)
+        require(isinstance(record, dict), 'managed fixture user missing from disk')
+        return record
+
+    def user_auth(expected):
+        result = json_request(portal['port'], '/auth', body={
+            'auth': password, 'addr': '127.0.0.1:12347', 'tx': 0})
+        require(result.get('ok') is expected, 'fixture user authentication mismatch')
+
+    def api_user(action, fields, expected=200, *, authenticated=True):
+        headers = {'Content-Type': 'application/json'}
+        if authenticated:
+            headers['Authorization'] = 'Bearer ' + portal['api_key']
+        status, _, payload = request('POST', '/api/v1/users/' + action,
+                                     body=json.dumps(fields), headers=headers)
+        require(status == expected, 'unexpected user API status for ' + action +
+                ': ' + str(status) + ' expected=' + str(expected))
+        if expected == 200:
+            data = json.loads(payload)
+            require(data.get('ok') is True, 'authenticated user API mutation failed')
+            return data
+
+    web_user(form_data, 401, authenticated=False)
+    require(user_id not in read_json(root, 'portal.json')['users'],
+            'anonymous web mutation persisted')
+    web_user(dict(form_data, user_id='placeholder'), 400)
+    web_user(dict(form_data, duration_days='0'), 400)
+    web_user(form_data, 302)
+    created = user_record()
+    require(created['password'] == password and created['status'] == 'active' and
+            created['limit_bytes'] == 1024**3 and created['used_bytes'] == 0 and
+            created['ip_limit'] == 0 and
+            abs(created['expires_at'] - int(time.time()) - 2 * 86400) < 120,
+            'web creation did not persist expected user limits')
+    user_auth(True)
+    web_user(dict(form_data, password=secrets.token_hex(24), traffic_gb='2'), 409)
+    require(all(user_record()[key] == created[key] for key in
+                ('password', 'limit_bytes', 'expires_at', 'created_at', 'status')),
+            'duplicate web creation changed existing customer')
+
+    api_user('set_status', {'user_id': user_id, 'active': False}, 401,
+             authenticated=False)
+    require(user_record()['status'] == 'active', 'anonymous API disabled user')
+    disabled = api_user('set_status', {'user_id': user_id, 'active': False})
+    require(disabled.get('access_revoked') is True and
+            disabled.get('changed') is True and user_record()['status'] == 'disabled',
+            'disable did not confirm revocation')
+    user_auth(False)
+
+    renewed = api_user('renew', {'user_id': user_id, 'extend_days': 1,
+                                 'add_traffic_gb': 1})
+    record = user_record()
+    require(renewed.get('status') == 'disabled' and record['status'] == 'disabled' and
+            record['expires_at'] == created['expires_at'] + 86400 and
+            record['limit_bytes'] == 2 * 1024**3 and record['password'] == password and
+            record['used_bytes'] >= created['used_bytes'],
+            'renewal reset quota, identity or disabled status')
+    user_auth(False)
+
+    enabled = api_user('set_status', {'user_id': user_id, 'active': True})
+    require(enabled.get('changed') is True and user_record()['status'] == 'active',
+            'enable did not restore customer')
+    user_auth(True)
+    web_user({'action': 'delete', 'user_id': 'admin_master'}, 400)
+    web_user({'action': 'delete', 'user_id': user_id}, 302)
+    require(user_id not in read_json(root, 'portal.json')['users'],
+            'deleted fixture user remains on disk')
+    user_auth(False)
+    web_user({'action': 'delete', 'user_id': user_id}, 404)
+    require(credential_state(root) == before, 'management mutation changed node identity')
+    require(json_request(portal['port'], '/auth', body={
+        'auth': before['master_password'], 'addr': '127.0.0.1:12345', 'tx': 0
+    }).get('ok') is True, 'management mutation affected master authentication')
+    print('PASS real web customer create/conflict/delete, API disable/renew/enable, '
+          'persistent state, master protection and authentication', flush=True)
+
     code, _, _ = request('POST', prefix + 'logout', body=b'', headers=session)
     require(code == 302, 'portal logout failed')
     code, _, _ = request('GET', quota_path, headers=session)
