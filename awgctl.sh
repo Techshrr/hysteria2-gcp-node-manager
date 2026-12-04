@@ -960,6 +960,7 @@ RemainAfterExit=yes
 # 显式指定用户态实现，避免 awg-quick 依赖 PATH 查找而静默失败
 Environment=WG_QUICK_USERSPACE_IMPLEMENTATION=${AWG_GO_BIN}
 Environment=WG_ENDPOINT_RESOLUTION_RETRIES=infinity
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
 ExecStart=${AWG_QUICK_BIN} up ${AWG_LINK}
 ExecStop=${AWG_QUICK_BIN} down ${AWG_LINK}
 ExecReload=/bin/bash -c 'exec ${AWG_BIN} syncconf ${AWG_LINK} <(exec ${AWG_QUICK_BIN} strip ${AWG_LINK})'

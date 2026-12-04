@@ -369,6 +369,7 @@ GOST_UNIT_CONTENT = (
     '\n'
     '[Service]\n'
     'Type=simple\n'
+    "ExecStartPre=/usr/bin/python3 -I -B -c \"import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None\"\n"
     'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
     '# 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件\n'
     'ExecReload=/bin/kill -HUP $MAINPID\n'
@@ -7222,6 +7223,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
 ExecStart=/usr/local/bin/sing-box run -c /etc/hysteria/anytls.json
 Restart=on-failure
 RestartSec=3
@@ -7723,6 +7725,7 @@ After=network.target
 [Service]
 Type=simple
 User=root
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
 ExecStart=/usr/local/bin/xray run -c /etc/hysteria/xray.json
 Restart=always
 RestartSec=3

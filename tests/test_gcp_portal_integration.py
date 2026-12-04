@@ -24,6 +24,28 @@ class GcpPortalIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_all_new_proxy_unit_templates_use_the_same_startup_gate(self):
+        import portal
+        units = (portal.GOST_UNIT_CONTENT, portal.XRAY_UNIT_CONTENT,
+                 portal.ANYTLS_UNIT_CONTENT, portal.TUIC_UNIT_CONTENT)
+        def guard(text):
+            lines = [line for line in text.splitlines()
+                     if line.startswith('ExecStartPre=') and 'enforce_startup_guard' in line]
+            self.assertEqual(len(lines), 1)
+            return lines[0]
+        expected = guard(units[0])
+        for unit in units[1:]:
+            self.assertEqual(guard(unit), expected)
+        installer = (ROOT / 'install.sh').read_text(encoding='utf-8')
+        installer_guards = [line for line in installer.splitlines()
+                            if line.startswith('ExecStartPre=') and 'enforce_startup_guard' in line]
+        self.assertEqual(installer_guards, [expected, expected])
+        self.assertEqual(guard((ROOT / 'awgctl.sh').read_text(encoding='utf-8')), expected)
+        for marker in ('.signed-portal-maintenance.json', '.signed-portal-update.json',
+                       '.signed-portal-proxy-hold.json', 'gcp-node-manager.json',
+                       'gcp-node-manager-state'):
+            self.assertIn('/etc/hysteria/' + marker, expected)
+
     def test_gcp_reason_survives_suspend_state_normalization(self):
         source = PORTAL.read_text(encoding='utf-8')
         tree = ast.parse(source)

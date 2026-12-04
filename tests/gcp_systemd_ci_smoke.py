@@ -128,6 +128,46 @@ def main():
                 raise RuntimeError('missing policy startup guard allowed service')
             stop()
             print('Real GCP startup guard smoke passed: healthy ledger, over-limit ledger, missing policy.')
+            # Use the actual generated new-proxy unit command (all six
+            # templates are checked for byte identity by the regression suite).
+            # Replace only the fixture root; the test unit runs sleep, not a
+            # network protocol. Retained state and signed holds must refuse
+            # start even when the quota itself has not been configured.
+            from portal import GOST_UNIT_CONTENT
+            prestart = [line for line in GOST_UNIT_CONTENT.splitlines()
+                        if line.startswith('ExecStartPre=') and 'enforce_startup_guard' in line]
+            if len(prestart) != 1:
+                raise RuntimeError('new proxy startup guard missing')
+            gate.write_bytes(('[Service]\n' + prestart[0] + '\n').encode('ascii')
+                             .replace(b'/etc/hysteria', directory.encode()))
+            cmd('install', '-m', '0644', str(gate), dropdir + '/90-gate.conf')
+            cmd('systemctl', 'daemon-reload')
+            def refuse(label):
+                if cmd('systemctl', 'start', unit, check=False).returncode == 0 or active():
+                    raise RuntimeError('new proxy guard allowed ' + label)
+                stop()
+            refuse('orphaned state')
+            # This directory is a synthetic test fixture only.
+            shutil.rmtree(state_path)
+            cmd('systemctl', 'start', unit)
+            if not active():
+                raise RuntimeError('new proxy guard blocked never-configured node')
+            stop()
+            for marker in (MAINTENANCE, JOURNAL, PROXY_HOLD):
+                path_marker = root / marker
+                path_marker.symlink_to(root / 'absent-marker')
+                refuse(marker)
+                path_marker.unlink()
+            save_config(config_path, config)
+            state = initialize_state(config, state_path)
+            cmd('systemctl', 'start', unit)
+            if not active():
+                raise RuntimeError('new proxy guard blocked healthy configured node')
+            stop()
+            with StateStore(state_path).locked():
+                StateStore(state_path).save(CycleState(state.sample, CycleLedger(raw_tx=config['limit_bytes'])))
+            refuse('exhausted ledger')
+            print('Real new-proxy unit guard smoke passed: no policy, signed holds, orphan state, healthy and exhausted ledger.')
         finally:
             cmd('systemctl', 'stop', unit, check=False)
             cmd('systemctl', 'reset-failed', unit, check=False)
