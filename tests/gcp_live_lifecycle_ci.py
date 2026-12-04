@@ -40,6 +40,44 @@ def cmd(*args, timeout=45, input=None):
     return result.stdout
 
 
+def lifecycle_unit_status(unit):
+    """Only non-secret systemd state fields; never emit logs or command lines."""
+    require(unit in ('hysteria-server.service', 'hysteria-portal.service'),
+            'unexpected lifecycle diagnostic unit')
+    fields = ('ActiveState', 'SubState', 'Result', 'AssertResult', 'ConditionResult')
+    raw = cmd('/usr/bin/systemctl', 'show', '--no-pager',
+              '--property=' + ','.join(fields), unit).decode('ascii', errors='replace')
+    values = {}
+    for line in raw.splitlines():
+        key, sep, value = line.partition('=')
+        require(sep and key in fields and key not in values and
+                value.isascii() and len(value) <= 64 and
+                all(c.isalnum() or c in '-_' for c in value),
+                'unexpected lifecycle systemd diagnostic value')
+        values[key] = value
+    require(set(values) == set(fields), 'incomplete lifecycle diagnostics')
+    return values
+
+
+def reset_planned_lifecycle_budget(maintenance, root, unit_names):
+    """Fresh budget before deliberate churn, never recovery after a failed start."""
+    from gcp_node.release_update import MAINTENANCE, JOURNAL, PROXY_HOLD
+    require(not any(os.path.lexists(root / n) for n in (MAINTENANCE, JOURNAL, PROXY_HOLD)),
+            'cannot reset test start budget with operation pending')
+    for unit in unit_names:
+        require(unit in ('hysteria-server.service', 'hysteria-portal.service'),
+                'unexpected planned lifecycle unit')
+        status = maintenance._show(unit)
+        require(status['ActiveState'] == 'active' and not status['Job'],
+                'planned lifecycle baseline must be active')
+        require(lifecycle_unit_status(unit)['Result'] == 'success',
+                'cannot reset failed lifecycle baseline')
+        cmd('/usr/bin/systemctl', 'reset-failed', unit)
+        status = maintenance._show(unit)
+        require(status['ActiveState'] == 'active' and not status['Job'],
+                'planned budget reset altered active service')
+
+
 def wait_for(predicate, label, timeout=25):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -1467,15 +1505,20 @@ def main():
                 exercise_fresh_core_guard(root, maintenance)
                 return
             for label, previous, candidate in (('upgrade', old, new), ('rollback', new, old)):
-                phase = label
-                print('RUN signed ' + phase, flush=True)
+                phase = label + ': reset planned test start budget'
+                print('RUN signed ' + label, flush=True)
+                reset_planned_lifecycle_budget(maintenance, root,
+                                               ('hysteria-server.service', 'hysteria-portal.service'))
+                phase = label + ': enter maintenance'
                 marker = maintenance.enter()
                 require(set(marker['active']) == {'hysteria-server.service', 'hysteria-portal.service'},
                         'unexpected previously active service set')
                 require(maintenance.quiesced(), 'actual service quiescence failed')
+                phase = label + ': verify and apply signed code'
                 result = updater.apply(previous, candidate, previous_version=version,
                     candidate_version=version, quiesced=maintenance.quiesced, validate=offline_validate)
                 require(result == hashlib.sha256(candidate[0]).hexdigest(), 'wrong installed release')
+                phase = label + ': leave maintenance with proxy hold'
                 maintenance.leave(candidate, version=version)
                 require((root / PROXY_HOLD).exists(), 'proxy hold missing')
                 from gcp_node.release_update import GCP_START_DROPIN, GCP_OPTIONAL_START_DATA
@@ -1486,17 +1529,25 @@ def main():
                 else:
                     require(not os.path.lexists(boot_gate),
                             'obsolete optional guard survived legacy rollback')
+                phase = label + ': verify held start refusal'
                 held_start = subprocess.run(['/usr/bin/systemctl', 'start', 'hysteria-server.service'],
                                             capture_output=True, timeout=45)
                 require(held_start.returncode != 0, 'held core unexpectedly started')
+                held_status = lifecycle_unit_status('hysteria-server.service')
+                require(held_status['AssertResult'] == 'no' and
+                        held_status['Result'] != 'start-limit-hit',
+                        'held start did not fail at the systemd assertion')
                 # A rejected start must not leave a queued automatic retry.
                 # Do not reset or stop the unit here: that would conceal the bug.
                 require(maintenance._stopped(maintenance._show('hysteria-server.service')),
                         'held core entered an automatic restart cycle')
+                phase = label + ': resume portal'
                 maintenance.resume_portal(candidate, version=version)
+                phase = label + ': release proxy hold'
                 released = maintenance.release_proxies(candidate, version=version)
                 require(released['previously_active_proxies'] == ['hysteria-server.service'],
                         'unexpected proxy resumption scope')
+                phase = label + ': start released core'
                 cmd('/usr/bin/systemctl', 'start', 'hysteria-server.service')
                 wait_for(lambda: subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet',
                          'hysteria-server.service'], capture_output=True, timeout=5).returncode == 0,
@@ -1504,6 +1555,7 @@ def main():
                 require(not any(os.path.lexists(root / name) for name in (MAINTENANCE, JOURNAL, PROXY_HOLD)),
                         'unexpected unfinished operation')
                 require(credential_state(root) == before, 'host config or credentials changed')
+                phase = label + ': real connection and authentication'
                 test_real_connection(root, work, label)
                 if label == 'upgrade':
                     phase = 'encrypted backup and configuration recovery'
@@ -1560,6 +1612,14 @@ def main():
             exercise_orphaned_gcp_state(root)
     except Exception as error:
         print('FAIL phase=' + phase + ' class=' + type(error).__name__, file=sys.stderr, flush=True)
+        if fenced and mode == 'lifecycle':
+            for unit in ('hysteria-server.service', 'hysteria-portal.service'):
+                try:
+                    print('systemd state ' + unit + ': ' +
+                          json.dumps(lifecycle_unit_status(unit), sort_keys=True),
+                          file=sys.stderr, flush=True)
+                except Exception:
+                    print('systemd state unavailable for ' + unit, file=sys.stderr, flush=True)
         if isinstance(error, RuntimeError):
             # Product installer raises specific sanitized errors; do not
             # expose a subprocess's stdout or credentials.
