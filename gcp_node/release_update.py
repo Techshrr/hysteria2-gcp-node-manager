@@ -314,6 +314,12 @@ GCP_START_DATA = (
     'ExecStartPre=/usr/bin/python3 -I -B -c "import sys; sys.path.insert(0, \'/etc/hysteria\'); '
     'from gcp_node.runtime import enforce_startup_guard; enforce_startup_guard()"\n'
 ).encode('ascii')
+GCP_OPTIONAL_START_DATA = (
+    '# Managed GCP quota startup guard; allow only never-configured or verified nodes.\n'
+    '[Service]\n'
+    'ExecStartPre=/usr/bin/python3 -I -B -c "import sys; sys.path.insert(0, \'/etc/hysteria\'); '
+    'from gcp_node.runtime import enforce_optional_startup_guard; enforce_optional_startup_guard()"\n'
+).encode('ascii')
 UNITS = {
     'hysteria-portal.service': '/usr/bin/python3 /etc/hysteria/portal.py serve /etc/hysteria/portal.json',
     'hysteria-server.service': '/usr/local/bin/hysteria server -c /etc/hysteria/config.yaml',
@@ -527,7 +533,7 @@ class SystemdMaintenance:
             allowed = {str(gate)}
             startup_gate = gate.parent / GCP_START_DROPIN
             if unit != PORTAL_UNIT and os.path.lexists(startup_gate):
-                if _read(startup_gate, 4096) != (GCP_START_DATA, 0o644):
+                if _read(startup_gate, 4096) not in ((GCP_START_DATA, 0o644), (GCP_OPTIONAL_START_DATA, 0o644)):
                     raise ValueError('foreign GCP startup guard: ' + unit)
                 allowed.add(str(startup_gate))
             if unit == 'hysteria-server.service':
@@ -675,7 +681,7 @@ class SystemdMaintenance:
             return False
 
     def _migrate_startup_guards(self, files):
-        """Remove obsolete owned guards only while persistent maintenance holds.
+        """Provision or migrate owned guards only while persistent maintenance holds.
 
         An older signed runtime cannot enforce the new startup guard. Never
         remove that protection for an enabled, malformed or ambiguous policy.
@@ -687,10 +693,8 @@ class SystemdMaintenance:
         gates = [self._gate_path(unit).parent / GCP_START_DROPIN
                  for unit in units if unit != PORTAL_UNIT]
         gates = [path for path in gates if os.path.lexists(path)]
-        if not gates:
-            return []
         config = self.root / 'gcp-node-manager.json'
-        ledger = self.root / 'gcp-node-manager-state' / 'ledger.json'
+        state = self.root / 'gcp-node-manager-state'
         try:
             syntax = ast.parse(files['gcp_node/runtime.py'])
         except (KeyError, SyntaxError, ValueError):
@@ -698,13 +702,40 @@ class SystemdMaintenance:
         supports_guard = syntax is not None and any(
             isinstance(node, ast.FunctionDef) and node.name == 'enforce_startup_guard'
             for node in syntax.body)
+        supports_optional = syntax is not None and any(
+            isinstance(node, ast.FunctionDef) and node.name == 'enforce_optional_startup_guard'
+            for node in syntax.body)
+        if supports_guard and supports_optional:
+            # All owned proxy units, even currently disabled ones, receive a
+            # guard before maintenance is removed. A missing policy is allowed
+            # only when there is no retained state. Never touch user data.
+            for unit in units:
+                if unit == PORTAL_UNIT:
+                    continue
+                path = self._gate_path(unit).parent / GCP_START_DROPIN
+                if not os.path.lexists(path) or _read(path, 4096) != (GCP_OPTIONAL_START_DATA, 0o644):
+                    _replace(path, GCP_OPTIONAL_START_DATA, 0o644)
+            _must_run(self.run, 'daemon-reload')
+            if not self.quiesced():
+                raise RuntimeError('maintenance not quiescent after guard provisioning')
+            return []
+        if not gates:
+            return []
         # A missing configuration cannot be treated as disabled if accounting
         # state survives; that would conceal a damaged or removed policy.
-        if not os.path.lexists(config) and os.path.lexists(ledger):
+        if not os.path.lexists(config) and os.path.lexists(state):
             raise RuntimeError('GCP ledger without configuration; maintenance retained')
         if supports_guard and os.path.lexists(config):
             from .runtime import load_config
             load_config(config)
+            # Older signed code may support the strict guard but not its new
+            # optional entry point. Preserve protection when rolling back.
+            for path in gates:
+                if _read(path, 4096) == (GCP_OPTIONAL_START_DATA, 0o644):
+                    _replace(path, GCP_START_DATA, 0o644)
+            _must_run(self.run, 'daemon-reload')
+            if not self.quiesced():
+                raise RuntimeError('maintenance not quiescent after strict guard migration')
             return []
         reason = proxy_release_policy(self.root)
         if reason is not None:
@@ -712,7 +743,7 @@ class SystemdMaintenance:
         if not self.quiesced():
             raise RuntimeError('guard migration requires quiescent maintenance')
         for path in gates:
-            if _read(path, 4096) != (GCP_START_DATA, 0o644):
+            if _read(path, 4096) not in ((GCP_START_DATA, 0o644), (GCP_OPTIONAL_START_DATA, 0o644)):
                 raise ValueError('foreign GCP startup guard')
             path.unlink()
             _sync(path.parent)
@@ -781,6 +812,18 @@ class SystemdMaintenance:
         if any(not self._stopped(s) for name, s in units.items() if name != PORTAL_UNIT):
             raise RuntimeError('a held proxy is unexpectedly running')
         self.updater._snapshot(files)
+        try:
+            syntax = ast.parse(files['gcp_node/runtime.py'])
+        except (KeyError, SyntaxError, ValueError):
+            syntax = None
+        if syntax is not None and any(isinstance(node, ast.FunctionDef)
+                and node.name == 'enforce_optional_startup_guard' for node in syntax.body):
+            for unit, status in units.items():
+                if unit == PORTAL_UNIT:
+                    continue
+                path = self._gate_path(unit).parent / GCP_START_DROPIN
+                if str(path) not in status['DropInPaths'].split():
+                    raise RuntimeError('required GCP startup guard missing: ' + unit)
         return hold, units
 
     def _wait_portal(self, port, probe, sleep):
@@ -873,8 +916,11 @@ class SystemdMaintenance:
                     continue
                 path = self._gate_path(name).parent / GCP_START_DROPIN
                 if os.path.lexists(path):
-                    if _read(path, 4096) != (GCP_START_DATA, 0o644):
+                    current = _read(path, 4096)
+                    if current not in ((GCP_START_DATA, 0o644), (GCP_OPTIONAL_START_DATA, 0o644)):
                         raise ValueError('foreign GCP startup guard')
+                    if current != (GCP_START_DATA, 0o644):
+                        _replace(path, GCP_START_DATA, 0o644)
                 else:
                     _replace(path, GCP_START_DATA, 0o644)
             _must_run(self.run, 'daemon-reload')

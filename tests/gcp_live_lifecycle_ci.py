@@ -386,6 +386,17 @@ def exercise_orphaned_gcp_state(root):
              'portal healthy after restart', timeout=45)
     require(tripped(), 'portal restart lost GCP suspension')
     print('PASS orphaned GCP state stops real core and survives portal restart', flush=True)
+    unit = 'hysteria-server.service'
+    gate = cmd('/usr/bin/systemctl', 'show', '--property=ExecStartPre', '--value', unit)
+    require(b'enforce_optional_startup_guard' in gate, 'migrated core guard not loaded')
+    try:
+        result = subprocess.run(['/usr/bin/systemctl', 'start', unit],
+                                capture_output=True, timeout=45)
+        require(result.returncode != 0, 'migrated core started with orphaned GCP state')
+    finally:
+        cmd('/usr/bin/systemctl', 'stop', unit)
+    require(tripped(), 'migrated guard lost persisted suspension')
+    print('PASS migrated historical core refuses startup with orphaned GCP state', flush=True)
 
 
 def exercise_fresh_core_guard(root, maintenance):
@@ -504,6 +515,14 @@ def main():
                 require(result == hashlib.sha256(candidate[0]).hexdigest(), 'wrong installed release')
                 maintenance.leave(candidate, version=version)
                 require((root / PROXY_HOLD).exists(), 'proxy hold missing')
+                from gcp_node.release_update import GCP_START_DROPIN, GCP_OPTIONAL_START_DATA
+                boot_gate = Path('/etc/systemd/system/hysteria-server.service.d') / GCP_START_DROPIN
+                if label == 'upgrade':
+                    require(boot_gate.read_bytes() == GCP_OPTIONAL_START_DATA,
+                            'historical core startup guard missing after signed upgrade')
+                else:
+                    require(not os.path.lexists(boot_gate),
+                            'obsolete optional guard survived legacy rollback')
                 held_start = subprocess.run(['/usr/bin/systemctl', 'start', 'hysteria-server.service'],
                                             capture_output=True, timeout=45)
                 require(held_start.returncode != 0, 'held core unexpectedly started')

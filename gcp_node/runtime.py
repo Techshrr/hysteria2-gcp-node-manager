@@ -285,6 +285,23 @@ def enforce_startup_guard():
         raise SystemExit('GCP proxy startup refused: quota evidence unavailable or unsafe') from None
 
 
+def enforce_optional_startup_guard(*, config_path=Path('/etc/hysteria/gcp-node-manager.json'),
+                                   state_directory=Path('/etc/hysteria/gcp-node-manager-state')):
+    """Allow a never-configured node; any retained GCP evidence requires validation."""
+    try:
+        present = []
+        for path in (config_path, state_directory):
+            try:
+                Path(path).lstat()
+                present.append(True)
+            except FileNotFoundError:
+                present.append(False)
+        if any(present):
+            startup_check(config_path, state_directory)
+    except Exception:
+        raise SystemExit('GCP proxy startup refused: quota evidence unavailable or unsafe') from None
+
+
 def identity_matches(identity, stored):
     if not isinstance(identity, ComputeIdentity) or not isinstance(stored, dict):
         return False

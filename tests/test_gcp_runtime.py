@@ -249,6 +249,21 @@ class GcpRuntimeTests(unittest.TestCase):
         self.assertEqual(trips, [True])
         self.assertEqual(read_status(self.config_path, self.state_dir)['used_bytes'], 0)
 
+    def test_optional_startup_guard_only_allows_no_evidence_or_valid_policy(self):
+        from gcp_node.runtime import enforce_optional_startup_guard
+        self.state_dir.rmdir()
+        kwargs = dict(config_path=self.config_path, state_directory=self.state_dir)
+        enforce_optional_startup_guard(**kwargs)
+        self.state_dir.mkdir(mode=0o700)
+        with self.assertRaises(SystemExit):
+            enforce_optional_startup_guard(**kwargs)
+        save_config(self.config_path, make_config(enabled=False))
+        enforce_optional_startup_guard(**kwargs)
+        self.config_path.unlink()
+        self.config_path.symlink_to(self.root / 'missing')
+        with self.assertRaises(SystemExit):
+            enforce_optional_startup_guard(**kwargs)
+
     def test_manual_reset_requires_explicit_confirmation(self):
         config = make_config()
         state = initialize_state(config, self.state_dir, sample_reader=lambda names: sample(100))

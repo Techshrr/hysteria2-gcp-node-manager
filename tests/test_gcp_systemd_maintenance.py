@@ -7,6 +7,7 @@ import hashlib
 from gcp_node.release_update import (
     DROPIN, DROPIN_DATA, PROXY_DROPIN_DATA, PROXY_HOLD, JOURNAL, MAINTENANCE,
     PORTAL_UNIT, UNITS, SystemdMaintenance, GCP_START_DROPIN, GCP_START_DATA,
+    GCP_OPTIONAL_START_DATA,
     SELFHEAL_UNIT, SELFHEAL_EXEC, LEGACY_PROXY_DROPIN_DATA,
 )
 import test_gcp_release_update as fixtures
@@ -325,6 +326,48 @@ class SystemdMaintenanceTests(unittest.TestCase):
         self.assertTrue((self.node / MAINTENANCE).exists())
         self.assertFalse((self.node / PROXY_HOLD).exists())
         self.assertTrue((self.systemd / 'hysteria-server.service.d' / GCP_START_DROPIN).exists())
+
+    def test_upgrade_provisions_optional_guards_and_safe_rollback_removes_them(self):
+        from gcp_node.release_bundle import REQUIRED
+        runtime = (Path(__file__).resolve().parents[1] / 'gcp_node/runtime.py').read_bytes()
+        self.new, self.new_files = self.package('b', REQUIRED,
+                                               overrides={'gcp_node/runtime.py': runtime})
+        self.old, self.old_files = self.package('a', REQUIRED)
+        for name in fixtures.MANAGED:
+            path = self.node / name
+            path.write_bytes(self.old_files[name])
+            path.chmod(0o600 if name == 'portal.py' else 0o644)
+        self.ledger.unlink()
+        self.config.write_text(json.dumps({'port': 12345, 'traffic_suspend': {'suspended': False},
+                                           'node_traffic_quota': {'enabled': False}}))
+        before = self.config.read_bytes()
+        self.maintenance.enter()
+        self.updater.apply(self.old, self.new, **self.args(quiesced=self.maintenance.quiesced))
+        self.maintenance.leave(self.new, version=VERSION, validate=lambda _: True)
+        self.assertTrue((self.node / PROXY_HOLD).exists())
+        for name in self.states:
+            gate = self.systemd / (name + '.d') / GCP_START_DROPIN
+            if name == PORTAL_UNIT:
+                self.assertFalse(gate.exists())
+            else:
+                self.assertEqual(gate.read_bytes(), GCP_OPTIONAL_START_DATA)
+        gate = self.systemd / 'hysteria-server.service.d' / GCP_START_DROPIN
+        gate.unlink()
+        with self.assertRaisesRegex(RuntimeError, 'required GCP startup guard missing'):
+            self.maintenance.resume_portal(self.new, version=VERSION, probe=lambda _: True)
+        self.assertTrue((self.node / PROXY_HOLD).exists())
+        self.maintenance.enter()
+        self.maintenance.leave(self.new, version=VERSION, validate=lambda _: True)
+        self.assertEqual(gate.read_bytes(), GCP_OPTIONAL_START_DATA)
+        self.maintenance.enter()
+        self.updater.apply(self.new, self.old, **self.args(quiesced=self.maintenance.quiesced))
+        result = self.maintenance.leave(self.old, version=VERSION, validate=lambda _: True)
+        self.assertEqual(result['obsolete_startup_guards_removed'],
+                         ['hy2-tuic.service', 'hysteria-server.service'])
+        self.assertTrue((self.node / PROXY_HOLD).exists())
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertFalse(self.ledger.exists())
+        self.assertFalse(any(c[0] == 'start' for c in self.commands))
 
     def test_legacy_proxy_gate_is_upgraded(self):
         path = self.systemd / 'hysteria-server.service.d' / DROPIN
