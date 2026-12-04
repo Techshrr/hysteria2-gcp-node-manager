@@ -689,15 +689,15 @@ def exercise_gost_security(root, work, stage):
 def exercise_xray_security(root, work):
     """Real pinned Xray core and product routing/config transaction.
 
-    Test VMess TCP, VMess WebSocket/TLS and VLESS Encryption with TLS.
-    No public certificate, external decoy or external DNS lookup is needed.
-    This does not exercise Reality or the Web endpoint.
+    Test VMess TCP, VMess WebSocket/TLS, VLESS Encryption/TLS and Reality.
+    All protocol targets, including the Reality TLS fixture, are local.
+    This does not exercise the Web management endpoint.
     """
     from portal import (install_xray_binary, write_xray_unit,
                         add_private_network_guard, apply_xray_config_transaction,
                         vmess_clients, vmess_uuid_for_user, VMESS_INBOUND_TAG,
                         vlessenc_clients, reality_uuid_for_user, VLESSENC_INBOUND_TAG,
-                        generate_vless_encryption_pair)
+                        generate_vless_encryption_pair, reality_clients, REALITY_INBOUND_TAG)
     unit = 'xray.service'
     binary = '/usr/local/bin/xray'
     address = '192.0.2.11'
@@ -705,6 +705,7 @@ def exercise_xray_security(root, work):
             and not os.path.lexists('/etc/systemd/system/xray.service'),
             'unexpected pre-existing Xray installation')
     cmd('/usr/sbin/ip', 'address', 'add', address + '/32', 'dev', 'lo')
+    decoy = None
     try:
         ok, _ = install_xray_binary()
         require(ok, 'official checksum-verified Xray installation failed')
@@ -763,7 +764,8 @@ def exercise_xray_security(root, work):
 
         @contextlib.contextmanager
         def client(identity, *, transport='tcp', trust=True, hostname=None,
-                   path_override=None, encryption_override=None):
+                   path_override=None, encryption_override=None,
+                   reality_key_override=None, short_id_override=None):
             port = free_port(socket.SOCK_STREAM)
             client_config = {
                 'log': {'loglevel': 'warning'},
@@ -779,6 +781,18 @@ def exercise_xray_security(root, work):
                 client_config['outbounds'][0]['settings']['vnext'][0]['users'] = [{
                     'id': identity, 'encryption': encryption_override or encryption,
                 }]
+            if transport == 'reality':
+                client_config['outbounds'][0]['protocol'] = 'vless'
+                client_config['outbounds'][0]['settings']['vnext'][0]['users'] = [{
+                    'id': identity, 'encryption': 'none', 'flow': 'xtls-rprx-vision',
+                }]
+                client_config['outbounds'][0]['streamSettings'] = {
+                    'network': 'tcp', 'security': 'reality',
+                    'realitySettings': {'serverName': hostname or dns_name,
+                                        'fingerprint': 'chrome',
+                                        'password': reality_key_override or public_key,
+                                        'shortId': short_id_override or short_id},
+                }
             if transport in ('ws', 'vlessenc'):
                 tls = {'serverName': hostname or dns_name, 'disableSystemRoot': True}
                 if trust:
@@ -867,7 +881,7 @@ def exercise_xray_security(root, work):
                 accepted.close()
                 raise RuntimeError('denied Xray request reached test target')
 
-        for transport in ('tcp', 'ws', 'vlessenc'):
+        for transport in ('tcp', 'ws', 'vlessenc', 'reality'):
             if transport == 'ws':
                 config['inbounds'][0]['streamSettings'] = {
                     'network': 'ws', 'security': 'tls',
@@ -906,6 +920,63 @@ def exercise_xray_security(root, work):
                     raise RuntimeError('real VLESS Encryption transaction failed: ' +
                                        type(error).__name__) from None
                 require(active(), 'VLESS Encryption service not active')
+            if transport == 'reality':
+                def key_pair():
+                    output = cmd(binary, 'x25519').decode('ascii')
+                    private, public = '', ''
+                    for line in output.splitlines():
+                        if 'PrivateKey:' in line:
+                            private = line.split('PrivateKey:', 1)[1].strip()
+                        elif 'Password (PublicKey):' in line or 'PublicKey:' in line:
+                            public = line.split(':', 1)[1].strip()
+                    require(bool(private and public), 'Xray X25519 test key generation failed')
+                    return private, public
+
+                private_key, public_key = key_pair()
+                _, unrelated_public_key = key_pair()
+                require(public_key != unrelated_public_key, 'test public keys unexpectedly identical')
+                short_id = secrets.token_hex(4)
+                unrelated_short_id = ('0' if short_id[0] != '0' else '1') + short_id[1:]
+                decoy_port = free_port(socket.SOCK_STREAM)
+                # No third-party target: use a local TLS 1.3 fixture whose
+                # certificate and hostname were verified above.
+                with (work / 'xray-local-tls.log').open('wb') as log:
+                    decoy = subprocess.Popen([
+                        '/usr/bin/openssl', 's_server', '-accept', '127.0.0.1:' + str(decoy_port),
+                        '-cert', str(leaf), '-key', str(leaf_key), '-tls1_3',
+                        '-alpn', 'h2,http/1.1', '-www', '-quiet'],
+                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+                tls_context = ssl.create_default_context(cafile=str(ca))
+                tls_context.minimum_version = ssl.TLSVersion.TLSv1_3
+                tls_context.set_alpn_protocols(['h2'])
+                def tls_ready():
+                    if decoy.poll() is not None:
+                        raise RuntimeError('local Reality TLS fixture exited early')
+                    with socket.create_connection(('127.0.0.1', decoy_port), timeout=2) as raw:
+                        with tls_context.wrap_socket(raw, server_hostname=dns_name) as secured:
+                            return (secured.version() == 'TLSv1.3' and
+                                    secured.selected_alpn_protocol() == 'h2')
+                wait_for(tls_ready, 'local Reality TLS fixture')
+                clients = reality_clients(read_json(root, 'portal.json'))
+                uid = reality_uuid_for_user('admin_master')
+                require(any(c['id'] == uid for c in clients), 'master Reality fixture not eligible')
+                config['inbounds'][0] = {
+                    'tag': REALITY_INBOUND_TAG, 'listen': '127.0.0.1',
+                    'port': server_port, 'protocol': 'vless',
+                    'settings': {'clients': clients, 'decryption': 'none'},
+                    'streamSettings': {'network': 'tcp', 'security': 'reality',
+                                       'realitySettings': {
+                                           'show': False, 'dest': '127.0.0.1:' + str(decoy_port),
+                                           'xver': 0, 'serverNames': [dns_name],
+                                           'privateKey': private_key, 'shortIds': [short_id]}},
+                    'sniffing': {'enabled': True, 'destOverride': ['http', 'tls', 'quic']},
+                }
+                try:
+                    apply_xray_config_transaction(config, enable=False)
+                except Exception as error:
+                    raise RuntimeError('real Reality transaction failed: ' +
+                                       type(error).__name__) from None
+                require(active(), 'Reality service not active')
             with socket.socket() as target:
                 target.bind((address, 0))
                 target.listen(4)
@@ -936,6 +1007,13 @@ def exercise_xray_security(root, work):
                         with client(uid, transport=transport, **options) as port:
                             deny(port, address, [target])
                     print('PASS real Xray VLESS Encryption: unrelated key, untrusted CA and wrong hostname denied', flush=True)
+                if transport == 'reality':
+                    for options in ({'reality_key_override': unrelated_public_key},
+                                    {'short_id_override': unrelated_short_id}):
+                        with client(uid, transport=transport, **options) as port:
+                            deny(port, address, [target])
+                    require(decoy.poll() is None, 'local Reality TLS fixture exited')
+                    print('PASS real Xray Reality: unrelated key and short ID denied', flush=True)
             with client(uid, transport=transport) as port, contextlib.ExitStack() as stack:
                 ipv4 = stack.enter_context(socket.socket())
                 ipv4.bind(('127.0.0.1', 0))
@@ -955,7 +1033,8 @@ def exercise_xray_security(root, work):
                 deny(port, '127.0.0.1', targets)
                 deny(port, 'localhost', targets)
             require(active(), 'Xray service failed during acceptance')
-            label = 'VLESS Encryption/TLS' if transport == 'vlessenc' else 'VMess ' + transport.upper()
+            label = {'vlessenc': 'VLESS Encryption/TLS', 'reality': 'Reality'}.get(
+                transport, 'VMess ' + transport.upper())
             print('PASS real Xray ' + label +
                   ': bidirectional transfer, wrong UUID denial, literal and localhost destination denial', flush=True)
 
@@ -973,6 +1052,13 @@ def exercise_xray_security(root, work):
                 'invalid Xray candidate damaged working configuration')
         print('PASS real Xray invalid candidate preflight preserves active configuration', flush=True)
     finally:
+        if decoy is not None and decoy.poll() is None:
+            decoy.terminate()
+            try:
+                decoy.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                decoy.kill()
+                decoy.wait(timeout=5)
         if os.path.lexists('/etc/systemd/system/xray.service'):
             cmd('/usr/bin/systemctl', 'stop', unit)
         cmd('/usr/sbin/ip', 'address', 'del', address + '/32', 'dev', 'lo')
