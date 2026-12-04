@@ -689,13 +689,15 @@ def exercise_gost_security(root, work, stage):
 def exercise_xray_security(root, work):
     """Real pinned Xray core and product routing/config transaction.
 
-    Test both bare TCP and WebSocket over a verified local TLS chain.
+    Test VMess TCP, VMess WebSocket/TLS and VLESS Encryption with TLS.
     No public certificate, external decoy or external DNS lookup is needed.
-    This does not exercise Reality, VLESS Encryption or the Web endpoint.
+    This does not exercise Reality or the Web endpoint.
     """
     from portal import (install_xray_binary, write_xray_unit,
                         add_private_network_guard, apply_xray_config_transaction,
-                        vmess_clients, vmess_uuid_for_user, VMESS_INBOUND_TAG)
+                        vmess_clients, vmess_uuid_for_user, VMESS_INBOUND_TAG,
+                        vlessenc_clients, reality_uuid_for_user, VLESSENC_INBOUND_TAG,
+                        generate_vless_encryption_pair)
     unit = 'xray.service'
     binary = '/usr/local/bin/xray'
     address = '192.0.2.11'
@@ -760,7 +762,8 @@ def exercise_xray_security(root, work):
         require(active(), 'Xray not active after product config transaction')
 
         @contextlib.contextmanager
-        def client(identity, *, transport='tcp', trust=True, hostname=None, path_override=None):
+        def client(identity, *, transport='tcp', trust=True, hostname=None,
+                   path_override=None, encryption_override=None):
             port = free_port(socket.SOCK_STREAM)
             client_config = {
                 'log': {'loglevel': 'warning'},
@@ -771,14 +774,20 @@ def exercise_xray_security(root, work):
                                    'port': server_port,
                                    'users': [{'id': identity, 'security': 'auto'}]}]}}],
             }
-            if transport == 'ws':
+            if transport == 'vlessenc':
+                client_config['outbounds'][0]['protocol'] = 'vless'
+                client_config['outbounds'][0]['settings']['vnext'][0]['users'] = [{
+                    'id': identity, 'encryption': encryption_override or encryption,
+                }]
+            if transport in ('ws', 'vlessenc'):
                 tls = {'serverName': hostname or dns_name, 'disableSystemRoot': True}
                 if trust:
                     tls['certificates'] = [{'usage': 'verify', 'certificateFile': str(ca)}]
-                client_config['outbounds'][0]['streamSettings'] = {
-                    'network': 'ws', 'security': 'tls', 'tlsSettings': tls,
-                    'wsSettings': {'path': path_override or ws_path},
-                }
+                stream = {'network': 'ws' if transport == 'ws' else 'tcp',
+                          'security': 'tls', 'tlsSettings': tls}
+                if transport == 'ws':
+                    stream['wsSettings'] = {'path': path_override or ws_path}
+                client_config['outbounds'][0]['streamSettings'] = stream
             path = work / 'xray-client.json'
             path.write_text(json.dumps(client_config))
             path.chmod(0o600)
@@ -858,7 +867,7 @@ def exercise_xray_security(root, work):
                 accepted.close()
                 raise RuntimeError('denied Xray request reached test target')
 
-        for transport in ('tcp', 'ws'):
+        for transport in ('tcp', 'ws', 'vlessenc'):
             if transport == 'ws':
                 config['inbounds'][0]['streamSettings'] = {
                     'network': 'ws', 'security': 'tls',
@@ -873,6 +882,30 @@ def exercise_xray_security(root, work):
                 except Exception as error:
                     raise RuntimeError('real Xray WS/TLS transaction failed: ' + type(error).__name__) from None
                 require(active(), 'Xray WS/TLS service not active')
+            if transport == 'vlessenc':
+                decryption, encryption = generate_vless_encryption_pair()
+                _, unrelated_encryption = generate_vless_encryption_pair()
+                require(encryption != unrelated_encryption, 'test keys unexpectedly identical')
+                uid = reality_uuid_for_user('admin_master')
+                clients = vlessenc_clients(read_json(root, 'portal.json'))
+                require(any(c['id'] == uid for c in clients), 'master VLESS fixture not eligible')
+                config['inbounds'][0] = {
+                    'tag': VLESSENC_INBOUND_TAG, 'listen': '127.0.0.1',
+                    'port': server_port, 'protocol': 'vless',
+                    'settings': {'clients': clients, 'decryption': decryption},
+                    'streamSettings': {
+                        'network': 'tcp', 'security': 'tls',
+                        'tlsSettings': {'serverName': dns_name, 'certificates': [{
+                            'certificateFile': str(leaf), 'keyFile': str(leaf_key)}]},
+                    },
+                    'sniffing': {'enabled': True, 'destOverride': ['http', 'tls', 'quic']},
+                }
+                try:
+                    apply_xray_config_transaction(config, enable=False)
+                except Exception as error:
+                    raise RuntimeError('real VLESS Encryption transaction failed: ' +
+                                       type(error).__name__) from None
+                require(active(), 'VLESS Encryption service not active')
             with socket.socket() as target:
                 target.bind((address, 0))
                 target.listen(4)
@@ -897,6 +930,12 @@ def exercise_xray_security(root, work):
                         with client(uid, transport=transport, **options) as port:
                             deny(port, address, [target])
                     print('PASS real Xray VMess WS/TLS: untrusted CA, wrong hostname and wrong path denied', flush=True)
+                if transport == 'vlessenc':
+                    for options in ({'trust': False}, {'hostname': 'wrong-ci.invalid'},
+                                    {'encryption_override': unrelated_encryption}):
+                        with client(uid, transport=transport, **options) as port:
+                            deny(port, address, [target])
+                    print('PASS real Xray VLESS Encryption: unrelated key, untrusted CA and wrong hostname denied', flush=True)
             with client(uid, transport=transport) as port, contextlib.ExitStack() as stack:
                 ipv4 = stack.enter_context(socket.socket())
                 ipv4.bind(('127.0.0.1', 0))
@@ -916,7 +955,8 @@ def exercise_xray_security(root, work):
                 deny(port, '127.0.0.1', targets)
                 deny(port, 'localhost', targets)
             require(active(), 'Xray service failed during acceptance')
-            print('PASS real Xray VMess ' + transport.upper() +
+            label = 'VLESS Encryption/TLS' if transport == 'vlessenc' else 'VMess ' + transport.upper()
+            print('PASS real Xray ' + label +
                   ': bidirectional transfer, wrong UUID denial, literal and localhost destination denial', flush=True)
 
         # Invalid candidate must never replace the known working config.
