@@ -397,7 +397,12 @@ def quota_status(config, state=None):
     }
 
 
-def read_status(config_path, state_directory):
+def _read_boot_id():
+    return Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
+
+
+def read_status(config_path, state_directory, *, clock=time.time, boot_reader=_read_boot_id):
+    """Report durable evidence only, without collecting traffic or modifying state."""
     config = load_config(config_path)
     if not config['enabled']:
         return quota_status(config)
@@ -411,4 +416,20 @@ def read_status(config_path, state_directory):
         result = quota_status(config)
         result.update({'status': 'state_error', 'tripped': True, 'uncertain': True})
         return result
-    return quota_status(config, state)
+    result = quota_status(config, state)
+    # Keep the last known usage for diagnosis. A stale or previous-boot
+    # sample must not advertise healthy monitoring or usable headroom.
+    # This status is read-only; the independent worker owns stop operations.
+    try:
+        now = int(clock())
+        fresh = (0 <= now - state.sample.timestamp <= 30
+                 and 0 <= now - config['tier_checked_at'] < 21600
+                 and state.sample.boot_id == boot_reader()
+                 and [row[0] for row in state.sample.interfaces] == config['interfaces'])
+    except Exception:
+        fresh = False
+    if not fresh and result['status'] == 'monitoring':
+        result.update(status='evidence_stale', tripped=True, uncertain=True)
+    if result['uncertain']:
+        result['remaining_bytes'] = None
+    return result

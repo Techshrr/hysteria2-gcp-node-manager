@@ -5109,7 +5109,7 @@ function renderGcpQuota(q) {
   }
   if (gcpEls.pill) {
     if (tripped) {
-      gcpEls.pill.textContent = '已熔断停服';
+      gcpEls.pill.textContent = q.suspended === true ? '已记录停服原因' : (uncertain ? '证据不足 · 禁止启动' : '已达保护限额');
       gcpEls.pill.className = 'gcp-pill danger';
     } else if (uncertain) {
       gcpEls.pill.textContent = '状态不确定';
@@ -5135,6 +5135,7 @@ function renderGcpQuota(q) {
   }
   const ifaces = Array.isArray(q.interfaces) ? q.interfaces.join(', ') : '';
   if (ifaces) meta += ' · 网卡 ' + ifaces;
+  if (q.status === 'evidence_stale') meta += ' · 计量或网络等级证据已过期，或主机已重启；可用余量未知';
   if (q.suspended === true) meta += ' · 当前仍有 GCP 本机熔断原因，需显式重置后恢复';
   if (gcpEls.meta) gcpEls.meta.textContent = meta;
   if (gcpEls.accountReport) {

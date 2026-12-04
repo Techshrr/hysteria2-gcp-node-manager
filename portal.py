@@ -21622,8 +21622,11 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             _failed_units = []
             for _u in _units:
                 try:
-                    subprocess.run(['systemctl', 'stop', _u], capture_output=True, timeout=20)
-                    _stopped_units.append(_u)
+                    _stop_result = subprocess.run(['systemctl', 'stop', _u], capture_output=True, timeout=20)
+                    if _stop_result.returncode == 0:
+                        _stopped_units.append(_u)
+                    else:
+                        _failed_units.append('%s(exit=%d)' % (_u, _stop_result.returncode))
                 except Exception as _u_err:
                     _failed_units.append('%s(%s)' % (_u, type(_u_err).__name__))
             if _stopped_units:

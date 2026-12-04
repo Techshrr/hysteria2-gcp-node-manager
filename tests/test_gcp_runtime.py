@@ -90,7 +90,8 @@ class GcpRuntimeTests(unittest.TestCase):
         save_config(self.config_path, config)
         baseline = initialize_state(config, self.state_dir, sample_reader=lambda names: sample(100))
         self.assertEqual(baseline.ledger, CycleLedger())
-        self.assertEqual(read_status(self.config_path, self.state_dir)['status'], 'monitoring')
+        self.assertEqual(read_status(self.config_path, self.state_dir, clock=lambda: 1000,
+                                     boot_reader=lambda: BOOT)['status'], 'monitoring')
         trips = []
         state = poll_once(self.config_path, self.state_dir, trips.append,
                           sample_reader=lambda names: sample(110, 1001))
@@ -263,6 +264,56 @@ class GcpRuntimeTests(unittest.TestCase):
         self.config_path.symlink_to(self.root / 'missing')
         with self.assertRaises(SystemExit):
             enforce_optional_startup_guard(**kwargs)
+
+    def test_status_does_not_advertise_stale_or_previous_boot_evidence(self):
+        config = make_config()
+        save_config(self.config_path, config)
+        initialize_state(config, self.state_dir, sample_reader=lambda _: sample(100))
+        poll_once(self.config_path, self.state_dir, lambda _: None,
+                  sample_reader=lambda _: sample(120, 1001))
+        ledger = self.state_dir / 'ledger.json'
+        before = ledger.read_bytes()
+        good = read_status(self.config_path, self.state_dir, clock=lambda: 1001,
+                           boot_reader=lambda: BOOT)
+        self.assertEqual(good['status'], 'monitoring')
+        self.assertEqual(good['remaining_bytes'], 80)
+        for now, boot in ((1032, BOOT), (1000, BOOT), (1001, 'different-boot')):
+            with self.subTest(now=now, boot=boot):
+                status = read_status(self.config_path, self.state_dir, clock=lambda: now,
+                                     boot_reader=lambda: boot)
+                self.assertEqual(status['status'], 'evidence_stale')
+                self.assertTrue(status['tripped'])
+                self.assertTrue(status['uncertain'])
+                self.assertEqual(status['used_bytes'], 20)
+                self.assertIsNone(status['remaining_bytes'])
+        self.assertEqual(ledger.read_bytes(), before)
+
+    def test_reboot_preserves_usage_and_latches_uncertainty_until_explicit_reset(self):
+        config = make_config()
+        save_config(self.config_path, config)
+        initialize_state(config, self.state_dir, sample_reader=lambda _: sample(100))
+        trips = []
+        poll_once(self.config_path, self.state_dir, trips.append,
+                  sample_reader=lambda _: sample(140, 1001))
+        reboot = '11234567-0123-0123-0123-0123456789ab'
+        after = Sample(1002, reboot, (('ens4', 2, 3),), 1_000_000_000)
+        with self.assertRaisesRegex(RuntimeError, 'continuity uncertain'):
+            startup_check(self.config_path, self.state_dir, clock=lambda: 1002,
+                          sample_reader=lambda _: after)
+        state = poll_once(self.config_path, self.state_dir, trips.append,
+                          sample_reader=lambda _: after)
+        self.assertEqual(state.ledger.raw_tx, 40)
+        self.assertTrue(state.ledger.uncertain)
+        later = Sample(1003, reboot, (('ens4', 2, 8),), 2_000_000_000)
+        state = poll_once(self.config_path, self.state_dir, trips.append,
+                          sample_reader=lambda _: later)
+        self.assertEqual(state.ledger.raw_tx, 45)
+        self.assertTrue(state.ledger.uncertain)
+        self.assertEqual(trips, [False, True, True])
+        status = read_status(self.config_path, self.state_dir, clock=lambda: 1003,
+                             boot_reader=lambda: reboot)
+        self.assertEqual(status['status'], 'uncertain')
+        self.assertIsNone(status['remaining_bytes'])
 
     def test_manual_reset_requires_explicit_confirmation(self):
         config = make_config()

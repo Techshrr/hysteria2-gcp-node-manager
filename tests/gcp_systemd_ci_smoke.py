@@ -14,11 +14,12 @@ import tempfile
 import uuid
 
 from gcp_node.release_update import DROPIN_DATA, PROXY_DROPIN_DATA, MAINTENANCE, JOURNAL, PROXY_HOLD, GCP_START_DATA
-from gcp_node.runtime import build_config, save_config, initialize_state
+from gcp_node.runtime import build_config, save_config, initialize_state, poll_once
 from gcp_node.discovery import ComputeIdentity
 from gcp_node.compute_api import NetworkTierStatus
 from gcp_node.accounting import CycleLedger
 from gcp_node.sampling import CycleState, default_egress_interfaces
+from dataclasses import replace
 from gcp_node.state_store import StateStore
 
 
@@ -168,6 +169,23 @@ def main():
                 StateStore(state_path).save(CycleState(state.sample, CycleLedger(raw_tx=config['limit_bytes'])))
             refuse('exhausted ledger')
             print('Real new-proxy unit guard smoke passed: no policy, signed holds, orphan state, healthy and exhausted ledger.')
+            # Simulate a prior boot's durable ledger, with fresh wall time
+            # and unused quota. The real systemd gate must still deny start.
+            # Do not alter the host's actual boot ID or reboot the CI runner.
+            previous_boot = replace(state.sample, boot_id=str(uuid.uuid4()))
+            store = StateStore(state_path)
+            with store.locked():
+                store.save(CycleState(previous_boot, CycleLedger(raw_tx=40)))
+            before = (state_path / 'ledger.json').read_bytes()
+            refuse('previous boot ledger')
+            if (state_path / 'ledger.json').read_bytes() != before:
+                raise RuntimeError('startup check mutated previous boot ledger')
+            trips = []
+            updated = poll_once(config_path, state_path, trips.append)
+            if trips != [True] or not updated.ledger.uncertain or updated.ledger.raw_tx != 40:
+                raise RuntimeError('reboot continuity failure did not preserve usage and trip')
+            refuse('durable reboot uncertainty')
+            print('Real systemd reboot-continuity simulation passed: previous boot refusal, preserved ledger, durable uncertainty.')
         finally:
             cmd('systemctl', 'stop', unit, check=False)
             cmd('systemctl', 'reset-failed', unit, check=False)
