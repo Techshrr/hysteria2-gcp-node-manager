@@ -7,6 +7,7 @@ Third-party core/dependency installation uses the product's normal sources.
 No CI secrets or production signing keys are passed to the installer.
 """
 import base64
+import contextlib
 import hashlib
 import http.client
 import json
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 
 def require(condition, message):
@@ -684,6 +686,200 @@ def exercise_gost_security(root, work, stage):
         cmd('/usr/sbin/ip', 'address', 'del', address + '/32', 'dev', 'lo')
 
 
+def exercise_xray_security(root, work):
+    """Real pinned Xray core and product routing/config transaction.
+
+    A loopback-only VMess TCP fixture deliberately avoids a public certificate,
+    external Reality decoy or external DNS lookup. This is not acceptance of
+    VMess-WS/TLS, Reality, VLESS Encryption or the Web configuration endpoint.
+    """
+    from portal import (install_xray_binary, write_xray_unit,
+                        add_private_network_guard, apply_xray_config_transaction,
+                        vmess_clients, vmess_uuid_for_user, VMESS_INBOUND_TAG)
+    unit = 'xray.service'
+    binary = '/usr/local/bin/xray'
+    address = '192.0.2.11'
+    require(not os.path.lexists(root / 'xray.json') and not os.path.lexists(binary)
+            and not os.path.lexists('/etc/systemd/system/xray.service'),
+            'unexpected pre-existing Xray installation')
+    cmd('/usr/sbin/ip', 'address', 'add', address + '/32', 'dev', 'lo')
+    try:
+        ok, _ = install_xray_binary()
+        require(ok, 'official checksum-verified Xray installation failed')
+        write_xray_unit()
+        server_port = free_port(socket.SOCK_STREAM, outside_hopping=True)
+        uid = vmess_uuid_for_user('admin_master')
+        clients = vmess_clients(read_json(root, 'portal.json'))
+        require(any(c['id'] == uid for c in clients), 'master VMess fixture not eligible')
+        config = add_private_network_guard({
+            'log': {'loglevel': 'warning'},
+            'inbounds': [{'tag': VMESS_INBOUND_TAG, 'listen': '127.0.0.1',
+                          'port': server_port, 'protocol': 'vmess',
+                          'settings': {'clients': clients}}],
+            'outbounds': [{'protocol': 'freedom', 'tag': 'direct'}],
+        })
+        try:
+            apply_xray_config_transaction(config, enable=False)
+        except Exception as error:
+            # Never copy configuration, command stdout or generated credentials
+            # into persistent Actions logs.
+            raise RuntimeError('real Xray config transaction failed: ' + type(error).__name__) from None
+
+        def active():
+            return subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet', unit],
+                                  capture_output=True, timeout=5).returncode == 0
+
+        require(active(), 'Xray not active after product config transaction')
+
+        @contextlib.contextmanager
+        def client(identity):
+            port = free_port(socket.SOCK_STREAM)
+            client_config = {
+                'log': {'loglevel': 'warning'},
+                'inbounds': [{'listen': '127.0.0.1', 'port': port, 'protocol': 'socks',
+                              'settings': {'auth': 'noauth', 'udp': False}}],
+                'outbounds': [{'protocol': 'vmess',
+                               'settings': {'vnext': [{'address': '127.0.0.1',
+                                   'port': server_port,
+                                   'users': [{'id': identity, 'security': 'auto'}]}]}}],
+            }
+            path = work / 'xray-client.json'
+            path.write_text(json.dumps(client_config))
+            path.chmod(0o600)
+            with (work / 'xray-client.log').open('wb') as log:
+                process = subprocess.Popen([binary, 'run', '-c', str(path)],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    env={'PATH': '/usr/bin:/bin', 'HOME': str(work)})
+                try:
+                    def ready():
+                        if process.poll() is not None:
+                            raise RuntimeError('Xray test client exited early')
+                        with socket.create_connection(('127.0.0.1', port), timeout=1):
+                            return True
+                    wait_for(ready, 'Xray client local SOCKS listener')
+                    yield port
+                    require(process.poll() is None, 'Xray test client exited')
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait(timeout=5)
+                    path.unlink(missing_ok=True)
+
+        @contextlib.contextmanager
+        def request(port, destination, target_port):
+            sock = socket.create_connection(('127.0.0.1', port), timeout=5)
+            try:
+                sock.sendall(b'\x05\x01\x00')
+                require(sock.recv(2, socket.MSG_WAITALL) == b'\x05\x00',
+                        'Xray local SOCKS negotiation failed')
+                if destination == 'localhost':
+                    encoded = b'\x03\x09localhost'
+                else:
+                    encoded = b'\x01' + socket.inet_aton(destination)
+                sock.sendall(b'\x05\x01\x00' + encoded + target_port.to_bytes(2, 'big'))
+                header = sock.recv(4, socket.MSG_WAITALL)
+                if len(header) != 4 or header[0] != 5 or header[1] != 0:
+                    yield None
+                    return
+                if header[3] in (1, 4):
+                    size = 4 if header[3] == 1 else 16
+                elif header[3] == 3:
+                    length = sock.recv(1, socket.MSG_WAITALL)
+                    require(len(length) == 1, 'missing SOCKS bound address length')
+                    size = length[0]
+                else:
+                    raise RuntimeError('invalid SOCKS address type')
+                require(len(sock.recv(size + 2, socket.MSG_WAITALL)) == size + 2,
+                        'incomplete SOCKS bound address')
+                yield sock
+            finally:
+                sock.close()
+
+        def deny(port, destination, targets):
+            try:
+                with request(port, destination, targets[0].getsockname()[1]) as sock:
+                    # SOCKS success can precede the real VMess remote result;
+                    # send data and independently verify no target connection.
+                    if sock is not None:
+                        sock.sendall(b'isolated-denial-probe')
+                        sock.settimeout(2)
+                        try:
+                            sock.recv(1)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            for target in targets:
+                target.settimeout(1)
+                try:
+                    accepted, _ = target.accept()
+                except TimeoutError:
+                    continue
+                accepted.close()
+                raise RuntimeError('denied Xray request reached test target')
+
+        with socket.socket() as target:
+            target.bind((address, 0))
+            target.listen(4)
+            with client(uid) as port:
+                with request(port, address, target.getsockname()[1]) as sock:
+                    require(sock is not None, 'valid VMess CONNECT failed')
+                    sock.sendall(b'vmess-request')
+                    target.settimeout(5)
+                    peer, _ = target.accept()
+                    with peer:
+                        peer.settimeout(5)
+                        require(peer.recv(13, socket.MSG_WAITALL) == b'vmess-request',
+                                'real VMess request data mismatch')
+                        peer.sendall(b'vmess-response')
+                        require(sock.recv(14, socket.MSG_WAITALL) == b'vmess-response',
+                                'real VMess response data mismatch')
+            with client(str(uuid.uuid4())) as port:
+                deny(port, address, [target])
+        with client(uid) as port, contextlib.ExitStack() as stack:
+            ipv4 = stack.enter_context(socket.socket())
+            ipv4.bind(('127.0.0.1', 0))
+            ipv4.listen(2)
+            targets = [ipv4]
+            # Cover localhost resolving to either address family. A hosted
+            # runner with IPv6 disabled is not treated as a dual-stack pass.
+            if socket.has_ipv6:
+                try:
+                    ipv6 = stack.enter_context(socket.socket(socket.AF_INET6))
+                    ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    ipv6.bind(('::1', ipv4.getsockname()[1]))
+                    ipv6.listen(2)
+                    targets.append(ipv6)
+                except OSError:
+                    pass
+            deny(port, '127.0.0.1', targets)
+            deny(port, 'localhost', targets)
+        require(active(), 'Xray service failed during acceptance')
+        print('PASS real Xray VMess TCP: bidirectional transfer, wrong UUID denial, literal and localhost destination denial', flush=True)
+
+        # Invalid candidate must never replace the known working config.
+        before = (root / 'xray.json').read_bytes()
+        invalid = json.loads(before)
+        invalid['inbounds'][0]['protocol'] = 'invalid-ci-fixture'
+        try:
+            apply_xray_config_transaction(invalid, enable=False)
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError('invalid Xray candidate was accepted')
+        require((root / 'xray.json').read_bytes() == before and active(),
+                'invalid Xray candidate damaged working configuration')
+        print('PASS real Xray invalid candidate preflight preserves active configuration', flush=True)
+    finally:
+        if os.path.lexists('/etc/systemd/system/xray.service'):
+            cmd('/usr/bin/systemctl', 'stop', unit)
+        cmd('/usr/sbin/ip', 'address', 'del', address + '/32', 'dev', 'lo')
+
+
 def package(path):
     return tuple((Path(path) / name).read_bytes()
                  for name in ('manifest.json', 'bundle.zip', 'manifest.sig'))
@@ -695,7 +891,7 @@ def main():
             'authorized GitHub-hosted root runner required')
     require(len(sys.argv) == 7 and Path('/run/systemd/system').is_dir(), 'invalid CI runtime')
     repo, old_path, new_path, public_path, version, mode = sys.argv[1:]
-    require(mode in ('lifecycle', 'fresh-current', 'gost-security'), 'invalid test mode')
+    require(mode in ('lifecycle', 'fresh-current', 'gost-security', 'xray-security'), 'invalid test mode')
     sys.path.insert(0, str(Path(repo).resolve(strict=True)))
     from gcp_node.release_install import supervised_install, check_fresh_host, RECEIPT
     from gcp_node.release_stage import stage_release
@@ -750,6 +946,12 @@ def main():
             test_real_connection(root, work, 'fresh install')
             updater = PortalUpdate(root, public, pin)
             maintenance = SystemdMaintenance(updater)
+            if mode == 'xray-security':
+                phase = 'real Xray VMess authentication and destination protection'
+                exercise_xray_security(root, work)
+                require(b'ct state !=' in cmd('/usr/sbin/nft', 'list', 'table', 'inet', fence),
+                        'external ingress fence was lost during Xray acceptance')
+                return
             if mode == 'gost-security':
                 phase = 'real GOST authentication and destination protection'
                 exercise_gost_security(root, work, stage)
@@ -866,6 +1068,8 @@ def main():
             units = ['hysteria-server.service', 'hysteria-portal.service']
             if mode == 'gost-security' and Path('/etc/systemd/system/gost.service').exists():
                 units.insert(0, 'gost.service')
+            if mode == 'xray-security' and Path('/etc/systemd/system/xray.service').exists():
+                units.insert(0, 'xray.service')
             stopped = subprocess.run(['/usr/bin/systemctl', 'stop', *units],
                                      capture_output=True, timeout=45)
             if stopped.returncode == 0:

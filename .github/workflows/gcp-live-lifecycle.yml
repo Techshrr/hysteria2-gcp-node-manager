@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [lifecycle, fresh-current, gost-security]
+        mode: [lifecycle, fresh-current, gost-security, xray-security]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
