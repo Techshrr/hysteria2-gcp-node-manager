@@ -5981,7 +5981,8 @@ EOF
 """
 import json
 import os
-import socket
+import re
+import subprocess
 import sys
 import time
 
@@ -5989,21 +5990,32 @@ CFG = '/etc/hysteria/gost.yml'
 
 
 def listening(port):
-    for fam, addr in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
-        s = None
-        try:
-            s = socket.socket(fam, socket.SOCK_STREAM)
-            s.settimeout(1)
-            if s.connect_ex((addr, port)) == 0:
-                return True
-        except OSError:
-            pass
-        finally:
-            if s is not None:
+    # The service's cgroup IPAddressDeny also applies to ExecStartPost.
+    # A TCP probe to localhost can fail despite a healthy listener.
+    # Inspect the kernel table instead, and require the owning GOST process
+    # in this same unit cgroup (not merely an unrelated open port).
+    try:
+        with open('/proc/self/cgroup', 'rb') as fh:
+            own_group = fh.read()
+        result = subprocess.run(['ss', '-lntpH'], capture_output=True,
+                                text=True, timeout=2)
+        if result.returncode != 0 or not own_group:
+            return False
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) < 5 or fields[3].rsplit(':', 1)[-1] != str(port):
+                continue
+            for pid in re.findall(r'pid=([0-9]+),', line):
                 try:
-                    s.close()
+                    if os.readlink('/proc/' + pid + '/exe') != '/usr/local/bin/gost':
+                        continue
+                    with open('/proc/' + pid + '/cgroup', 'rb') as fh:
+                        if fh.read() == own_group:
+                            return True
                 except OSError:
-                    pass
+                    continue
+    except (OSError, subprocess.SubprocessError):
+        pass
     return False
 
 
@@ -7681,7 +7693,7 @@ check_arch
 
 if [[ $# -gt 0 ]]; then
     case "$1" in
-        install|update|info|refresh-page|status|restart|uninstall|awg-menu|awg-status|awg-update|awg-uninstall)
+        install|update|info|refresh-page|status|restart|uninstall|gost-install|awg-menu|awg-status|awg-update|awg-uninstall)
             if [[ $# -ne 1 ]]; then
                 log_err "命令 $1 不接受额外参数。"
                 exit 2
@@ -7737,6 +7749,9 @@ if [[ $# -gt 0 ]]; then
         uninstall)
             uninstall_all
             ;;
+        gost-install)
+            flow_gost
+            ;;
         # ---- AmneziaWG (AWG) ----
         # 带参数时直接透传给底层工具，可完全非交互：
         #   ./install.sh awg-install --line 3 --endpoint vpn.example.com --client phone
@@ -7777,7 +7792,7 @@ if [[ $# -gt 0 ]]; then
             # 未知 / 拼错的命令报错退出（2026-11-06 修）：旧实现进交互菜单，无终端时读到 EOF
             # 以 0 退出，cron / 自动化里打错命令也报成功。
             log_err "未知命令: $1"
-            log_err "可用: install update info refresh-page status restart uninstall awg-install awg-menu awg-status awg-update awg-uninstall awg"
+            log_err "可用: install update info refresh-page status restart uninstall gost-install awg-install awg-menu awg-status awg-update awg-uninstall awg"
             exit 2
             ;;
     esac

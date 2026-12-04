@@ -12283,7 +12283,8 @@ def serve(path):
 """
 import json
 import os
-import socket
+import re
+import subprocess
 import sys
 import time
 
@@ -12291,21 +12292,32 @@ CFG = '/etc/hysteria/gost.yml'
 
 
 def listening(port):
-    for fam, addr in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
-        s = None
-        try:
-            s = socket.socket(fam, socket.SOCK_STREAM)
-            s.settimeout(1)
-            if s.connect_ex((addr, port)) == 0:
-                return True
-        except OSError:
-            pass
-        finally:
-            if s is not None:
+    # The service's cgroup IPAddressDeny also applies to ExecStartPost.
+    # A TCP probe to localhost can fail despite a healthy listener.
+    # Inspect the kernel table instead, and require the owning GOST process
+    # in this same unit cgroup (not merely an unrelated open port).
+    try:
+        with open('/proc/self/cgroup', 'rb') as fh:
+            own_group = fh.read()
+        result = subprocess.run(['ss', '-lntpH'], capture_output=True,
+                                text=True, timeout=2)
+        if result.returncode != 0 or not own_group:
+            return False
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) < 5 or fields[3].rsplit(':', 1)[-1] != str(port):
+                continue
+            for pid in re.findall(r'pid=([0-9]+),', line):
                 try:
-                    s.close()
+                    if os.readlink('/proc/' + pid + '/exe') != '/usr/local/bin/gost':
+                        continue
+                    with open('/proc/' + pid + '/cgroup', 'rb') as fh:
+                        if fh.read() == own_group:
+                            return True
                 except OSError:
-                    pass
+                    continue
+    except (OSError, subprocess.SubprocessError):
+        pass
     return False
 
 

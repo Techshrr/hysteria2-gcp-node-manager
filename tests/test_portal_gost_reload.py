@@ -367,6 +367,27 @@ class GostSelfcheckScript(unittest.TestCase):
     def test_script_is_valid_python(self):
         ast.parse(self.portal_script)            # 语法错会直接抛
 
+    def test_listener_probe_requires_gost_owner_in_same_cgroup(self):
+        mod = self._load_script()
+        result = SimpleNamespace(returncode=0, stdout=(
+            'LISTEN 0 128 *:42000 *:* users:(("gost",pid=123,fd=7))'))
+        for exe, group, expected in (
+            ('/usr/local/bin/gost', b'0::/system.slice/gost.service', True),
+            ('/usr/local/bin/gost', b'0::/system.slice/other.service', False),
+            ('/usr/bin/other', b'0::/system.slice/gost.service', False),
+        ):
+            with self.subTest(exe=exe, group=group), \
+                 mock.patch.object(mod.subprocess, 'run', return_value=result), \
+                 mock.patch.object(mod.os, 'readlink', return_value=exe), \
+                 mock.patch.object(mod, 'open', side_effect=[
+                     mock.mock_open(read_data=b'0::/system.slice/gost.service')(),
+                     mock.mock_open(read_data=group)()], create=True):
+                self.assertEqual(mod.listening(42000), expected)
+        with mock.patch.object(mod.subprocess, 'run',
+                               return_value=SimpleNamespace(returncode=1, stdout='')), \
+             mock.patch.object(mod, 'open', mock.mock_open(read_data=b'group'), create=True):
+            self.assertFalse(mod.listening(42000))
+
     def test_script_returns_nonzero_when_port_missing(self):
         """核心行为：配置里写了端口却没人监听 -> 必须返回非 0。
 

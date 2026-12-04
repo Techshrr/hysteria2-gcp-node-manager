@@ -6,6 +6,7 @@ node or enables GCP APIs/resources. All protocol requests are loopback.
 Third-party core/dependency installation uses the product's normal sources.
 No CI secrets or production signing keys are passed to the installer.
 """
+import base64
 import hashlib
 import http.client
 import json
@@ -433,6 +434,121 @@ def exercise_fresh_core_guard(root, maintenance):
     print('PASS current signed fresh install: real core boot gate refuses orphaned GCP state', flush=True)
 
 
+def exercise_gost_security(root, work, stage):
+    """Real GOST service; all client/target traffic is confined to this runner.
+
+    The test uses an RFC 5737 address assigned only to loopback so the service's
+    private-address ingress filter remains intact. The outer ingress fence
+    stays active. The fixture config is not a portal API end-to-end test.
+    """
+    from portal import PRIVATE_REJECT_RULES, GOST_PRIVATE_BYPASS, GOST_PUBLIC_RESOLVER, GOST_PUBLIC_DNS
+    address = '192.0.2.10'
+    unit = 'gost.service'
+    require(not os.path.lexists(root / 'gost.yml'), 'unexpected GOST configuration')
+    cmd('/usr/sbin/ip', 'address', 'add', address + '/32', 'dev', 'lo')
+    try:
+        username, password = secrets.token_hex(12), secrets.token_hex(24)
+        port = free_port(socket.SOCK_STREAM, outside_hopping=True)
+        config = {
+            'services': [{'name': 'ci-http', 'addr': address + ':' + str(port),
+                          'handler': {'type': 'http', 'auth': {
+                              'username': username, 'password': password}},
+                          'listener': {'type': 'tcp'}, 'bypass': GOST_PRIVATE_BYPASS,
+                          'resolver': GOST_PUBLIC_RESOLVER}],
+            'resolvers': [{'name': GOST_PUBLIC_RESOLVER,
+                           'nameservers': [{'addr': addr} for addr in GOST_PUBLIC_DNS]}],
+            'bypasses': [{'name': GOST_PRIVATE_BYPASS,
+                          'matchers': list(PRIVATE_REJECT_RULES) + [
+                              'localhost', '*.localhost', 'metadata.google.internal',
+                              'metadata.google.internal.', 'metadata.goog',
+                              'metadata.goog.', '*.google.internal']}]}
+        (root / 'gost.yml').write_text(json.dumps(config))
+        (root / 'gost.yml').chmod(0o600)
+        with (work / 'gost-install.log').open('wb') as log:
+            result = subprocess.run(['/bin/bash', str(stage / 'install.sh'), 'gost-install'],
+                                    cwd=stage, stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=subprocess.STDOUT, timeout=300)
+        require(result.returncode == 0, 'product GOST installation failed')
+        require(subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet', unit],
+                               capture_output=True).returncode == 0, 'GOST not active')
+        auth = base64.b64encode((username + ':' + password).encode('ascii')).decode('ascii')
+        wrong = base64.b64encode((username + ':wrong').encode('ascii')).decode('ascii')
+
+        def connect(target, target_port, credential):
+            sock = socket.create_connection((address, port), timeout=8,
+                                            source_address=(address, 0))
+            try:
+                host = target + ':' + str(target_port)
+                headers = ['CONNECT ' + host + ' HTTP/1.1', 'Host: ' + host]
+                if credential is not None:
+                    headers.append('Proxy-Authorization: Basic ' + credential)
+                sock.sendall(('\r\n'.join(headers) + '\r\n\r\n').encode('ascii'))
+                response = b''
+                while b'\r\n\r\n' not in response and len(response) < 16384:
+                    chunk = sock.recv(1)
+                    if not chunk:
+                        break
+                    response += chunk
+                if not response:
+                    return sock, None
+                status = response.split(b'\r\n', 1)[0].split()
+                require(len(status) >= 2 and status[0].startswith(b'HTTP/'),
+                        'invalid GOST HTTP proxy response')
+                return sock, int(status[1])
+            except BaseException:
+                sock.close()
+                raise
+
+        def no_connection(target, message):
+            target.settimeout(1)
+            try:
+                accepted, _ = target.accept()
+            except TimeoutError:
+                return
+            accepted.close()
+            raise RuntimeError(message)
+
+        with socket.socket() as target:
+            target.bind((address, 0))
+            target.listen(4)
+            destination = target.getsockname()[1]
+            for credential in (None, wrong):
+                sock, code = connect(address, destination, credential)
+                with sock:
+                    require(code == 407, 'GOST accepted missing or wrong credentials')
+                no_connection(target, 'unauthenticated request reached target')
+            sock, code = connect(address, destination, auth)
+            with sock:
+                require(code == 200, 'valid GOST HTTP CONNECT rejected')
+                target.settimeout(5)
+                accepted, _ = target.accept()
+                with accepted:
+                    accepted.settimeout(5)
+                    accepted.sendall(b'isolated-gost-ci')
+                    require(sock.recv(16, socket.MSG_WAITALL) == b'isolated-gost-ci',
+                            'GOST tunnel data did not arrive')
+        with socket.socket() as target:
+            target.bind(('127.0.0.1', 0))
+            target.listen(1)
+            try:
+                sock, code = connect('127.0.0.1', target.getsockname()[1], auth)
+            except (OSError, ValueError):
+                # A connection refusal/closure is acceptable only if the
+                # protected target itself received no connection.
+                pass
+            else:
+                with sock:
+                    require(code != 200, 'GOST accepted protected destination')
+            no_connection(target, 'GOST reached protected loopback listener')
+        print('PASS real GOST HTTP CONNECT: valid auth, missing/wrong auth denial, loopback destination denial', flush=True)
+    finally:
+        # Stop before removing the address; outer cleanup retains its fence
+        # if the service cannot be stopped.
+        if os.path.lexists('/etc/systemd/system/gost.service'):
+            cmd('/usr/bin/systemctl', 'stop', unit)
+        cmd('/usr/sbin/ip', 'address', 'del', address + '/32', 'dev', 'lo')
+
+
 def package(path):
     return tuple((Path(path) / name).read_bytes()
                  for name in ('manifest.json', 'bundle.zip', 'manifest.sig'))
@@ -444,7 +560,7 @@ def main():
             'authorized GitHub-hosted root runner required')
     require(len(sys.argv) == 7 and Path('/run/systemd/system').is_dir(), 'invalid CI runtime')
     repo, old_path, new_path, public_path, version, mode = sys.argv[1:]
-    require(mode in ('lifecycle', 'fresh-current'), 'invalid test mode')
+    require(mode in ('lifecycle', 'fresh-current', 'gost-security'), 'invalid test mode')
     sys.path.insert(0, str(Path(repo).resolve(strict=True)))
     from gcp_node.release_install import supervised_install, check_fresh_host, RECEIPT
     from gcp_node.release_stage import stage_release
@@ -479,7 +595,7 @@ def main():
             work = Path(directory)
             phase = 'signed fresh installation'
             print('RUN ' + phase, flush=True)
-            initial = new if mode == 'fresh-current' else old
+            initial = old if mode == 'lifecycle' else new
             stage = stage_release(work, *initial, public, pin, expected_version=version)
             with (work / 'install.log').open('wb') as log:
                 def execute(args, **kwargs):
@@ -499,6 +615,12 @@ def main():
             test_real_connection(root, work, 'fresh install')
             updater = PortalUpdate(root, public, pin)
             maintenance = SystemdMaintenance(updater)
+            if mode == 'gost-security':
+                phase = 'real GOST authentication and destination protection'
+                exercise_gost_security(root, work, stage)
+                require(b'ct state !=' in cmd('/usr/sbin/nft', 'list', 'table', 'inet', fence),
+                        'external ingress fence was lost during GOST acceptance')
+                return
             if mode == 'fresh-current':
                 phase = 'current fresh install: boot guard'
                 exercise_fresh_core_guard(root, maintenance)
@@ -606,8 +728,11 @@ def main():
         if fenced:
             # No uninstall or cleanup of unrelated host resources. If either
             # stop fails, retain the ingress fence until the runner is destroyed.
-            stopped = subprocess.run(['/usr/bin/systemctl', 'stop', 'hysteria-server.service',
-                                      'hysteria-portal.service'], capture_output=True, timeout=45)
+            units = ['hysteria-server.service', 'hysteria-portal.service']
+            if mode == 'gost-security' and Path('/etc/systemd/system/gost.service').exists():
+                units.insert(0, 'gost.service')
+            stopped = subprocess.run(['/usr/bin/systemctl', 'stop', *units],
+                                     capture_output=True, timeout=45)
             if stopped.returncode == 0:
                 cmd('/usr/sbin/nft', 'delete', 'table', 'inet', fence)
             else:
