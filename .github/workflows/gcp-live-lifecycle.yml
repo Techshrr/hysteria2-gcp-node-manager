@@ -7,11 +7,11 @@ on:
     paths:
       - 'gcp_node/**'
       - 'install.sh'
+      - 'awgctl.sh'
       - 'portal.py'
       - 'portal_assets.py'
       - 'usage-meter-*.py'
-      - 'tests/gcp_live_lifecycle_ci.py'
-      - 'tests/reality_tls_fixture.go'
+      - 'tests/**'
       - '.github/workflows/gcp-live-lifecycle.yml'
   workflow_dispatch:
 
@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout immutable development source
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false

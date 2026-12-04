@@ -22,7 +22,9 @@ jobs:
     name: 语法 / AWG 逻辑 / 门户
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: 确保 shell 可执行位
         run: chmod +x install.sh awgctl.sh tests/test_awgctl.sh

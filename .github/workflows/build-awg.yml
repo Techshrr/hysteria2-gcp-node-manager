@@ -27,9 +27,9 @@ on:
         required: false
         default: 'v3.1.20260812'
       publish:
-        description: '构建完成后发布到 Release'
+        description: '明确批准后发布到 Release（默认仅构建）'
         type: boolean
-        default: true
+        default: false
   push:
     tags:
       - 'awg-v*'
@@ -83,15 +83,16 @@ jobs:
           echo "目标: amneziawg-go $TAG → $GOARCH${GOARM:+ GOARM=$GOARM}"
 
       - name: 检出 amneziawg-go
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: amnezia-vpn/amneziawg-go
           ref: ${{ steps.meta.outputs.tag }}
           path: src
           fetch-depth: 1
+          persist-credentials: false
 
       - name: 安装 Go（版本取自 go.mod）
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: src/go.mod
           cache-dependency-path: src/go.sum
@@ -126,7 +127,7 @@ jobs:
           ./amneziawg-go --version 2>&1 | head -3 || true
 
       - name: 上传产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: go-${{ matrix.line }}-${{ matrix.arch }}
           path: src/amneziawg-go
@@ -143,12 +144,13 @@ jobs:
         arch: [amd64, arm64, armv7]
     steps:
       - name: 检出 amneziawg-tools
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: amnezia-vpn/amneziawg-tools
           ref: ${{ env.AWG_TOOLS_TAG }}
           path: src
           fetch-depth: 1
+          persist-credentials: false
 
       - name: 安装交叉编译工具链
         run: |
@@ -196,7 +198,7 @@ jobs:
           ls -la out/
 
       - name: 上传产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tools-${{ matrix.arch }}
           path: src/out/*
@@ -210,14 +212,16 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    # push 触发必定发布；手动触发时遵循 publish 开关（默认 true）
+    # awg-v* 标签是显式发布入口；手动运行默认仅构建，须明确打开 publish 才发布。
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
     steps:
       - name: 检出本仓库（取 CHANGELOG 说明用）
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: 下载全部产物
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
 
