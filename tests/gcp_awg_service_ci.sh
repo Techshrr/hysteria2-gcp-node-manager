@@ -245,10 +245,11 @@ healthy() {
 # systemd service stays behind its original fence for the entire exercise.
 exercise_local_transfer() (
     set -Eeuo pipefail
-    local suffix ns_s ns_c if_s if_c link_s link_c lab
-    local made_s=0 made_c=0 p pid server_pid
+    local suffix ns_s ns_c ns_t if_s if_c link_s link_c lab out_s out_t
+    local made_s=0 made_c=0 made_t=0 p pid server_pid
     suffix="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
-    ns_s="hy2awgs-$suffix"; ns_c="hy2awgc-$suffix"
+    ns_s="hy2awgs-$suffix"; ns_c="hy2awgc-$suffix"; ns_t="hy2awgt-$suffix"
+    out_s="os$suffix"; out_t="ot$suffix"
     if_s="as$suffix"; if_c="ac$suffix"
     link_s="vs$suffix"; link_c="vc$suffix"
     lab="$(mktemp -d "$work/transfer.XXXXXXXX")"
@@ -257,15 +258,17 @@ exercise_local_transfer() (
         trap - EXIT
         set +e
         # Only namespaces created by this invocation may be removed.
-        for n in "$ns_s" "$ns_c"; do
+        for n in "$ns_s" "$ns_c" "$ns_t"; do
             if [[ "$n" == "$ns_s" && "$made_s" != 1 ]] ||
-               [[ "$n" == "$ns_c" && "$made_c" != 1 ]]; then continue; fi
+               [[ "$n" == "$ns_c" && "$made_c" != 1 ]] ||
+               [[ "$n" == "$ns_t" && "$made_t" != 1 ]]; then continue; fi
             for p in $(ip netns pids "$n"); do kill -TERM "$p" 2>/dev/null; done
         done
         sleep 0.2
-        for n in "$ns_s" "$ns_c"; do
+        for n in "$ns_s" "$ns_c" "$ns_t"; do
             if [[ "$n" == "$ns_s" && "$made_s" != 1 ]] ||
-               [[ "$n" == "$ns_c" && "$made_c" != 1 ]]; then continue; fi
+               [[ "$n" == "$ns_c" && "$made_c" != 1 ]] ||
+               [[ "$n" == "$ns_t" && "$made_t" != 1 ]]; then continue; fi
             for p in $(ip netns pids "$n"); do kill -KILL "$p" 2>/dev/null; done
             ip netns delete "$n" || rc=1
         done
@@ -391,6 +394,143 @@ PY
             awk 'NF==3 && $2>=32768 && $3>=32768 {good++} END {exit !(NR==1 && good==1)}'
     done
     echo "PASS AWG $line isolated native handshake and verified bidirectional 32 KiB TCP payloads"
+
+    # Local-only destination fixture. No default routes or external interfaces.
+    phase="awg$line isolated local NAT and protected-destination checks"
+    ip netns add "$ns_t"
+    made_t=1
+    ip -n "$ns_s" link add "$out_s" type veth peer name "$out_t" netns "$ns_t"
+    ip -n "$ns_s" addr add 198.51.100.1/30 dev "$out_s"
+    ip -n "$ns_t" addr add 198.51.100.2/30 dev "$out_t"
+    ip -n "$ns_s" link set "$out_s" up
+    ip -n "$ns_t" link set "$out_t" up
+    ip -n "$ns_t" link set lo up
+    ip netns exec "$ns_t" sysctl -qw net.ipv4.ip_forward=0
+    local allowed=198.51.100.2 target hook_up hook_down
+    local -a protected=(10.200.0.2 172.16.0.2 192.168.0.2 169.254.169.254 100.64.0.2)
+    for target in "$allowed" "${protected[@]}"; do
+        if [[ "$target" != "$allowed" ]]; then
+            ip -n "$ns_t" addr add "$target/32" dev lo
+            ip -n "$ns_s" route add "$target/32" via "$allowed" dev "$out_s"
+        fi
+        ip -n "$ns_c" route add "$target/32" dev "$if_c"
+    done
+    for n in "$ns_s" "$ns_c" "$ns_t"; do
+        [[ -z "$(ip -n "$n" -4 route show default)" ]]
+        [[ -z "$(ip -n "$n" -6 route show default)" ]]
+    done
+    [[ "$(ip -n "$ns_s" -o link show | wc -l)" == 4 ]]
+    [[ "$(ip -n "$ns_c" -o link show | wc -l)" == 3 ]]
+    [[ "$(ip -n "$ns_t" -o link show | wc -l)" == 2 ]]
+    if ip -n "$ns_t" -4 route get 10.66.66.2 >/dev/null 2>&1; then exit 1; fi
+    # Use the actual trusted product-generated hooks, only in server netns.
+    [[ "$(grep -c '^PostUp = ' "$state/awg0.conf")" == 1 ]]
+    [[ "$(grep -c '^PostDown = ' "$state/awg0.conf")" == 1 ]]
+    hook_up="$(sed -n 's/^PostUp = //p' "$state/awg0.conf" | sed "s/\bawg0\b/$if_s/g")"
+    hook_down="$(sed -n 's/^PostDown = //p' "$state/awg0.conf" | sed "s/\bawg0\b/$if_s/g")"
+    [[ -n "$hook_up" && -n "$hook_down" ]]
+    ip netns exec "$ns_s" iptables -P FORWARD DROP
+    ip netns exec "$ns_s" iptables -S FORWARD > "$lab/forward.before"
+    ip netns exec "$ns_s" iptables -t nat -S POSTROUTING > "$lab/nat.before"
+    timeout 15 ip netns exec "$ns_s" /bin/bash -ec "$hook_up" >>"$work/private.log" 2>&1
+    [[ "$(ip netns exec "$ns_s" sysctl -n net.ipv4.ip_forward)" == 1 ]]
+    [[ "$(ip netns exec "$ns_c" sysctl -n net.ipv4.ip_forward)" == 0 ]]
+    [[ "$(ip netns exec "$ns_t" sysctl -n net.ipv4.ip_forward)" == 0 ]]
+    check_fence
+    cat >"$lab/forward.py" <<'PY'
+import hashlib
+from pathlib import Path
+import secrets
+import socket
+import sys
+
+port = 29702
+
+def exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise RuntimeError('short local fixture transfer')
+        data.extend(chunk)
+    return bytes(data)
+
+mode = sys.argv[1]
+if mode == 'serve':
+    with socket.socket() as listener:
+        listener.settimeout(45)
+        listener.bind(('0.0.0.0', port))
+        listener.listen(8)
+        Path(sys.argv[2]).touch()
+        for _ in range(7):
+            conn, remote = listener.accept()
+            with conn:
+                conn.settimeout(10)
+                if remote[0] != '198.51.100.1':
+                    raise RuntimeError('unexpected non-NAT source')
+                request = exact(conn, 4096)
+                conn.sendall(hashlib.sha256(request).digest())
+        listener.settimeout(1)
+        try:
+            unexpected, _ = listener.accept()
+        except socket.timeout:
+            pass
+        else:
+            unexpected.close()
+            raise RuntimeError('protected destination unexpectedly reached')
+elif mode == 'allow':
+    data = secrets.token_bytes(4096)
+    with socket.create_connection((sys.argv[2], port), timeout=8,
+                                  source_address=(sys.argv[3], 0)) as conn:
+        conn.settimeout(8)
+        conn.sendall(data)
+        if exact(conn, 32) != hashlib.sha256(data).digest():
+            raise RuntimeError('local forwarded payload mismatch')
+else:
+    try:
+        conn = socket.create_connection((sys.argv[2], port), timeout=1.5,
+                                        source_address=('10.66.66.2', 0))
+    except socket.timeout:
+        pass
+    else:
+        conn.close()
+        raise RuntimeError('protected destination reachable')
+PY
+    timeout 60 ip netns exec "$ns_t" /usr/bin/python3 "$lab/forward.py" serve "$lab/forward.ready" >>"$work/private.log" 2>&1 &
+    server_pid=$!
+    for ((i=0; i<100; i++)); do
+        [[ -f "$lab/forward.ready" ]] && break
+        kill -0 "$server_pid" 2>/dev/null || exit 1
+        sleep 0.1
+    done
+    [[ -f "$lab/forward.ready" ]]
+    # All simulated protected targets have a functioning direct listener.
+    for target in "$allowed" "${protected[@]}"; do
+        timeout 12 ip netns exec "$ns_s" /usr/bin/python3 "$lab/forward.py" allow "$target" 198.51.100.1 >>"$work/private.log" 2>&1
+    done
+    for target in "${protected[@]}"; do
+        [[ "$(ip -n "$ns_c" -4 route get "$target")" == *"dev $if_c "* ]]
+        timeout 5 ip netns exec "$ns_c" /usr/bin/python3 "$lab/forward.py" deny "$target" >>"$work/private.log" 2>&1
+    done
+    [[ "$(ip -n "$ns_c" -4 route get "$allowed")" == *"dev $if_c "* ]]
+    timeout 12 ip netns exec "$ns_c" /usr/bin/python3 "$lab/forward.py" allow "$allowed" 10.66.66.2 >>"$work/private.log" 2>&1
+    wait "$server_pid"
+    ip netns exec "$ns_s" iptables -nvxL FORWARD > "$lab/forward.counters"
+    ip netns exec "$ns_s" iptables -t nat -nvxL POSTROUTING > "$lab/nat.counters"
+    for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
+        awk -v iface="$if_s" -v network="$cidr" '$3=="DROP" && $6==iface && $9==network && $1>0 {found++} END {exit !(found==1)}' "$lab/forward.counters"
+    done
+    awk -v iface="$if_s" '$3=="ACCEPT" && $6==iface && $1>0 {found++} END {exit !(found==1)}' "$lab/forward.counters"
+    awk -v iface="$if_s" '$3=="ACCEPT" && $7==iface && $1>0 {found++} END {exit !(found==1)}' "$lab/forward.counters"
+    awk '$3=="MASQUERADE" && $8=="10.66.66.0/24" && $1>0 {found++} END {exit !(found==1)}' "$lab/nat.counters"
+    timeout 15 ip netns exec "$ns_s" /bin/bash -ec "$hook_down" >>"$work/private.log" 2>&1
+    ip netns exec "$ns_s" iptables -S FORWARD > "$lab/forward.after"
+    ip netns exec "$ns_s" iptables -t nat -S POSTROUTING > "$lab/nat.after"
+    cmp "$lab/forward.before" "$lab/forward.after"
+    cmp "$lab/nat.before" "$lab/nat.after"
+    ip netns exec "$ns_s" sysctl -qw net.ipv4.ip_forward=0
+    check_fence
+    echo "PASS AWG $line isolated NAT, return path, five protected CIDR denials and generated rule cleanup"
 )
 
 snapshot() {
