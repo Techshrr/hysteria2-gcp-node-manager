@@ -133,6 +133,12 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: PYTHONPATH="$PWD" python3 tests/gcp_systemd_ci_smoke.py
 
+      - name: Real systemd WARP runtime transaction and interruption smoke
+        run: |
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            /usr/bin/python3 -I -B "$PWD/tests/gcp_warp_systemd_ci.py"
+
       # The development push trigger was removed to avoid duplicate CI.
       # Use the exact same-repository PR head, not the synthetic merge commit.
       - name: Checkout reviewed development head for candidate build

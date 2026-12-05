@@ -5328,6 +5328,19 @@ warp_migrate_legacy_outbound() {
     return 1
 }
 
+warp_require_clean_recovery() {
+    local dir="$1" config="$2" path
+    # A killed installer may have left recovery data. Never guess that it
+    # is stale, delete it, or begin another transaction over an uncertain state.
+    for path in "$dir"/.wgcf-stage.* "$dir"/.warp-runtime.* "$config".rollback.* "$config".migrate.*; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            echo "WARP recovery data exists; preserve it and reconcile the previous transaction before retrying." >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
 install_warp_local_proxy() {
     # BUGFIX #7/#8: Cloudflare 官方 cloudflare-warp 包在 Debian 12 / bookworm 因 signed-by
     # apt keyring 解析 bug 永远装不上，且失败会残留无效 apt 源。改为直接从 GitHub release
@@ -5430,19 +5443,6 @@ install_warp_local_proxy() {
         fi
     done
 
-    warp_require_clean_recovery() {
-        local dir="$1" config="$2" path
-        # A killed installer may have left recovery data. Never guess that it
-        # is stale, delete it, or begin another transaction over an uncertain state.
-        for path in "$dir"/.wgcf-stage.* "$dir"/.warp-runtime.* "$config".rollback.* "$config".migrate.*; do
-            if [[ -e "$path" || -L "$path" ]]; then
-                echo "WARP recovery data exists; preserve it and reconcile the previous transaction before retrying." >&2
-                return 1
-            fi
-        done
-        return 0
-    }
-
     warp_prepare_credentials() {
         (
             umask 077
@@ -5492,7 +5492,7 @@ install_warp_local_proxy() {
     warp_runtime_transaction() {
         (
             umask 077
-            local cfg="$1" units_dir="$2" bin_dir="$3" action="$4" stage="" i path unit load fragment enabled active rc
+            local cfg="$1" units_dir="$2" bin_dir="$3" action="$4" stage="" i path unit load fragment enabled active rc digest mode
             local -a files=("$cfg" "$units_dir/wireproxy.service" "$bin_dir/hy2-warp-watchdog.sh" "$units_dir/hy2-warp-watchdog.service" "$units_dir/hy2-warp-watchdog.timer")
             local -a units=(wireproxy.service hy2-warp-watchdog.service hy2-warp-watchdog.timer)
             local -a prior_enabled=() prior_active=()
@@ -7225,6 +7225,9 @@ uninstall_all() {
     if [[ "$confirm" =~ ^[Yy]$ ]]; then
         acquire_installer_core_lock || return 1
         trap 'if declare -F release_installer_core_lock >/dev/null 2>&1; then release_installer_core_lock; fi; trap - RETURN' RETURN
+        # A pending WARP transaction may contain the only intact configuration.
+        # Refuse the entire uninstall under the shared lock before stopping services.
+        warp_require_clean_recovery /etc/wireguard "$HY2_CONFIG" || return 1
         log_step "正在停止并删除系统服务..."
         systemctl stop hysteria-server 2>/dev/null || true
         systemctl disable hysteria-server 2>/dev/null || true

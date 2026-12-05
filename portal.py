@@ -18755,7 +18755,7 @@ warp_prepare_credentials() {
 warp_runtime_transaction() {
     (
         umask 077
-        local cfg="$1" units_dir="$2" bin_dir="$3" action="$4" stage="" i path unit load fragment enabled active rc
+        local cfg="$1" units_dir="$2" bin_dir="$3" action="$4" stage="" i path unit load fragment enabled active rc digest mode
         local -a files=("$cfg" "$units_dir/wireproxy.service" "$bin_dir/hy2-warp-watchdog.sh" "$units_dir/hy2-warp-watchdog.service" "$units_dir/hy2-warp-watchdog.timer")
         local -a units=(wireproxy.service hy2-warp-watchdog.service hy2-warp-watchdog.timer)
         local -a prior_enabled=() prior_active=()

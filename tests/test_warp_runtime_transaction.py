@@ -212,6 +212,65 @@ printf 'MUTATION_ALLOWED\n'
                 call = 'warp_require_clean_recovery "$WG_DIR" "$HY2_CONF"'
             self.assertLess(section.index(call), section.index('! -x "$WGCF_BIN"'))
 
+    def test_uninstall_refuses_pending_recovery_before_stopping_any_service(self):
+        source = (ROOT / 'install.sh').read_text(encoding='utf-8')
+        guard = re.search(r'(?m)^warp_require_clean_recovery\(\) \{\n.*?^\}', source, re.S)
+        self.assertIsNotNone(guard)
+        # Execute the real uninstall prefix through the first destructive call,
+        # with only fixture paths and a simulated shared lock/service operation.
+        begin = source.index('uninstall_all() {')
+        end = source.index('        systemctl stop hysteria-server', begin)
+        prefix = source[begin:end] + '        systemctl stop hysteria-server\n    fi\n}\n'
+        self.assertIn('warp_require_clean_recovery /etc/wireguard "$HY2_CONFIG"', prefix)
+        for kind in ('clean', 'credential-stage', 'runtime-stage', 'migration-backup',
+                     'migration-stage', 'dangling'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                wg, hy = root / 'wg', root / 'hy'
+                wg.mkdir(mode=0o700)
+                hy.mkdir(mode=0o700)
+                config = hy / 'config.yaml'
+                config.write_text('original')
+                pending = {
+                    'credential-stage': wg / '.wgcf-stage.old',
+                    'runtime-stage': wg / '.warp-runtime.old',
+                    'migration-backup': hy / 'config.yaml.rollback.old',
+                    'migration-stage': hy / 'config.yaml.migrate.old',
+                    'dangling': wg / '.warp-runtime.dangling',
+                }.get(kind)
+                if pending:
+                    if kind == 'dangling':
+                        pending.symlink_to(root / 'absent')
+                    else:
+                        pending.write_text('recovery fixture')
+                script = guard.group(0) + '\n' + prefix.replace('/etc/wireguard', '"$WG_FIXTURE"') + r'''
+WG_FIXTURE="$1"
+HY2_CONFIG="$2"
+AWG_SERVICE="$3/absent-service"
+AWG_CONFIG="$3/absent-config"
+acquire_installer_core_lock() { printf 'LOCK\n'; }
+release_installer_core_lock() { :; }
+log_info() { :; }
+log_step() { :; }
+systemctl() { printf 'MUTATION:%s\n' "$*"; }
+uninstall_all
+'''
+                run = subprocess.run([BASH, '-c', script, 'fixture', str(wg), str(config), td],
+                                     input='y\n', text=True, capture_output=True, timeout=10)
+                self.assertIn('LOCK', run.stdout)
+                self.assertEqual(config.read_text(), 'original')
+                if kind == 'clean':
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn('MUTATION:stop hysteria-server', run.stdout)
+                else:
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertNotIn('MUTATION:', run.stdout)
+                    self.assertIn('recovery data exists', run.stderr)
+                    if kind == 'dangling':
+                        self.assertTrue(pending.is_symlink())
+                    else:
+                        self.assertEqual(pending.read_text(), 'recovery fixture')
+
     def test_both_installers_use_transaction(self):
         for source in ('install.sh', 'portal.py'):
             text = (ROOT / source).read_text(encoding='utf-8')
