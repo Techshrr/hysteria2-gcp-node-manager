@@ -24,23 +24,30 @@
 # ==============================================================================
 set -uo pipefail
 
-# ⚠️ 不用 raw.githubusercontent.com 取 install.sh：它 push 后数分钟仍返回旧内容
-# （且不把查询串算进缓存键，加 ?cb= 也没用 —— 见仓库内 awgctl.sh 的 awg_fetch_ctl 注释）。
-# 本测试要验的是【当前代码】，所以走权威源；raw 仅作最后兜底。
-REPO_SLUG="yys9253462-gif/hysteria2-installer"
-fetch_install_sh() {
-    local out="$1"
-    curl -fsSL --max-time 30 -H "Accept: application/vnd.github.raw" \
-        "https://api.github.com/repos/${REPO_SLUG}/contents/install.sh?ref=main" \
-        -o "$out" 2>/dev/null && [[ -s "$out" ]] && grep -q 'Hysteria 2' "$out" && return 0
-    curl -fsSL --max-time 30 \
-        "https://cdn.jsdelivr.net/gh/${REPO_SLUG}@main/install.sh" \
-        -o "$out" 2>/dev/null && [[ -s "$out" ]] && grep -q 'Hysteria 2' "$out" && return 0
-    curl -fsSL --max-time 30 \
-        "https://raw.githubusercontent.com/${REPO_SLUG}/main/install.sh" \
-        -o "$out" 2>/dev/null && [[ -s "$out" ]] && grep -q 'Hysteria 2' "$out" && return 0
-    return 1
-}
+# Historical manual smoke is not a signed-product acceptance gate.
+# Require a separately verified local stage and a disposable test host.
+# The binary source is still the legacy AWG release path.
+if [[ "${HY2_AWG_DISPOSABLE_TEST_HOST:-}" != yes || "${EUID:-$(id -u)}" != 0 ]]; then
+    echo "仅允许经明确确认的独立一次性 root 测试主机执行。" >&2
+    exit 2
+fi
+if [[ $# != 1 || ! -d "$1" || -L "$1" ]]; then
+    echo "请传入已经通过独立签名验证的本地 stage 目录（不下载上游安装器）。" >&2
+    exit 2
+fi
+STAGE="$(cd -- "$1" && pwd -P)" || exit 2
+INSTALL_SH="$STAGE/install.sh"
+if [[ ! -f "$INSTALL_SH" || -L "$INSTALL_SH" || ! -f "$STAGE/awgctl.sh" || -L "$STAGE/awgctl.sh" ]]; then
+    echo "本地 stage 缺失独立安装器或 AWG 控制工具。" >&2
+    exit 2
+fi
+if [[ -e /etc/amnezia || -L /etc/amnezia || -e /usr/local/bin/hy2-awgctl || -L /usr/local/bin/hy2-awgctl ]] ||
+    ip link show awg0 >/dev/null 2>&1 || ip link show awgtest >/dev/null 2>&1; then
+    echo "存在 AWG 配置、工具或接口，拒绝执行破坏性历史冒烟脚本。" >&2
+    exit 2
+fi
+export HY2_PRODUCT_BUNDLE_ONLY=1
+umask 077
 CTL=/usr/local/bin/hy2-awgctl
 TEST_IF=awgtest
 TEST_CONF=/etc/amnezia/amneziawg/${TEST_IF}.conf
@@ -69,11 +76,9 @@ echo "Hysteria2 测试前状态: ${PRE_HY2}"
 
 # ---------------------------------------------------------------- 1. 装
 step "1. 通过项目真实路径安装 AWG 3.x"
-fetch_install_sh /tmp/hy2-install.sh || { echo "下载 install.sh 失败（三个源均不可用）"; exit 1; }
-echo "    install.sh 大小: $(stat -c%s /tmp/hy2-install.sh) 字节"
-echo "    含多源回退函数 awg_fetch_ctl: $(grep -c 'awg_fetch_ctl' /tmp/hy2-install.sh) 处"
+echo "    使用已单独验签的本地安装器"
 
-bash /tmp/hy2-install.sh awg-install --line 3 --endpoint "$PUBLIC_IP" --client smoketest >/tmp/awginstall.log 2>&1
+bash "$INSTALL_SH" awg-install --line 3 --endpoint "$PUBLIC_IP" --client smoketest >/tmp/awginstall.log 2>&1
 RC=$?
 chk "安装命令退出码" "$RC" "0"
 if [[ $RC -ne 0 ]]; then echo "--- 安装日志尾部 ---"; tail -30 /tmp/awginstall.log; exit 1; fi
@@ -96,7 +101,7 @@ fi
 echo "    iptables 实际监听确认:"; ss -lunp 2>/dev/null | grep -E "amneziawg-go|:${AWG_PORT} " | sed 's/^/      /' || echo "      (未匹配到)"
 
 step "3. 端口落入劫持区间时必须被拒绝"
-bash /tmp/hy2-install.sh awg install --line 3 --port 25000 --endpoint "$PUBLIC_IP" >/tmp/awgreject.log 2>&1
+bash "$INSTALL_SH" awg install --line 3 --port 25000 --endpoint "$PUBLIC_IP" >/tmp/awgreject.log 2>&1
 chk "拒绝 25000 的退出码非 0" "$([[ $? -ne 0 ]] && echo yes || echo no)" "yes"
 if grep -q "跳跃区间" /tmp/awgreject.log; then ok "报错信息点明了原因"; else bad "报错未说明原因"; fi
 
@@ -237,6 +242,5 @@ chk "Hysteria2 跳跃规则仍在" "$(iptables -t nat -S PREROUTING 2>/dev/null 
 echo
 echo "================ 结果 ================"
 echo "  通过: ${PASS}   失败: ${FAIL}"
-[[ -f /tmp/hy2-install.sh ]] && rm -f /tmp/hy2-install.sh
 [[ $FAIL -eq 0 ]] && echo "  全部通过" || echo "  存在问题，见上方 [FAIL]"
 exit $(( FAIL > 0 ? 1 : 0 ))

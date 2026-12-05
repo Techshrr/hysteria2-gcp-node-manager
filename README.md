@@ -29,6 +29,10 @@
 
 独立发布设计：固定提交构建 ZIP 和清单，使用离线签名密钥签署清单；节点从独立可信渠道获得验证器、公钥及其固定指纹，先验签，再逐文件验 SHA-256。只在完整验收后的正式发布流程中执行安装或升级。
 
+### AWG 二进制开发候选包
+
+AWG 构建工作流固定已审阅的上游提交；开发分支修改该工作流时或手动仅构建时，生成私有 Actions Artifact `UNSIGNED-awg-candidates-<commit>`（两条协议线 × 三种架构、SHA256SUMS，保留 7 天）。不会自动发布 Release。它仍是未签名开发候选包，不代表已完成真实隧道、多架构运行或私有签名分发验收。现有 AWG 安装器仍依赖独立上游二进制源，禁止将开发候选包直接用于生产安装。
+
 ### 未签名候选包与独立交接
 
 开发分支 push 的 GCP foundation 工作流在自身测试全部通过后构建并上传仅含 `manifest.json` 与 `bundle.zip` 的 `UNSIGNED-development-candidate-<commit>` 私有仓库 Actions artifact（保留 7 天）。不是 GitHub Release，也不代表其它工作流已通过。不会上传任何密钥、签名或节点数据。
