@@ -19025,7 +19025,11 @@ if systemctl list-unit-files 2>/dev/null | grep -q '^warp-svc'; then
 fi
 log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
 '''
-                res = subprocess.run(['bash', '-c', install_warp_sh], capture_output=True, text=True, errors='replace', timeout=180)
+                # Retain the shared flock in descendants if the shell times out.
+                # Closing the request's descriptor must not unlock a live writer.
+                res = subprocess.run(['bash', '-c', install_warp_sh], capture_output=True,
+                                     text=True, errors='replace', timeout=180,
+                                     pass_fds=(warp_core_fd,) if os.name == 'posix' else ())
                 if res.returncode != 0:
                     err_detail = (res.stderr or res.stdout or '').strip()
                     # 🔴 2026-10-28 修：裸 bash -c 脚本失败时 stderr 常为空

@@ -3,6 +3,9 @@
 import ast
 import copy
 import os
+import shutil
+import subprocess
+import time
 import tempfile
 import sys
 import threading
@@ -100,6 +103,53 @@ class InstallWarpHardeningTests(unittest.TestCase):
             self.assertEqual(status2, 409)
             self.assertFalse(payload2['ok'])
 
+
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('bash') and portal.fcntl is not None,
+                         'requires POSIX flock and bash')
+    def test_install_child_retains_core_lock_after_parent_timeout(self):
+        # Execute the actual installer subprocess call with only its payload
+        # and duration replaced: no downloads, systemd calls or host writes.
+        tree = ast.parse(PORTAL.read_text(encoding='utf-8'))
+        handler = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                       and n.name == '_h_post_install_warp')
+        call = next(n for n in ast.walk(handler) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute) and n.func.attr == 'run'
+                    and any(isinstance(a, ast.Name) and a.id == 'install_warp_sh'
+                            for arg in n.args if isinstance(arg, ast.List) for a in arg.elts))
+        call = copy.deepcopy(call)
+        for keyword in call.keywords:
+            if keyword.arg == 'timeout':
+                keyword.value = ast.Constant(0.75)
+        code = compile(ast.fix_missing_locations(ast.Expression(call)), '<warp-child>', 'eval')
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {
+                'HY2_CORE_OPERATION_LOCK': str(Path(td) / 'core.lock'),
+                'READY': str(Path(td) / 'ready'), 'DONE': str(Path(td) / 'done')}):
+            ready, done = Path(td) / 'ready', Path(td) / 'done'
+            fd = portal.acquire_core_operation_lock()
+            try:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        eval(code, {'subprocess': subprocess, 'os': os, 'warp_core_fd': fd,
+                                    'install_warp_sh': '(echo ready > "$READY"; while [[ ! -e "$DONE" ]]; do sleep .02; done) </dev/null >/dev/null 2>&1 & wait'})
+                finally:
+                    os.close(fd)
+                self.assertTrue(ready.exists(), 'fixture descendant did not start')
+                with self.assertRaises(RuntimeError):
+                    other = portal.acquire_core_operation_lock()
+                    os.close(other)
+            finally:
+                done.touch()
+                # The surviving fixture child is bounded by this file signal.
+                for _ in range(100):
+                    try:
+                        other = portal.acquire_core_operation_lock()
+                    except RuntimeError:
+                        time.sleep(.02)
+                    else:
+                        os.close(other)
+                        break
+                else:
+                    self.fail('descendant failed to release the core lock')
 
 if __name__ == '__main__':
     unittest.main()
