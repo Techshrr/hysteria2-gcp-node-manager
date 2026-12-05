@@ -5360,19 +5360,6 @@ install_warp_local_proxy() {
             return 1
         fi
     done
-    if [[ ! -f "$HY2_WARP_OWNED_MARKER" ]]; then
-        if [[ -f /etc/systemd/system/wireproxy.service && -f /etc/wireguard/wp.conf ]] \
-                && grep -qF '# wireproxy config (managed by hysteria2-installer, do not edit)' \
-                    /etc/wireguard/wp.conf \
-                && grep -qF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' \
-                    /etc/systemd/system/wireproxy.service; then
-            # Adopt only an unmistakably older installer-managed WARP deployment.
-            (umask 077; : > "$HY2_WARP_OWNED_MARKER" && chmod 600 "$HY2_WARP_OWNED_MARKER")
-        elif [[ -e "$WP_BIN" || -e /etc/systemd/system/wireproxy.service || -e /etc/wireguard/wp.conf ]]; then
-            log_err "wireproxy 资产已存在但归属无法确认；为避免覆盖宿主服务，已停止 WARP 安装。"
-            return 1
-        fi
-    fi
     warp_private_input() {
         local path="$1" owner links mode
         [[ ! -L "$path" ]] || return 1
@@ -5392,6 +5379,37 @@ install_warp_local_proxy() {
         (( (8#$mode & 8#022) == 0 ))
     }
 
+    # Validate ownership evidence before reading or changing any marker.
+    for _wpath in "$HY2_DIR" /etc/systemd/system /usr/local/bin; do
+        if [[ ! -d "$_wpath" ]] || ! warp_private_directory "$_wpath"; then
+            log_err "WARP 归属目录不安全，拒绝安装。"
+            return 1
+        fi
+    done
+    if ! warp_private_directory "$WGCF_DIR"; then
+        log_err "WireGuard 配置目录所有者或权限不安全，拒绝安装。"
+        return 1
+    fi
+    for _wpath in "$HY2_WARP_OWNED_MARKER" /etc/wireguard/wp.conf /etc/systemd/system/wireproxy.service /usr/local/bin/hy2-warp-watchdog.sh /etc/systemd/system/hy2-warp-watchdog.service /etc/systemd/system/hy2-warp-watchdog.timer; do
+        if ! warp_private_input "$_wpath"; then
+            log_err "WARP 归属或服务文件不安全，拒绝安装。"
+            return 1
+        fi
+    done
+    if [[ ! -f "$HY2_WARP_OWNED_MARKER" ]]; then
+        if [[ -f /etc/systemd/system/wireproxy.service && -f /etc/wireguard/wp.conf ]] \
+                && grep -qF '# wireproxy config (managed by hysteria2-installer, do not edit)' \
+                    /etc/wireguard/wp.conf \
+                && grep -qF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' \
+                    /etc/systemd/system/wireproxy.service; then
+            # Adopt only an unmistakably older installer-managed WARP deployment.
+            # Defer the marker until other preflight checks have passed.
+            :
+        elif [[ -e "$WP_BIN" || -e /etc/systemd/system/wireproxy.service || -e /etc/wireguard/wp.conf || -e /usr/local/bin/hy2-warp-watchdog.sh || -e /etc/systemd/system/hy2-warp-watchdog.service || -e /etc/systemd/system/hy2-warp-watchdog.timer ]]; then
+            log_err "wireproxy 资产已存在但归属无法确认；为避免覆盖宿主服务，已停止 WARP 安装。"
+            return 1
+        fi
+    fi
     warp_executable_input() {
         local path="$1"
         warp_private_input "$path" || return 1
@@ -5576,7 +5594,10 @@ install_warp_local_proxy() {
     fi
     # 只有可信 wireproxy 二进制已成功安装，才登记本项目所有权。
     if [[ ! -e "$HY2_WARP_OWNED_MARKER" ]]; then
-        (umask 077; : > "$HY2_WARP_OWNED_MARKER" && chmod 600 "$HY2_WARP_OWNED_MARKER")
+        if ! (umask 077; set -o noclobber; : > "$HY2_WARP_OWNED_MARKER"); then
+            log_err "无法安全写入 WARP 归属标记，安装未完成。"
+            return 1
+        fi
     fi
 
     # 3. 匿名注册 WARP 设备 (一次性)

@@ -18617,43 +18617,6 @@ if [ -L "$WARP_OWNED_MARKER" ] || [ -L "$WP_BIN" ] || [ -L /etc/systemd/system/w
     echo "检测到 WARP 相关路径为符号链接，已拒绝安装以防覆盖宿主文件。" >&2
     exit 1
 fi
-if [ ! -f "$WARP_OWNED_MARKER" ]; then
-    if [ -f /etc/systemd/system/wireproxy.service ] && [ -f "$WP_CFG" ] \
-            && grep -qF '# wireproxy config (managed by hysteria2-installer, do not edit)' "$WP_CFG" \
-            && grep -qF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' \
-                /etc/systemd/system/wireproxy.service; then
-        :  # 旧版本装的，按我们的认领
-    elif [ -e "$WP_BIN" ] || [ -e /etc/systemd/system/wireproxy.service ] || [ -e "$WP_CFG" ]; then
-        echo "wireproxy 资产已存在但归属无法确认；为避免覆盖宿主服务，已停止 WARP 安装。" >&2
-        exit 1
-    fi
-fi
-# 标记在真正写入第一个 wireproxy 资产前才落（2026-11-04 修，与 install.sh 一致）：
-# 旧实现在下载之前就写，下载失败退出后标记留着，之后机主自己装的 wireproxy
-# 会被下次网页安装直接覆盖、被卸载当成本项目的删掉。
-claim_warp_assets() {
-    if [ -L "$WARP_OWNED_MARKER" ]; then
-        echo "WARP 归属标记不允许为符号链接" >&2
-        exit 1
-    fi
-    if [ ! -f "$WARP_OWNED_MARKER" ]; then
-        (umask 077; : > "$WARP_OWNED_MARKER" && chmod 600 "$WARP_OWNED_MARKER")
-    fi
-}
-atomic_write_mode() {
-    local dst="$1" mode="$2" tmp=""
-    if [ -L "$dst" ]; then
-        echo "${dst} 不允许为符号链接" >&2
-        return 1
-    fi
-    trap 'trap - RETURN; rm -f -- "${tmp:-}"' RETURN
-    tmp=$(umask 077; mktemp "${dst}.XXXXXX") || return 1
-    if ! cat > "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$dst"; then
-        rm -f -- "$tmp"
-        return 1
-    fi
-}
-
 warp_private_input() {
     local path="$1" owner links mode
     [[ ! -L "$path" ]] || return 1
@@ -18671,6 +18634,57 @@ warp_private_directory() {
     read -r owner mode < <(stat -c '%u %a' -- "$path") || return 1
     [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
     (( (8#$mode & 8#022) == 0 ))
+}
+
+# Validate ownership evidence before reading or changing any marker.
+for owner_dir in /etc/hysteria /etc/systemd/system /usr/local/bin; do
+    if [[ ! -d "$owner_dir" ]] || ! warp_private_directory "$owner_dir"; then
+        echo "WARP 归属目录不安全，拒绝安装。" >&2
+        exit 1
+    fi
+done
+if ! warp_private_directory "$WG_DIR"; then
+    echo "WireGuard 配置目录所有者或权限不安全，拒绝安装。" >&2
+    exit 1
+fi
+for owner_path in "$WARP_OWNED_MARKER" "$WP_CFG" /etc/systemd/system/wireproxy.service /usr/local/bin/hy2-warp-watchdog.sh /etc/systemd/system/hy2-warp-watchdog.service /etc/systemd/system/hy2-warp-watchdog.timer; do
+    warp_private_input "$owner_path" || { echo "WARP 归属或服务文件不安全，拒绝安装。" >&2; exit 1; }
+done
+if [ ! -f "$WARP_OWNED_MARKER" ]; then
+    if [ -f /etc/systemd/system/wireproxy.service ] && [ -f "$WP_CFG" ] \
+            && grep -qF '# wireproxy config (managed by hysteria2-installer, do not edit)' "$WP_CFG" \
+            && grep -qF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' \
+                /etc/systemd/system/wireproxy.service; then
+        :  # 旧版本装的，按我们的认领
+    elif [ -e "$WP_BIN" ] || [ -e /etc/systemd/system/wireproxy.service ] || [ -e "$WP_CFG" ] || [ -e /usr/local/bin/hy2-warp-watchdog.sh ] || [ -e /etc/systemd/system/hy2-warp-watchdog.service ] || [ -e /etc/systemd/system/hy2-warp-watchdog.timer ]; then
+        echo "wireproxy 资产已存在但归属无法确认；为避免覆盖宿主服务，已停止 WARP 安装。" >&2
+        exit 1
+    fi
+fi
+# 标记在真正写入第一个 wireproxy 资产前才落（2026-11-04 修，与 install.sh 一致）：
+# 旧实现在下载之前就写，下载失败退出后标记留着，之后机主自己装的 wireproxy
+# 会被下次网页安装直接覆盖、被卸载当成本项目的删掉。
+claim_warp_assets() {
+    if [ -L "$WARP_OWNED_MARKER" ]; then
+        echo "WARP 归属标记不允许为符号链接" >&2
+        exit 1
+    fi
+    if [ ! -f "$WARP_OWNED_MARKER" ]; then
+        (umask 077; set -o noclobber; : > "$WARP_OWNED_MARKER") || { echo "无法安全写入 WARP 归属标记，安装未完成。" >&2; exit 1; }
+    fi
+}
+atomic_write_mode() {
+    local dst="$1" mode="$2" tmp=""
+    if [ -L "$dst" ]; then
+        echo "${dst} 不允许为符号链接" >&2
+        return 1
+    fi
+    trap 'trap - RETURN; rm -f -- "${tmp:-}"' RETURN
+    tmp=$(umask 077; mktemp "${dst}.XXXXXX") || return 1
+    if ! cat > "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$dst"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
 }
 
 warp_executable_input() {
@@ -18838,8 +18852,8 @@ if [ ! -x "$WP_BIN" ]; then
     WP_STAGE=$(umask 077; mktemp "${WP_BIN}.new.XXXXXX") || { rm -rf "$TD"; exit 1; }
     install -m 755 "${TD}/x/${MEMBER}" "$WP_STAGE" || { rm -rf "$TD" "$WP_STAGE"; exit 1; }
     rm -rf "$TD"; trap - EXIT
-    claim_warp_assets
     mv -f "$WP_STAGE" "$WP_BIN" || { rm -f "$WP_STAGE"; exit 1; }
+    claim_warp_assets
 fi
 
 if [ -L "$WG_DIR" ] || [ -L "$WGCF_ACCT" ] || [ -L "$WGCF_CONF" ] || [ -L "$WP_CFG" ]; then
