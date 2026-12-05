@@ -4,6 +4,7 @@ Runs uniquely named, harmless sleep services and a timer on a disposable
 GitHub-hosted runner. No WARP account, keys, tunnels, proxy, firewall, network
 traffic, or production unit is used. Test failures are not retried.
 """
+import hashlib
 import os
 import re
 import subprocess
@@ -68,7 +69,7 @@ def scenario(source, case):
             (templates / str(i)).write_text(content + '# revision new\n')
         try:
             existing = case.startswith('existing')
-            active = case == 'existing-active-failure'
+            active = case in ('existing-active-failure', 'existing-active-kill')
             if existing:
                 cfg.write_text('old\n')
                 cfg.chmod(0o600)
@@ -110,7 +111,7 @@ change_runtime() {
     done
     systemctl restart "$WATCHDOG" || return 1
     printf 'ACTION_REACHED\n'
-    if [[ "$CASE" == fresh-kill ]]; then kill -KILL "$BASHPID"; fi
+    if [[ "$CASE" == *-kill ]]; then kill -KILL "$BASHPID"; fi
     [[ "$CASE" == fresh-success ]]
 }
 warp_runtime_transaction "$ROOT/wg/wp.conf" /etc/systemd/system "$ROOT/bin" change_runtime
@@ -125,15 +126,27 @@ warp_runtime_transaction "$ROOT/wg/wp.conf" /etc/systemd/system "$ROOT/bin" chan
                 if run.returncode or stages or cfg.read_text() != 'new\n' or [state(n) for n in names] != [
                         ('enabled', 'active'), ('static', 'active'), ('enabled', 'active')]:
                     raise RuntimeError('fresh activation failed')
-            elif case == 'fresh-kill':
+            elif case.endswith('-kill'):
                 if not run.returncode or len(stages) != 1:
                     raise RuntimeError('abrupt termination did not preserve recovery stage')
                 record = stages[0] / 'recovery.tsv'
                 lines = record.read_text().splitlines()
-                if (record.stat().st_mode & 0o777 != 0o600 or
-                        lines != ['WARP_RUNTIME_RECOVERY_V1'] +
-                        [f'file\t{i}\tabsent' for i in range(5)] +
-                        [f'unit\t{n}\tabsent\tinactive' for n in names]):
+                original_paths = [cfg, unit_files[0], script, unit_files[1], unit_files[2]]
+                wanted = ['WARP_RUNTIME_RECOVERY_V1']
+                for i, path in enumerate(original_paths):
+                    if path in before:
+                        payload, mode = before[path]
+                        digest = hashlib.sha256(payload).hexdigest()
+                        wanted.append(f'file\t{i}\tpresent\t{mode:o}\t{digest}')
+                        backup = stages[0] / str(i)
+                        if (backup.read_bytes(), backup.stat().st_mode & 0o777) != before[path]:
+                            raise RuntimeError('abrupt termination lost original backup')
+                    else:
+                        wanted.append(f'file\t{i}\tabsent')
+                wanted += [f'unit\t{n}\t{enabled}\t{running}'
+                           for n, (enabled, running) in zip(names, expected if existing else
+                                                            [('absent', 'inactive')] * 3)]
+                if record.stat().st_mode & 0o777 != 0o600 or lines != wanted:
                     raise RuntimeError('abrupt termination recovery evidence invalid')
             else:
                 if not run.returncode or stages:
@@ -178,7 +191,7 @@ def main():
         source = (root / filename).read_text(encoding='utf-8')
         print('Testing actual transaction helper from ' + filename, flush=True)
         for case in ('fresh-success', 'fresh-failure', 'existing-active-failure',
-                     'existing-disabled-failure', 'fresh-kill'):
+                     'existing-disabled-failure', 'fresh-kill', 'existing-active-kill'):
             scenario(source, case)
 
 

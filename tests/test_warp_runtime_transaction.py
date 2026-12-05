@@ -57,7 +57,12 @@ systemctl() {
     esac
 }
 sync() {
-    if [[ "$MODE" == sync-fail ]]; then return 1; fi
+    local count
+    count=$(cat "$ROOT/sync-count" 2>/dev/null || echo 0)
+    count=$((count+1))
+    printf '%s\n' "$count" > "$ROOT/sync-count"
+    if [[ "$MODE" == sync-fail || ( "$MODE" == commit-sync-fail && "$count" == 2 ) ||
+          ( "$MODE" == rollback-sync-fail && "$count" == 2 ) ]]; then return 1; fi
     command sync "$@"
 }
 change_runtime() {
@@ -77,7 +82,7 @@ change_runtime() {
     printf new > "$ROOT/bin/hy2-warp-watchdog.sh"
     chmod 755 "$ROOT/bin/hy2-warp-watchdog.sh"
     if [[ "$MODE" == signal ]]; then kill -TERM "$BASHPID"; fi
-    [[ "$MODE" == fresh-success || "$MODE" == existing-success ]]
+    [[ "$MODE" == fresh-success || "$MODE" == existing-success || "$MODE" == commit-sync-fail ]]
 }
 warp_runtime_transaction "$ROOT/wg/wp.conf" "$ROOT/units" "$ROOT/bin" change_runtime
 '''
@@ -89,7 +94,7 @@ class WarpRuntimeTransactionTests(unittest.TestCase):
         for source in ('install.sh', 'portal.py'):
             body = helpers((ROOT / source).read_text(encoding='utf-8'))
             for mode in ('fresh-success', 'fresh-fail', 'existing-success', 'existing-fail',
-                         'existing-disabled', 'restore-fail', 'stop-fail', 'foreign', 'signal', 'unsafe', 'sync-fail'):
+                         'existing-disabled', 'restore-fail', 'stop-fail', 'foreign', 'signal', 'unsafe', 'sync-fail', 'commit-sync-fail', 'rollback-sync-fail'):
                 with self.subTest(source=source, mode=mode), tempfile.TemporaryDirectory() as td:
                     root = Path(td)
                     for d in ('wg', 'units', 'bin', 'state'):
@@ -122,7 +127,7 @@ class WarpRuntimeTransactionTests(unittest.TestCase):
                             digest = hashlib.sha256(b'old').hexdigest()
                             self.assertEqual(record[1:6], [f'file\t{i}\tpresent\t{600 if i == 0 else 644}\t{digest}' for i in range(5)])
                             self.assertEqual(record[6:], [f'unit\t{x}\t{"static" if i == 1 else "enabled"}\tactive' for i, x in enumerate(names)])
-                    elif mode in ('restore-fail', 'stop-fail'):
+                    elif mode in ('restore-fail', 'stop-fail', 'rollback-sync-fail'):
                         self.assertNotEqual(run.returncode, 0)
                         self.assertEqual(len(backups), 1)
                         self.assertIn('rollback incomplete', run.stderr)
@@ -141,13 +146,16 @@ class WarpRuntimeTransactionTests(unittest.TestCase):
                                 self.assertTrue(f.is_symlink())
                             else:
                                 self.assertFalse(f.exists() or f.is_symlink())
-                        if mode in ('existing-fail', 'existing-disabled'):
+                        if mode in ('existing-fail', 'existing-disabled', 'commit-sync-fail'):
                             for x in names:
                                 self.assertEqual((root / 'state' / f'{x}.active').read_text().strip(),
                                                  'inactive' if mode == 'existing-disabled' else 'active')
                                 if 'watchdog.service' not in x:
                                     self.assertEqual((root / 'state' / f'{x}.enabled').read_text().strip(),
                                                      'disabled' if mode == 'existing-disabled' else 'enabled')
+                    if mode == 'commit-sync-fail':
+                        self.assertTrue((root / 'observed-recovery').exists())
+                        self.assertGreaterEqual(int((root / 'sync-count').read_text()), 5)
                     if mode == 'sync-fail':
                         self.assertFalse((root / 'observed-recovery').exists())
                         self.assertFalse(any(line.startswith(('stop ', 'disable ', 'enable ', 'start '))

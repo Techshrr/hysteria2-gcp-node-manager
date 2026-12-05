@@ -5518,6 +5518,12 @@ install_warp_local_proxy() {
                 prior_enabled+=("$enabled"); prior_active+=("$active")
             done
             stage=$(mktemp -d "$(dirname -- "$cfg")/.warp-runtime.XXXXXX") || return 1
+            warp_runtime_sync() {
+                local directory
+                for directory in "$(dirname -- "$cfg")" "$units_dir" "$bin_dir"; do
+                    sync -f "$directory" || return 1
+                done
+            }
             warp_runtime_cleanup() {
                 rc=$?
                 trap - EXIT INT TERM
@@ -5558,6 +5564,10 @@ install_warp_local_proxy() {
                             done
                         fi
                     fi
+                fi
+                # Keep recovery evidence until restored files and unit links are durable.
+                if [[ "$armed" == 1 && "$committed" == 0 && "$failed" == 0 ]]; then
+                    warp_runtime_sync || failed=1
                 fi
                 if [[ "$failed" == 1 ]]; then
                     echo "WARP runtime rollback incomplete; private backup retained: $stage" >&2
@@ -5601,6 +5611,8 @@ install_warp_local_proxy() {
                 fi
             done
             "$action" || return 1
+            # Do not discard the original state before all affected filesystems sync.
+            warp_runtime_sync || return 1
             committed=1
         )
     }
