@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from gcp_node.signature import (AWG_ASSETS, awg_asset_name, build_awg_manifest,
-                                verify_awg_manifest, stage_awg_archive)
+                                verify_awg_manifest, stage_awg_archive, stage_local_awg)
 
 COMMIT = 'a' * 40
 
@@ -111,6 +111,40 @@ class AwgSignatureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.stage()
         self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_local_operator_trust_is_separate_from_candidate(self):
+        node = self.root / 'node'
+        node.mkdir(mode=0o700)
+        trust = node / 'awg-trust'
+        trust.mkdir(mode=0o700)
+        candidate = node / 'awg-release'
+        self.source.rename(candidate)
+        (candidate / 'awg-manifest.json').write_bytes(self.manifest)
+        (candidate / 'awg-manifest.sig').write_bytes(self.signature)
+        key = trust / 'public.der'
+        key.write_bytes(self.public)
+        key.chmod(0o600)
+        policy = trust / 'selection.json'
+        selection = {'schema': 1, 'commit': COMMIT, 'key_sha256': self.pin}
+        policy.write_text(json.dumps(selection))
+        policy.chmod(0o600)
+        path = stage_local_awg(node, self.parent, arch='amd64', line='3')
+        self.assertEqual(path.read_bytes(), (candidate / path.name).read_bytes())
+        for invalid in (dict(selection, commit='b' * 40),
+                        dict(selection, key_sha256='0' * 64)):
+            policy.write_text(json.dumps(invalid))
+            with self.assertRaises(ValueError):
+                stage_local_awg(node, self.parent, arch='amd64', line='3')
+        policy.write_text(json.dumps(selection))
+        policy.chmod(0o644)
+        with self.assertRaises(ValueError):
+            stage_local_awg(node, self.parent, arch='amd64', line='3')
+        policy.chmod(0o600)
+        key.unlink()
+        key.symlink_to(self.root / 'public.der')
+        with self.assertRaises(OSError):
+            stage_local_awg(node, self.parent, arch='amd64', line='3')
+        self.assertEqual(len(list(self.parent.iterdir())), 1)
 
     def test_build_rejects_missing_extra_duplicate_and_wrong_checksums(self):
         original = self.sums.read_bytes()

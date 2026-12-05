@@ -171,6 +171,51 @@ def stage_awg_archive(directory, parent, manifest, signature, public_key, key_sh
     return target
 
 
+def _awg_trust_read(path, limit):
+    """Read operator-provisioned trust, not candidate-provided metadata."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or not 0 < info.st_size <= limit):
+            raise ValueError('unsafe AWG trust file')
+        data = handle.read(limit + 1)
+    if not 0 < len(data) <= limit:
+        raise ValueError('invalid AWG trust size')
+    return data
+
+
+def stage_local_awg(node, parent, *, arch, line):
+    """Use only separately provisioned local trust; no network or fallback.
+
+    The installed node and its ancestors must be operator-controlled.
+    Candidate files are untrusted until authenticated against the trust directory.
+    """
+    root = _awg_directory(node)
+    info = root.lstat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError('unsafe AWG node directory')
+    trust = _awg_directory(root / 'awg-trust')
+    info = trust.lstat()
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError('unsafe AWG trust directory')
+    policy = json.loads(_awg_trust_read(trust / 'selection.json', 4096),
+                        object_pairs_hook=_unique_object)
+    if (type(policy) is not dict or set(policy) != {'schema', 'commit', 'key_sha256'}
+            or type(policy['schema']) is not int or policy['schema'] != 1
+            or type(policy['key_sha256']) is not str
+            or not re.fullmatch(r'[0-9a-f]{64}', policy['key_sha256'])):
+        raise ValueError('invalid AWG trust selection')
+    _awg_commit(policy['commit'])
+    public_key = _awg_trust_read(trust / 'public.der', 128)
+    source = _awg_directory(root / 'awg-release')
+    return stage_awg_archive(
+        source, parent, _awg_read(source / AWG_MANIFEST, MAX_MANIFEST),
+        _awg_read(source / 'awg-manifest.sig', 64), public_key,
+        policy['key_sha256'], expected_commit=policy['commit'], arch=arch, line=line)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Offline AWG manifest and archive verification; no installation')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -182,6 +227,11 @@ def main(argv=None):
         stage.add_argument('--' + name, required=True)
     stage.add_argument('--arch', choices=AWG_ARCHES, required=True)
     stage.add_argument('--line', choices=AWG_LINES, required=True)
+    local = commands.add_parser('awg-local-stage')
+    local.add_argument('--node', required=True)
+    local.add_argument('--parent', required=True)
+    local.add_argument('--arch', choices=AWG_ARCHES, required=True)
+    local.add_argument('--line', choices=AWG_LINES, required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == 'awg-manifest':
@@ -194,6 +244,8 @@ def main(argv=None):
                 handle.flush()
                 os.fsync(handle.fileno())
             print(hashlib.sha256(payload).hexdigest())
+        elif args.command == 'awg-local-stage':
+            print(stage_local_awg(args.node, args.parent, arch=args.arch, line=args.line))
         else:
             print(stage_awg_archive(
                 args.directory, args.parent, _awg_read(args.manifest, MAX_MANIFEST),

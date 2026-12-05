@@ -336,6 +336,54 @@ jobs:
           test "$(find "$work/stage" -type f | wc -l)" -eq 6
           echo "PASS independently verified six real AWG archives; no test key or signature uploaded"
 
+      - name: Exercise real signed AWG installer binary acquisition (private fixture)
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -m 700 "$work/node" "$work/node/awg-trust" "$work/node/awg-release" "$work/bin" "$work/state"
+          cp -a gcp_node "$work/node/"
+          cp dist/*.tar.gz dist/awg-manifest.json "$work/node/awg-release/"
+          openssl genpkey -algorithm ED25519 -out "$work/key.pem"
+          openssl pkey -in "$work/key.pem" -pubout -outform DER -out "$work/node/awg-trust/public.der"
+          openssl pkeyutl -sign -inkey "$work/key.pem" -rawin -in "$work/node/awg-release/awg-manifest.json" -out "$work/node/awg-release/awg-manifest.sig"
+          rm -f "$work/key.pem"
+          chmod 600 "$work/node/awg-trust/public.der"
+          pin="$(sha256sum "$work/node/awg-trust/public.der" | cut -d ' ' -f 1)"
+          printf '{"schema":1,"commit":"%s","key_sha256":"%s"}\n' "$GITHUB_SHA" "$pin" > "$work/node/awg-trust/selection.json"
+          # Source actual product functions, omit CLI entry. All writable
+          # destinations are fixture paths; no services or interfaces are started.
+          # Any attempted legacy download is an explicit test failure.
+          source <(sed '$d' awgctl.sh)
+          AWG_SIGNED_ROOT="$work/node"
+          AWG_DIR="$work/state"
+          AWG_GO_BIN="$work/bin/amneziawg-go"
+          AWG_BIN="$work/bin/awg"
+          AWG_QUICK_BIN="$work/bin/awg-quick"
+          AWG_VERSION_FILE="$AWG_DIR/binaries.VERSION"
+          curl() { touch "$work/unexpected-network"; return 22; }
+          for line in 2 3; do
+            download_binaries "$line" amd64
+            "$AWG_BIN" --version
+            "$AWG_GO_BIN" --version
+            bash -n "$AWG_QUICK_BIN"
+            grep -Fx "protocol_line=awg$line" "$AWG_VERSION_FILE"
+            for component in amneziawg-go awg awg-quick; do
+              tar -xOzf "$work/node/awg-release/amneziawg-linux-amd64-awg$line.tar.gz" "./$component" | cmp - "$work/bin/$component"
+            done
+          done
+          sha256sum "$work/bin/"* "$AWG_VERSION_FILE" > "$work/before"
+          printf 'tamper' >> "$work/node/awg-release/amneziawg-linux-amd64-awg3.tar.gz"
+          if download_binaries 3 amd64; then exit 1; fi
+          sha256sum -c "$work/before"
+          rm "$work/node/awg-trust/selection.json"
+          if download_binaries 2 amd64; then exit 1; fi
+          sha256sum -c "$work/before"
+          test ! -e "$work/unexpected-network"
+          echo "PASS real signed AWG binary acquisition, both native versions and fail-closed rejection"
+
       - name: Upload unsigned AWG candidates
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
