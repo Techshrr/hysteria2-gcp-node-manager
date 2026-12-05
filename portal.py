@@ -18693,6 +18693,52 @@ warp_executable_input() {
     [[ ! -u "$path" && ! -g "$path" ]]
 }
 
+warp_prepare_credentials() {
+    (
+        umask 077
+        local dir="$1" account="$2" profile="$3" binary="$4" stage="" new_account=0 new_profile=0 committed=0 rollback_failed=0
+        warp_private_directory "$dir" && [[ -d "$dir" ]] || return 1
+        warp_private_input "$account" && warp_private_input "$profile" || return 1
+        if [[ -e "$profile" ]]; then
+            # Never pair a pre-existing profile with a newly registered account.
+            [[ -s "$profile" && -s "$account" ]] || return 1
+            return 0
+        fi
+        if [[ -e "$account" && ! -s "$account" ]]; then return 1; fi
+        stage=$(mktemp -d "$dir/.wgcf-stage.XXXXXX") || return 1
+        trap 'rc=$?; trap - EXIT; if [[ "$committed" == 0 ]]; then
+            if [[ "$new_profile" == 1 && "$profile" -ef "$stage/wgcf-profile.conf" ]]; then rm -f -- "$profile" || rollback_failed=1; fi
+            if [[ "$rollback_failed" == 0 && "$new_account" == 1 && "$account" -ef "$stage/account.toml" ]]; then rm -f -- "$account" || rollback_failed=1; fi
+        fi; if [[ "$rollback_failed" == 1 ]]; then
+            echo "WARP credential rollback incomplete; private stage retained: $stage" >&2; exit 1
+        fi; rm -rf -- "$stage" || exit 1; exit "$rc"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        cd "$stage" || return 1
+        if [[ -e "$account" ]]; then
+            cp -- "$account" "$stage/account.toml" || return 1
+        else
+            HOME="$stage" "$binary" --config "$stage/account.toml" register --accept-tos >/dev/null 2>&1 || return 1
+        fi
+        warp_private_input "$stage/account.toml" && [[ -s "$stage/account.toml" ]] && chmod 600 "$stage/account.toml" || return 1
+        HOME="$stage" "$binary" --config "$stage/account.toml" generate >/dev/null 2>&1 || return 1
+        warp_private_input "$stage/account.toml" && [[ -s "$stage/account.toml" ]] && chmod 600 "$stage/account.toml" || return 1
+        warp_private_input "$stage/wgcf-profile.conf" && [[ -s "$stage/wgcf-profile.conf" ]] && chmod 600 "$stage/wgcf-profile.conf" || return 1
+        if [[ -e "$account" ]]; then
+            # Generation must not change the identity of an existing account.
+            warp_private_input "$account" && cmp -s -- "$account" "$stage/account.toml" || return 1
+        else
+            # No-clobber publication on the same filesystem. Mark intent first
+            # so the EXIT handler can undo a successful link even on TERM.
+            new_account=1
+            ln -T -- "$stage/account.toml" "$account" || return 1
+        fi
+        new_profile=1
+        ln -T -- "$stage/wgcf-profile.conf" "$profile" || return 1
+        committed=1
+    )
+}
+
 warp_start_required_unit() {
     local unit="$1"
     systemctl daemon-reload || return 1
@@ -18861,35 +18907,11 @@ if [ -L "$WG_DIR" ] || [ -L "$WGCF_ACCT" ] || [ -L "$WGCF_CONF" ] || [ -L "$WP_C
     exit 1
 fi
 mkdir -p "$WG_DIR" && warp_private_directory "$WG_DIR" && chmod 700 "$WG_DIR" || exit 1
-if [ ! -f "$WGCF_ACCT" ]; then
-    log "匿名注册 Cloudflare WARP 设备..."
-    WGCF_LOG=$(umask 077; mktemp)
-    if ! (umask 077; "$WGCF_BIN" --config "$WGCF_ACCT" register --accept-tos >"$WGCF_LOG" 2>&1); then
-        rm -f "$WGCF_LOG"
-        echo "WARP 匿名注册失败；请检查上游服务及网络（原始凭据日志不公开）。" >&2
-        exit 1
-    fi
-    rm -f "$WGCF_LOG"
-fi
-warp_private_input "$WGCF_ACCT" && [[ -s "$WGCF_ACCT" ]] && chmod 600 "$WGCF_ACCT" || { echo "WARP 账户文件不安全或缺失。" >&2; exit 1; }
-if [ ! -f "$WGCF_CONF" ]; then
-    WGCF_LOG=$(umask 077; mktemp)
-    if ! (umask 077; cd "$WG_DIR" && "$WGCF_BIN" --config "$WGCF_ACCT" generate >"$WGCF_LOG" 2>&1); then
-        rm -f "$WGCF_LOG"
-        echo "WARP 配置生成失败（原始凭据日志不公开）。" >&2
-        exit 1
-    fi
-    rm -f "$WGCF_LOG"
-fi
-for credential in "$WGCF_CONF" "$WG_DIR/wgcf-profile.conf" /root/wgcf-profile.conf; do
-    warp_private_input "$credential" || { echo "WARP 生成配置路径不安全。" >&2; exit 1; }
-done
-[ -f "${WG_DIR}/wgcf-profile.conf" ] && [ ! -f "$WGCF_CONF" ] && mv -f "${WG_DIR}/wgcf-profile.conf" "$WGCF_CONF"
-[ -f /root/wgcf-profile.conf ] && [ ! -f "$WGCF_CONF" ] && mv -f /root/wgcf-profile.conf "$WGCF_CONF"
-if [ ! -f "$WGCF_CONF" ]; then
-    echo "未找到 wgcf 生成的 WireGuard 配置" >&2
+if ! warp_prepare_credentials "$WG_DIR" "$WGCF_ACCT" "$WGCF_CONF" "$WGCF_BIN"; then
+    echo "WARP 凭据准备失败，未完成安装；原始凭据日志不记录。" >&2
     exit 1
 fi
+warp_private_input "$WGCF_ACCT" && [[ -s "$WGCF_ACCT" ]] && chmod 600 "$WGCF_ACCT" || { echo "WARP 账户文件不安全或缺失。" >&2; exit 1; }
 warp_private_input "$WGCF_CONF" && [[ -s "$WGCF_CONF" ]] && chmod 600 "$WGCF_CONF" || { echo "WARP 配置文件不安全或缺失。" >&2; exit 1; }
 warp_private_input "$WP_CFG" || { echo "wireproxy 配置路径不安全。" >&2; exit 1; }
 

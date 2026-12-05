@@ -5430,6 +5430,52 @@ install_warp_local_proxy() {
         fi
     done
 
+    warp_prepare_credentials() {
+        (
+            umask 077
+            local dir="$1" account="$2" profile="$3" binary="$4" stage="" new_account=0 new_profile=0 committed=0 rollback_failed=0
+            warp_private_directory "$dir" && [[ -d "$dir" ]] || return 1
+            warp_private_input "$account" && warp_private_input "$profile" || return 1
+            if [[ -e "$profile" ]]; then
+                # Never pair a pre-existing profile with a newly registered account.
+                [[ -s "$profile" && -s "$account" ]] || return 1
+                return 0
+            fi
+            if [[ -e "$account" && ! -s "$account" ]]; then return 1; fi
+            stage=$(mktemp -d "$dir/.wgcf-stage.XXXXXX") || return 1
+            trap 'rc=$?; trap - EXIT; if [[ "$committed" == 0 ]]; then
+                if [[ "$new_profile" == 1 && "$profile" -ef "$stage/wgcf-profile.conf" ]]; then rm -f -- "$profile" || rollback_failed=1; fi
+                if [[ "$rollback_failed" == 0 && "$new_account" == 1 && "$account" -ef "$stage/account.toml" ]]; then rm -f -- "$account" || rollback_failed=1; fi
+            fi; if [[ "$rollback_failed" == 1 ]]; then
+                echo "WARP credential rollback incomplete; private stage retained: $stage" >&2; exit 1
+            fi; rm -rf -- "$stage" || exit 1; exit "$rc"' EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            cd "$stage" || return 1
+            if [[ -e "$account" ]]; then
+                cp -- "$account" "$stage/account.toml" || return 1
+            else
+                HOME="$stage" "$binary" --config "$stage/account.toml" register --accept-tos >/dev/null 2>&1 || return 1
+            fi
+            warp_private_input "$stage/account.toml" && [[ -s "$stage/account.toml" ]] && chmod 600 "$stage/account.toml" || return 1
+            HOME="$stage" "$binary" --config "$stage/account.toml" generate >/dev/null 2>&1 || return 1
+            warp_private_input "$stage/account.toml" && [[ -s "$stage/account.toml" ]] && chmod 600 "$stage/account.toml" || return 1
+            warp_private_input "$stage/wgcf-profile.conf" && [[ -s "$stage/wgcf-profile.conf" ]] && chmod 600 "$stage/wgcf-profile.conf" || return 1
+            if [[ -e "$account" ]]; then
+                # Generation must not change the identity of an existing account.
+                warp_private_input "$account" && cmp -s -- "$account" "$stage/account.toml" || return 1
+            else
+                # No-clobber publication on the same filesystem. Mark intent first
+                # so the EXIT handler can undo a successful link even on TERM.
+                new_account=1
+                ln -T -- "$stage/account.toml" "$account" || return 1
+            fi
+            new_profile=1
+            ln -T -- "$stage/wgcf-profile.conf" "$profile" || return 1
+            committed=1
+        )
+    }
+
     warp_start_required_unit() {
         local unit="$1"
         systemctl daemon-reload || return 1
@@ -5602,43 +5648,11 @@ install_warp_local_proxy() {
 
     # 3. 匿名注册 WARP 设备 (一次性)
     mkdir -p "$WGCF_DIR" && warp_private_directory "$WGCF_DIR" && chmod 700 "$WGCF_DIR" || return 1
-    # BUGFIX: wgcf generate 输出的 wgcf-profile.conf 总是写到 $HOME 不受 --config 控制,
-    # 必须先 cd 到目标目录再用相对路径生成
-    local _wgcf_log=""
-    if [[ ! -f "$WGCF_ACCT" ]]; then
-        log_step "匿名注册 Cloudflare WARP 设备 (无邮件/验证码)..."
-        _wgcf_log=$(umask 077; mktemp)
-        if ! (umask 077; "$WGCF_BIN" --config "$WGCF_ACCT" register --accept-tos >"$_wgcf_log" 2>&1); then
-            # wgcf may include account tokens or keys in diagnostic output.
-            rm -f "$_wgcf_log"
-            log_err "WARP 匿名注册失败；请检查上游服务及网络（原始凭据日志不公开）。"
-            return 1
-        fi
-        rm -f "$_wgcf_log"
+    if ! warp_prepare_credentials "$WGCF_DIR" "$WGCF_ACCT" "$WGCF_CONF" "$WGCF_BIN"; then
+        log_err "WARP 凭据准备失败，未完成安装；原始凭据日志不记录。"
+        return 1
     fi
     warp_private_input "$WGCF_ACCT" && [[ -s "$WGCF_ACCT" ]] && chmod 600 "$WGCF_ACCT" || { log_err "WARP 账户文件不安全或缺失。"; return 1; }
-    if [[ ! -f "$WGCF_CONF" ]]; then
-        # cd 到 /etc/wireguard/ 后, generate 输出的 wgcf-profile.conf 也会在这里
-        _wgcf_log=$(umask 077; mktemp)
-        if ! (umask 077; cd "$WGCF_DIR" && "$WGCF_BIN" --config "$WGCF_ACCT" generate >"$_wgcf_log" 2>&1); then
-            rm -f "$_wgcf_log"
-            log_err "WARP 配置生成失败（原始凭据日志不公开）。"
-            return 1
-        fi
-        rm -f "$_wgcf_log"
-    fi
-    # Recheck the generated paths before any rename or chmod.
-    for _wpath in "$WGCF_CONF" "$WGCF_DIR/wgcf-profile.conf" /root/wgcf-profile.conf; do
-        warp_private_input "$_wpath" || { log_err "WARP 生成配置路径不安全。"; return 1; }
-    done
-    # 把 $HOME 残留的 wgcf-profile.conf 移过来 (兼容老版本 wgcf 行为)
-    if [[ ! -f "$WGCF_CONF" && -f "/root/wgcf-profile.conf" ]]; then
-        mv /root/wgcf-profile.conf "$WGCF_CONF"
-    fi
-    # 兜底: generate 输出文件名是 wgcf-profile.conf, 重命名为 wgcf.conf 便于脚本后续解析
-    if [[ -f "${WGCF_DIR}/wgcf-profile.conf" && ! -f "$WGCF_CONF" ]]; then
-        mv "${WGCF_DIR}/wgcf-profile.conf" "$WGCF_CONF"
-    fi
     warp_private_input "$WGCF_CONF" && [[ -s "$WGCF_CONF" ]] && chmod 600 "$WGCF_CONF" || { log_err "WARP 配置文件不安全或缺失。"; return 1; }
 
     # 4. 生成 wireproxy 配置 (只暴露 socks5 在 127.0.0.1)

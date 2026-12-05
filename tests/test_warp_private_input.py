@@ -148,6 +148,92 @@ warp_start_required_unit "$3"
                 self.assertLess(section.index('warp_start_required_unit hy2-warp-watchdog.timer'),
                                 section.index('warp_migrate_legacy_outbound'))
 
+    def test_credentials_staging_and_rollback(self):
+        for path in ('install.sh', 'portal.py'):
+            src = (ROOT / path).read_text(encoding='utf-8')
+            helpers = []
+            for name in ('warp_private_input', 'warp_private_directory', 'warp_prepare_credentials'):
+                match = re.search(r'(?m)^[ \t]*' + name + r'\(\) \{\n.*?^[ \t]*\}', src, re.S)
+                self.assertIsNotNone(match, path)
+                helpers.append(match.group(0))
+            for mode in ('fresh', 'existing', 'complete', 'register-fail', 'generate-fail',
+                         'empty-account', 'empty-profile', 'account-link', 'profile-link',
+                         'account-mutated', 'publish-fail', 'foreign-profile', 'missing-account',
+                         'empty-existing-account', 'register-missing', 'generate-missing',
+                         'signal-after-profile'):
+                with self.subTest(path=path, mode=mode), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    account, profile = root / 'wgcf-account.toml', root / 'wgcf.conf'
+                    foreign, binary, trace = root / 'foreign', root / 'fake-wgcf', root / 'trace'
+                    foreign.write_text('foreign')
+                    foreign.chmod(0o600)
+                    if mode in ('existing', 'complete', 'account-mutated', 'empty-existing-account'):
+                        account.write_text('' if mode == 'empty-existing-account' else 'existing')
+                        account.chmod(0o600)
+                    if mode in ('complete', 'missing-account'):
+                        profile.write_text('prior')
+                        profile.chmod(0o600)
+                    binary.write_text(r'''#!/bin/bash
+set -eu
+printf '%s\n' "$3" >> "$TRACE"
+if [[ "$3" == register ]]; then
+    case "$MODE" in
+        account-link) ln -s "$FOREIGN" "$2" ;;
+        empty-account) : > "$2" ;;
+        register-missing) : ;;
+        *) printf account > "$2" ;;
+    esac
+    echo 'SECRET' >&2
+    [[ "$MODE" != register-fail ]]
+else
+    case "$MODE" in
+        profile-link) ln -s "$FOREIGN" wgcf-profile.conf ;;
+        empty-profile) : > wgcf-profile.conf ;;
+        generate-missing) : ;;
+        account-mutated) printf changed > "$2"; printf profile > wgcf-profile.conf ;;
+        *) printf profile > wgcf-profile.conf ;;
+    esac
+    echo 'SECRET' >&2
+    [[ "$MODE" != generate-fail ]]
+fi
+''')
+                    binary.chmod(0o755)
+                    before = {p: p.read_bytes() for p in (account, profile) if p.exists()}
+                    program = '\n'.join(helpers) + '\n' + r'''
+set -euo pipefail
+ln() {
+    if [[ "$MODE" == publish-fail && "$4" == */wgcf.conf ]]; then return 1; fi
+    if [[ "$MODE" == foreign-profile && "$4" == */wgcf.conf ]]; then printf foreign > "$4"; fi
+    command ln "$@" || return 1
+    if [[ "$MODE" == signal-after-profile && "$4" == */wgcf.conf ]]; then kill -TERM "$BASHPID"; fi
+    return 0
+}
+warp_prepare_credentials "$1" "$1/wgcf-account.toml" "$1/wgcf.conf" "$1/fake-wgcf"
+'''
+                    result = subprocess.run(
+                        [BASH, '-c', program, 'fixture', str(root)],
+                        env=dict(os.environ, MODE=mode, TRACE=str(trace), FOREIGN=str(foreign)),
+                        capture_output=True, text=True, timeout=10)
+                    self.assertNotIn('SECRET', result.stdout + result.stderr)
+                    self.assertEqual(list(root.glob('.wgcf-stage.*')), [])
+                    self.assertEqual(foreign.read_text(), 'foreign')
+                    if mode in ('fresh', 'existing', 'complete'):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(account.read_text(), 'account' if mode == 'fresh' else 'existing')
+                        self.assertEqual(profile.read_text(), 'prior' if mode == 'complete' else 'profile')
+                        for file in (account, profile):
+                            self.assertEqual(file.stat().st_nlink, 1)
+                            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        for file in (account, profile):
+                            if file in before:
+                                self.assertEqual(file.read_bytes(), before[file])
+                            elif file == profile and mode == 'foreign-profile':
+                                self.assertEqual(file.read_text(), 'foreign')
+                            else:
+                                self.assertFalse(file.exists() or file.is_symlink())
+
     def test_registration_logs_not_exposed_and_generated_profiles_rechecked(self):
         sh = (ROOT / 'install.sh').read_text(encoding='utf-8')
         sh = sh[sh.index('install_warp_local_proxy() {'):sh.index('\n# 安装 gost 入站代理引擎')]
@@ -155,7 +241,9 @@ warp_start_required_unit "$3"
         py = py[py.index("install_warp_sh = r'''"):]
         py = py[:py.index("\n'''")]
         for src, log, directory in ((sh, '_wgcf_log', 'WGCF_DIR'), (py, 'WGCF_LOG', 'WG_DIR')):
-            self.assertNotIn('tail -n 20 "$' + log + '"', src)
+            self.assertNotIn('$' + log, src)
+            self.assertIn('register --accept-tos >/dev/null 2>&1', src)
+            self.assertIn('generate >/dev/null 2>&1', src)
             self.assertIn('$' + directory + '/wgcf-profile.conf', src)
             self.assertIn('warp_private_input "$WGCF_CONF" && [[ -s "$WGCF_CONF" ]]', src)
             self.assertIn('warp_private_input "$WGCF_ACCT" && [[ -s "$WGCF_ACCT" ]]', src)
