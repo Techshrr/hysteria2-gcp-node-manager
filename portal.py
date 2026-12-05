@@ -18667,6 +18667,23 @@ warp_private_directory() {
     (( (8#$mode & 8#022) == 0 ))
 }
 
+warp_executable_input() {
+    local path="$1"
+    warp_private_input "$path" || return 1
+    [[ ! -u "$path" && ! -g "$path" ]]
+}
+
+# Never execute a pre-existing binary from an untrusted path as root.
+for executable_dir in /usr /usr/local /usr/local/bin; do
+    if [[ ! -d "$executable_dir" ]] || ! warp_private_directory "$executable_dir"; then
+        echo "WARP 可执行文件目录不安全，拒绝安装。" >&2
+        exit 1
+    fi
+done
+for executable in "$WGCF_BIN" "$WP_BIN"; do
+    warp_executable_input "$executable" || { echo "WARP 可执行文件所有者、链接或权限不安全，拒绝安装。" >&2; exit 1; }
+done
+
 if ! warp_private_directory "$WG_DIR"; then
     echo "WireGuard 配置目录所有者或权限不安全，拒绝安装。" >&2
     exit 1

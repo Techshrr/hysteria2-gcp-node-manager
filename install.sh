@@ -5377,6 +5377,26 @@ install_warp_local_proxy() {
         (( (8#$mode & 8#022) == 0 ))
     }
 
+    warp_executable_input() {
+        local path="$1"
+        warp_private_input "$path" || return 1
+        [[ ! -u "$path" && ! -g "$path" ]]
+    }
+
+    # Never execute a pre-existing binary from an untrusted path as root.
+    for _wpath in /usr /usr/local /usr/local/bin; do
+        if [[ ! -d "$_wpath" ]] || ! warp_private_directory "$_wpath"; then
+            log_err "WARP 可执行文件目录不安全，拒绝安装。"
+            return 1
+        fi
+    done
+    for _wpath in "$WGCF_BIN" "$WP_BIN"; do
+        if ! warp_executable_input "$_wpath"; then
+            log_err "WARP 可执行文件所有者、链接或权限不安全，拒绝安装。"
+            return 1
+        fi
+    done
+
     # Check credential destinations before downloading or invoking wgcf.
     if ! warp_private_directory "$WGCF_DIR"; then
         log_err "WireGuard 配置目录所有者或权限不安全，拒绝安装。"

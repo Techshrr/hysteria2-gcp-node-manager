@@ -68,6 +68,64 @@ done
                 self.assertEqual(safe.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(weak.stat().st_mode & 0o777, 0o666)
 
+    def test_both_installers_reject_unsafe_executables(self):
+        for path in ('install.sh', 'portal.py'):
+            src = (ROOT / path).read_text(encoding='utf-8')
+            helpers = []
+            for name in ('warp_private_input', 'warp_private_directory', 'warp_executable_input'):
+                match = re.search(r'(?m)^\s*' + name + r'\(\) \{\n.*?^\s*\}', src, re.S)
+                self.assertIsNotNone(match, path)
+                helpers.append(match.group(0))
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name, mode in (('safe', 0o755), ('weak', 0o777),
+                                   ('setuid', 0o4755), ('setgid', 0o2755),
+                                   ('shared', 0o755)):
+                    f = root / name
+                    f.write_bytes(b'fixture')
+                    f.chmod(mode)
+                os.link(root / 'shared', root / 'hard')
+                (root / 'symlink').symlink_to(root / 'safe')
+                (root / 'dangling').symlink_to(root / 'absent')
+                (root / 'directory').mkdir()
+                os.mkfifo(root / 'fifo')
+                program = '\n'.join(helpers) + '\n' + r'''
+set -euo pipefail
+cd "$1"
+warp_executable_input safe
+warp_executable_input absent
+for item in weak setuid setgid shared hard symlink dangling directory fifo; do
+    if warp_executable_input "$item"; then exit 12; fi
+done
+'''
+                result = subprocess.run([BASH, '-c', program, 'fixture', tmp],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((root / 'safe').read_bytes(), b'fixture')
+                self.assertEqual((root / 'weak').stat().st_mode & 0o777, 0o777)
+            start = src.index('install_warp_local_proxy() {') if path == 'install.sh' else src.index("install_warp_sh = r'''")
+            section = src[start:]
+            self.assertIn('in /usr /usr/local /usr/local/bin; do', section)
+            guard = section.index('warp_executable_input "
+        sh = (ROOT / 'install.sh').read_text(encoding='utf-8')
+        sh = sh[sh.index('install_warp_local_proxy() {'):sh.index('\n# 安装 gost 入站代理引擎')]
+        py = (ROOT / 'portal.py').read_text(encoding='utf-8')
+        py = py[py.index("install_warp_sh = r'''"):]
+        py = py[:py.index("\n'''")]
+        for src, log, directory in ((sh, '_wgcf_log', 'WGCF_DIR'), (py, 'WGCF_LOG', 'WG_DIR')):
+            self.assertNotIn('tail -n 20 "$' + log + '"', src)
+            self.assertIn('$' + directory + '/wgcf-profile.conf', src)
+            self.assertIn('warp_private_input "$WGCF_CONF" && [[ -s "$WGCF_CONF" ]]', src)
+            self.assertIn('warp_private_input "$WGCF_ACCT" && [[ -s "$WGCF_ACCT" ]]', src)
+            self.assertNotIn('chmod 600 "$WGCF_CONF" 2>/dev/null || true', src)
+
+
+if __name__ == '__main__':
+    unittest.main()
+)
+            self.assertLess(guard, section.index('! -x "$WGCF_BIN"'))
+            self.assertLess(guard, section.index('! -x "$WP_BIN"'))
+
     def test_registration_logs_not_exposed_and_generated_profiles_rechecked(self):
         sh = (ROOT / 'install.sh').read_text(encoding='utf-8')
         sh = sh[sh.index('install_warp_local_proxy() {'):sh.index('\n# 安装 gost 入站代理引擎')]
