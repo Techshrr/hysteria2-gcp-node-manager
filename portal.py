@@ -18694,10 +18694,10 @@ warp_executable_input() {
 }
 
 warp_require_clean_recovery() {
-    local dir="$1" config="$2" path
+    local dir="$1" config="$2" bin_dir="${3:-/usr/local/bin}" path
     # A killed installer may have left recovery data. Never guess that it
     # is stale, delete it, or begin another transaction over an uncertain state.
-    for path in "$dir"/.wgcf-stage.* "$dir"/.warp-runtime.* "$config".rollback.* "$config".migrate.*; do
+    for path in "$dir"/.wgcf-stage.* "$dir"/.warp-runtime.* "$config".rollback.* "$config".migrate.* "$bin_dir"/.warp-deps-stage.* "$bin_dir"/.warp-deps-done.*; do
         if [[ -e "$path" || -L "$path" ]]; then
             echo "WARP recovery data exists; preserve it and reconcile the previous transaction before retrying." >&2
             return 1
@@ -18958,6 +18958,12 @@ tar_member() {
     echo "$hit"
 }
 
+# Independent signed nodes never fall back to the historical downloader.
+if [[ -e /etc/hysteria/gcp_node || -L /etc/hysteria/gcp_node || -e /etc/hysteria/gcp-node-manager.json || -L /etc/hysteria/gcp-node-manager.json ]]; then
+    warp_private_directory /etc/hysteria/gcp_node && warp_private_input /etc/hysteria/gcp_node/signature.py && [[ -f /etc/hysteria/gcp_node/signature.py ]] || { echo "独立 WARP 验证器缺失或路径不安全；拒绝旧版回退。" >&2; exit 1; }
+    /usr/bin/python3 -I -B -c 'import sys; sys.path.insert(0, "/etc/hysteria"); from gcp_node.signature import main; raise SystemExit(main(["warp-dependencies", "--node", "/etc/hysteria"]))' || { echo "WARP 固定依赖验证失败。" >&2; exit 1; }
+    claim_warp_assets
+else
 if [ ! -x "$WGCF_BIN" ]; then
     [ -L "$WGCF_BIN" ] && { echo "${WGCF_BIN} 不允许为符号链接" >&2; exit 1; }
     log "下载 wgcf 二进制..."
@@ -19043,6 +19049,7 @@ if [ ! -x "$WP_BIN" ]; then
     mv -f "$WP_STAGE" "$WP_BIN" || { rm -f "$WP_STAGE"; exit 1; }
     claim_warp_assets
 fi
+fi # end legacy dependency acquisition
 
 if [ -L "$WG_DIR" ] || [ -L "$WGCF_ACCT" ] || [ -L "$WGCF_CONF" ] || [ -L "$WP_CFG" ]; then
     echo "WireGuard 配置目录或文件不允许为符号链接" >&2
@@ -19071,6 +19078,14 @@ if [ -z "$WG_PRIV" ] || [ -z "$WG_PUB" ] || [ -z "$WG_EP" ] \
 fi
 
 claim_warp_assets
+warp_confirm_transport() {
+    local trace
+    trace=$(curl -q --proxy "socks5h://$1" --noproxy '' --proto '=https' --silent --fail --max-time 12 --max-filesize 65536 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null) || return 1
+    # HTTP success alone does not prove Cloudflare WARP transport.
+    # Require exactly one authoritative warp field with an on/plus value.
+    printf '%s\n' "$trace" | awk -F= '/^warp=/{n++; if ($0=="warp=on" || $0=="warp=plus") ok++} END {exit !(n==1 && ok==1)}'
+}
+
 warp_write_runtime() {
 (
     umask 077
@@ -19118,11 +19133,11 @@ warp_start_required_unit wireproxy.service || { echo "wireproxy 服务启动或�
 sleep 3
 systemctl is-active --quiet wireproxy.service || { echo "wireproxy 服务未保持运行，WARP 安装未完成。" >&2; exit 1; }
 
-if ! curl --proxy "socks5h://${WARP_SOCKS_ADDR}" --silent --fail --max-time 10 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
-    echo "wireproxy 已启动但 WARP socks5 探活失败（上游可能受限或被封禁）" >&2
+if ! warp_confirm_transport "$WARP_SOCKS_ADDR"; then
+    echo "wireproxy 已启动，但 Cloudflare trace 未确认 WARP 通信" >&2
     exit 1
 fi
-log "WARP socks5 探活成功"
+log "Cloudflare trace 已确认 WARP 通信 (warp=on/plus)"
 
 # config.yaml 里旧 40000 端口的 WARP 出站不在这里 sed（2026-11-04 修）：脚本在出站
 # 应用锁之外，与正在进行的应用 / 回滚互相覆盖，且原地改写不落盘同步。脚本成功后

@@ -172,12 +172,13 @@ class WarpRuntimeTransactionTests(unittest.TestCase):
                               r'.*?^(?P=indent)\}', text, re.S)
             self.assertIsNotNone(match, source)
             for mode in ('clean', 'credential-stage', 'runtime-stage', 'migration-backup',
-                         'migration-stage', 'dangling'):
+                         'migration-stage', 'dependency-stage', 'dependency-done', 'dangling'):
                 with self.subTest(source=source, mode=mode), tempfile.TemporaryDirectory() as td:
                     root = Path(td)
-                    wg, hy = root / 'wg', root / 'hy'
+                    wg, hy, binary = root / 'wg', root / 'hy', root / 'bin'
                     wg.mkdir(mode=0o700)
                     hy.mkdir(mode=0o700)
+                    binary.mkdir(mode=0o700)
                     config = hy / 'config.yaml'
                     config.write_text('original')
                     paths = {
@@ -185,6 +186,8 @@ class WarpRuntimeTransactionTests(unittest.TestCase):
                         'runtime-stage': wg / '.warp-runtime.old',
                         'migration-backup': hy / 'config.yaml.rollback.old',
                         'migration-stage': hy / 'config.yaml.migrate.old',
+                        'dependency-stage': binary / '.warp-deps-stage.old',
+                        'dependency-done': binary / '.warp-deps-done.old',
                         'dangling': wg / '.warp-runtime.dangling',
                     }
                     pending = paths.get(mode)
@@ -195,10 +198,10 @@ class WarpRuntimeTransactionTests(unittest.TestCase):
                             pending.write_text('recovery fixture')
                     script = match.group(0) + '\n' + r'''
 set -euo pipefail
-warp_require_clean_recovery "$1" "$2"
+warp_require_clean_recovery "$1" "$2" "$3"
 printf 'MUTATION_ALLOWED\n'
 '''
-                    run = subprocess.run([BASH, '-c', script, 'fixture', str(wg), str(config)],
+                    run = subprocess.run([BASH, '-c', script, 'fixture', str(wg), str(config), str(binary)],
                                          capture_output=True, text=True, timeout=10)
                     if mode == 'clean':
                         self.assertEqual(run.returncode, 0, run.stderr)

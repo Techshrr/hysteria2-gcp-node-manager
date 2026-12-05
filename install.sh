@@ -5294,11 +5294,13 @@ warp_migrate_legacy_outbound() {
     fi
     [[ -f "$HY2_CONFIG" ]] && grep -qF 'addr: 127.0.0.1:40000' "$HY2_CONFIG" || return 0
     [[ "$new_addr" != 127.0.0.1:40000 ]] || return 0
-    local _wm_tmp="" _wm_backup_dir="" _wm_keep_backup=0
-    trap 'trap - RETURN; rm -f -- "${_wm_tmp:-}"; if [[ -n "${_wm_backup_dir:-}" && "${_wm_keep_backup:-0}" == 0 ]]; then rm -f -- "$_wm_backup_dir/original"; rmdir -- "$_wm_backup_dir"; fi' RETURN
+    # Refuse to turn a stopped/quota-held core back on during migration.
+    systemctl is-active --quiet hysteria-server || return 1
+    local _wm_tmp="" _wm_backup_dir="" _wm_keep_backup=0 _wm_old_digest _wm_new_digest _wm_old_mode
+    trap 'trap - RETURN; rm -f -- "${_wm_tmp:-}"; if [[ -n "${_wm_backup_dir:-}" && "${_wm_keep_backup:-0}" == 0 ]]; then rm -f -- "$_wm_backup_dir/original" "$_wm_backup_dir/migration.tsv"; rmdir -- "$_wm_backup_dir"; fi' RETURN
     _wm_tmp="$(umask 077; mktemp "${HY2_CONFIG}.migrate.XXXXXX")" || return 1
     _wm_backup_dir="$(umask 077; mktemp -d "${HY2_CONFIG}.rollback.XXXXXX")" || return 1
-    cp -p -- "$HY2_CONFIG" "$_wm_backup_dir/original" || return 1
+    cp -p -- "$HY2_CONFIG" "$_wm_backup_dir/original" && sync -f "$_wm_backup_dir" || return 1
     NEW_ADDR="$new_addr" awk '
         {
             rest = $0
@@ -5310,29 +5312,40 @@ warp_migrate_legacy_outbound() {
             }
             print out rest
         }
-    ' "$_wm_backup_dir/original" > "$_wm_tmp" && chmod 600 -- "$_wm_tmp" && mv -fT -- "$_wm_tmp" "$HY2_CONFIG" || return 1
+    ' "$_wm_backup_dir/original" > "$_wm_tmp" && chmod 600 -- "$_wm_tmp" || return 1
+    _wm_old_digest=$(sha256sum -- "$_wm_backup_dir/original") || return 1
+    _wm_new_digest=$(sha256sum -- "$_wm_tmp") || return 1
+    _wm_old_mode=$(stat -c %a -- "$_wm_backup_dir/original") || return 1
+    (umask 077; printf 'WARP_MIGRATION_V1\nold\t%s\t%s\nnew\t%s\nunit\tactive\n' "$_wm_old_mode" "${_wm_old_digest%% *}" "${_wm_new_digest%% *}" > "$_wm_backup_dir/migration.tsv") || return 1
+    sync -f "$_wm_backup_dir" || return 1
+    _wm_keep_backup=1
+    mv -fT -- "$_wm_tmp" "$HY2_CONFIG" || return 1
     systemctl reset-failed hysteria-server 2>/dev/null || true
-    if systemctl restart hysteria-server 2>/dev/null && systemctl is-active --quiet hysteria-server; then
+    if sync -f "$HY2_CONFIG" && systemctl restart hysteria-server 2>/dev/null && systemctl is-active --quiet hysteria-server; then
+        _wm_keep_backup=0
         return 0
     fi
-    log_err "WARP 配置迁移后核心服务未能运行，正在恢复原配置。"
-    if ! mv -fT -- "$_wm_backup_dir/original" "$HY2_CONFIG"; then
+    log_err "WARP 配置迁移落盘或核心服务未能运行，正在恢复原配置。"
+    if ! cp -p -- "$_wm_backup_dir/original" "$_wm_tmp" || ! mv -fT -- "$_wm_tmp" "$HY2_CONFIG" || ! sync -f "$HY2_CONFIG"; then
         _wm_keep_backup=1
         log_err "WARP 原配置恢复失败；私有备份保留在 ${_wm_backup_dir}/original。"
         return 1
     fi
     systemctl reset-failed hysteria-server 2>/dev/null || true
     if ! systemctl restart hysteria-server 2>/dev/null || ! systemctl is-active --quiet hysteria-server; then
-        log_err "原配置已恢复，但核心服务未能恢复运行，请检查服务状态。"
+        _wm_keep_backup=1
+        log_err "原配置已恢复，但核心服务未能恢复运行；保留原始备份，请检查服务状态。"
+    else
+        _wm_keep_backup=0
     fi
     return 1
 }
 
 warp_require_clean_recovery() {
-    local dir="$1" config="$2" path
+    local dir="$1" config="$2" bin_dir="${3:-/usr/local/bin}" path
     # A killed installer may have left recovery data. Never guess that it
     # is stale, delete it, or begin another transaction over an uncertain state.
-    for path in "$dir"/.wgcf-stage.* "$dir"/.warp-runtime.* "$config".rollback.* "$config".migrate.*; do
+    for path in "$dir"/.wgcf-stage.* "$dir"/.warp-runtime.* "$config".rollback.* "$config".migrate.* "$bin_dir"/.warp-deps-stage.* "$bin_dir"/.warp-deps-done.*; do
         if [[ -e "$path" || -L "$path" ]]; then
             echo "WARP recovery data exists; preserve it and reconcile the previous transaction before retrying." >&2
             return 1
@@ -5641,6 +5654,18 @@ install_warp_local_proxy() {
     WARP_SOCKS_PORT=19898
     WARP_SOCKS_ADDR="127.0.0.1:${WARP_SOCKS_PORT}"
 
+    # Independent signed product nodes must use the reviewed dependency pins.
+    # The historical branch is retained only for non-product compatibility.
+    if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == 1 || -e "$HY2_DIR/gcp_node" || -L "$HY2_DIR/gcp_node" || -e "$HY2_DIR/gcp-node-manager.json" || -L "$HY2_DIR/gcp-node-manager.json" ]]; then
+        if ! warp_private_directory "$HY2_DIR/gcp_node" || ! warp_private_input "$HY2_DIR/gcp_node/signature.py" || [[ ! -f "$HY2_DIR/gcp_node/signature.py" ]]; then
+            log_err "独立 WARP 依赖验证器缺失或路径不安全；拒绝在线旧版回退。"
+            return 1
+        fi
+        if ! /usr/bin/python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from gcp_node.signature import main; raise SystemExit(main(["warp-dependencies", "--node", sys.argv[1]]))' "$HY2_DIR"; then
+            log_err "WARP 固定依赖验证失败，未运行 wgcf 或 wireproxy。"
+            return 1
+        fi
+    else
     # 1. 下载 wgcf (匿名注册 WARP 设备)
     # 顺序：先解析确定版本 → 取该版本官方 checksums.txt → 下载 → 校验 → 才安装。
     if [[ ! -x "$WGCF_BIN" ]]; then
@@ -5780,6 +5805,7 @@ install_warp_local_proxy() {
             return 1
         fi
     fi
+    fi # end legacy dependency acquisition
     # 只有可信 wireproxy 二进制已成功安装，才登记本项目所有权。
     if [[ ! -e "$HY2_WARP_OWNED_MARKER" ]]; then
         if ! (umask 077; set -o noclobber; : > "$HY2_WARP_OWNED_MARKER"); then
@@ -5817,6 +5843,14 @@ install_warp_local_proxy() {
     fi
     WG_ALLOWED="0.0.0.0/0"
     [[ "$WG_ADDR" == *:* ]] && WG_ALLOWED="0.0.0.0/0, ::/0"
+    warp_confirm_transport() {
+        local trace
+        trace=$(curl -q --proxy "socks5h://$1" --noproxy '' --proto '=https' --silent --fail --max-time 12 --max-filesize 65536 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null) || return 1
+        # HTTP success alone does not prove Cloudflare WARP transport.
+        # Require exactly one authoritative warp field with an on/plus value.
+        printf '%s\n' "$trace" | awk -F= '/^warp=/{n++; if ($0=="warp=on" || $0=="warp=plus") ok++} END {exit !(n==1 && ok==1)}'
+    }
+
     warp_write_runtime() {
     (
         umask 077
@@ -5885,11 +5919,11 @@ EOF
         return 1
     fi
 
-    # 6. 探活 wireproxy socks5
-    if curl --proxy socks5h://"$WARP_SOCKS_ADDR" --silent --fail --max-time 8 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
-        log_info "WARP socks5 探活成功 (上游出口 IP 已切换)"
+    # 6. Require actual Cloudflare WARP exit evidence, not generic HTTP success.
+    if warp_confirm_transport "$WARP_SOCKS_ADDR"; then
+        log_info "Cloudflare trace 已确认 WARP 通信 (warp=on/plus)"
     else
-        log_err "WARP socks5 探活失败，未迁移旧出站配置，安装未完成。"
+        log_err "无法确认 Cloudflare WARP 通信，未迁移旧出站配置，安装未完成。"
         return 1
     fi
 
@@ -5976,15 +6010,16 @@ EOF
         log_err "WARP watchdog 定时器启动或启用失败，安装未完成。"
         return 1
     fi
-    # Only migrate the existing outbound after service, health and timer checks.
-    if ! warp_migrate_legacy_outbound "$WARP_SOCKS_ADDR"; then
-        log_err "WARP 旧出站迁移失败，安装未完成。"
-        return 1
-    fi
-
     }
     if ! warp_runtime_transaction "$WP_CFG" /etc/systemd/system /usr/local/bin warp_write_runtime; then
         log_err "WARP 服务配置事务未完成，请检查回滚状态。"
+        return 1
+    fi
+
+    # Runtime must be durably committed before changing the separate Hysteria
+    # configuration. A failed migration must not roll back a now-used runtime.
+    if ! warp_migrate_legacy_outbound "$WARP_SOCKS_ADDR"; then
+        log_err "WARP 服务已安装，但旧出站迁移未完成；保留服务及恢复证据。"
         return 1
     fi
 

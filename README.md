@@ -262,3 +262,12 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 ### WARP 中断恢复证据检查（研发工具）
 
 若安装中断并保留 `.warp-runtime.*`，不得直接删除目录、重新安装或卸载。先停止相关安装操作并保留现场，使用独立审阅的源码副本中的 `python3 tools/inspect_warp_recovery.py <私有恢复目录>` 检查。工具要求调用者拥有 0700 目录及安全的单链接文件，检查固定记录、备份权限和摘要、原始单元状态；不输出配置内容，不调用 systemd，不恢复或删除文件。记录没有独立签名，内部一致不等于来源真实或当前服务状态正常，仍需人工独立核对。该工具属于研发源码，不随当前签名安装包分发。
+
+
+### WARP 模块独立依赖、通信验证与中断恢复（开发阶段）
+
+独立签名节点固定 wgcf v2.3.1、wireproxy v1.1.3 的来源提交、六个架构资产的大小及 SHA-256；wireproxy 官方仓库现为 windtf/wireproxy（原 whyvl/wireproxy 的同一 GitHub 仓库）。这些摘要随产品签名源码交付，不接受在线 latest 元数据替换。可预先将本架构的两个官方资产放入 root 控制的 `/etc/hysteria/warp-dependencies/`，若目录存在则仅使用其中的文件；缺失或篡改直接拒绝。未预置时仅下载固定标签资产。验证完整归档、ELF 架构与现有可执行文件字节；不会自动替换不匹配的旧版或管理员自有二进制。固定摘要不等同于上游源代码独立复现、漏洞审计或上游签名证明。
+
+安装只有在通过本机 SOCKS5、强制禁用 NO_PROXY 绕行的 HTTPS Cloudflare trace 明确返回唯一的 `warp=on` 或 `warp=plus` 后才继续。普通 HTTP 成功不算 WARP 出口验收。CI 使用两台本机隔离网络命名空间中的真实 wireproxy 对端测试双栈流量，不使用生产账号、不进行 Cloudflare 注册，因此不能代替真实 Cloudflare 出口实测。
+
+异常中断时不得直接删除恢复目录。可信独立源码中的 `python3 tools/recover_warp.py` 默认只检查待恢复操作类型；在明确授权的隔离主机中，停止其他维护操作、核对现场后，可显式运行 `sudo python3 tools/recover_warp.py --apply-rollback --isolated-host --reviewed-evidence`。执行器持有核心共享锁，按保留记录回滚未提交的依赖发布、凭据硬链接、运行时配置/单元或新格式旧出站迁移；已提交依赖只完成清理。恢复证据改名保存在私有目录，禁止外传或直接清除。不处理归属不明、旧格式无完整记录、多事务并存、原始失败状态或外部修改的文件；不会撤销远端 wgcf 注册。恢复工具在独立审阅的研发源码中提供，当前仍不随既有签名产品包分发；不启用无人值守开机恢复，不允许生产安装或运行恢复测试。正式交付前需通过新 CI 和获授权真实环境验收。

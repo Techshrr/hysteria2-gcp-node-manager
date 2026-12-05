@@ -36,7 +36,7 @@ def read_private(directory_fd, name, limit, mode=None):
         return data, actual_mode
 
 
-def inspect(directory):
+def load_evidence(directory, *, file_names=FILES, unit_names=UNITS):
     path = Path(directory)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
     try:
@@ -51,7 +51,8 @@ def inspect(directory):
             raise ValueError('unsupported or incomplete recovery record')
         expected = {'recovery.tsv'}
         files = {}
-        for i, (name, row) in enumerate(zip(FILES, rows[1:6])):
+        backups = {}
+        for i, (name, row) in enumerate(zip(file_names, rows[1:6])):
             parts = row.split('\t')
             if parts == ['file', str(i), 'absent']:
                 files[name] = 'absent'
@@ -64,9 +65,10 @@ def inspect(directory):
             if mode != int(parts[3], 8) or hashlib.sha256(payload).hexdigest() != parts[4]:
                 raise ValueError('backup integrity mismatch')
             files[name] = 'verified'
+            backups[name] = (payload, mode)
             expected.add(str(i))
         units = {}
-        for i, (name, row) in enumerate(zip(UNITS, rows[6:])):
+        for i, (name, row) in enumerate(zip(unit_names, rows[6:])):
             parts = row.split('\t')
             if len(parts) != 4 or parts[:2] != ['unit', name]:
                 raise ValueError('invalid recovery unit record')
@@ -83,9 +85,13 @@ def inspect(directory):
             raise ValueError('unexpected recovery directory contents')
         return {'schema': 1, 'backup_integrity': 'verified', 'files': files,
                 'prior_unit_state': units, 'authenticity_verified': False,
-                'live_state_verified': False, 'restore_authorized': False}
+                'live_state_verified': False, 'restore_authorized': False}, backups
     finally:
         os.close(fd)
+
+
+def inspect(directory):
+    return load_evidence(directory)[0]
 
 
 def main():

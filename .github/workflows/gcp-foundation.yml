@@ -20,7 +20,7 @@ jobs:
   isolated-tests:
     name: GCP accounting and release tests
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -138,6 +138,12 @@ jobs:
           sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
             GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
             /usr/bin/python3 -I -B "$PWD/tests/gcp_warp_systemd_ci.py"
+
+      - name: Pinned WARP dependency and real isolated wireproxy transport
+        run: |
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            /usr/bin/python3 -I -B "$PWD/tests/gcp_warp_transport_ci.py"
 
       # The development push trigger was removed to avoid duplicate CI.
       # Use the exact same-repository PR head, not the synthetic merge commit.

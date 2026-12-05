@@ -8,9 +8,14 @@ import hashlib
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from recover_warp import runtime_rollback
 
 
 def ctl(*args, check=True):
@@ -148,6 +153,28 @@ warp_runtime_transaction "$ROOT/wg/wp.conf" /etc/systemd/system "$ROOT/bin" chan
                                                             [('absent', 'inactive')] * 3)]
                 if record.stat().st_mode & 0o777 != 0o600 or lines != wanted:
                     raise RuntimeError('abrupt termination recovery evidence invalid')
+                # Recover the actual killed transaction, not a separate simulated
+                # failure. Verify restored original states and archived evidence.
+                recovered = runtime_rollback(stages[0], original_paths, units=names,
+                    markers=(b'\n', b'[Service]', b'\n', b'[Service]', b'[Timer]'),
+                    run=lambda *args: ctl(*args, check=False))
+                if recovered['status'] != 'restored' or list(wg.glob('.warp-runtime.*')):
+                    raise RuntimeError('explicit recovery did not resolve pending stage')
+                if len(list(wg.glob('.warp-recovered.*'))) != 1:
+                    raise RuntimeError('original evidence was not archived')
+                for path in original_paths:
+                    if path in before:
+                        if (path.read_bytes(), path.stat().st_mode & 0o777) != before[path]:
+                            raise RuntimeError('explicit recovery changed original bytes')
+                    elif path.exists() or path.is_symlink():
+                        raise RuntimeError('fresh recovery left runtime asset')
+                if existing:
+                    if [state(n) for n in names] != expected:
+                        raise RuntimeError('explicit recovery did not restore prior unit states')
+                elif any(ctl('show', '-p', 'LoadState', '--value', n, check=False).stdout.strip()
+                         != 'not-found' for n in names):
+                    raise RuntimeError('fresh recovery left loaded unit')
+                print('PASS explicit recovery from SIGKILL: ' + case, flush=True)
             else:
                 if not run.returncode or stages:
                     raise RuntimeError('rollback failed: ' + run.stderr[-500:])
