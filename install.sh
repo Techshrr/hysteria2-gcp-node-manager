@@ -5476,6 +5476,101 @@ install_warp_local_proxy() {
         )
     }
 
+    warp_runtime_transaction() {
+        (
+            umask 077
+            local cfg="$1" units_dir="$2" bin_dir="$3" action="$4" stage="" i path unit load fragment enabled active rc
+            local -a files=("$cfg" "$units_dir/wireproxy.service" "$bin_dir/hy2-warp-watchdog.sh" "$units_dir/hy2-warp-watchdog.service" "$units_dir/hy2-warp-watchdog.timer")
+            local -a units=(wireproxy.service hy2-warp-watchdog.service hy2-warp-watchdog.timer)
+            local -a prior_enabled=() prior_active=()
+            local armed=0 committed=0 failed=0 tmp=""
+            for path in "$(dirname -- "$cfg")" "$units_dir" "$bin_dir"; do
+                [[ -d "$path" ]] && warp_private_directory "$path" || return 1
+            done
+            for path in "${files[@]}"; do warp_private_input "$path" || return 1; done
+            for i in 0 1 2; do
+                unit="${units[$i]}"
+                load=$(systemctl show -p LoadState --value "$unit" 2>/dev/null) || [[ "$load" == not-found ]] || return 1
+                if [[ "$load" == not-found && ! -e "$units_dir/$unit" ]]; then
+                    prior_enabled+=(absent); prior_active+=(inactive)
+                    continue
+                fi
+                [[ "$load" == loaded && -f "$units_dir/$unit" ]] || return 1
+                fragment=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null) || return 1
+                [[ "$fragment" == "$units_dir/$unit" ]] || return 1
+                enabled=$(systemctl is-enabled "$unit" 2>/dev/null) || true
+                active=$(systemctl is-active "$unit" 2>/dev/null) || true
+                case "$enabled/$i" in enabled/0|disabled/0|static/1|enabled/2|disabled/2) ;; *) return 1 ;; esac
+                case "$active" in active|inactive|failed) ;; *) return 1 ;; esac
+                prior_enabled+=("$enabled"); prior_active+=("$active")
+            done
+            stage=$(mktemp -d "$(dirname -- "$cfg")/.warp-runtime.XXXXXX") || return 1
+            warp_runtime_cleanup() {
+                rc=$?
+                trap - EXIT INT TERM
+                if [[ "$armed" == 1 && "$committed" == 0 ]]; then
+                    # Quiesce the timer and its service before touching live files.
+                    for i in 2 1 0; do
+                        unit="${units[$i]}"
+                        if [[ -f "$units_dir/$unit" ]]; then
+                            systemctl stop "$unit" >/dev/null 2>&1 || failed=1
+                            if [[ "$i" != 1 ]]; then
+                                systemctl disable "$unit" >/dev/null 2>&1 || failed=1
+                            fi
+                        fi
+                    done
+                    if [[ "$failed" == 0 ]]; then
+                        for i in "${!files[@]}"; do
+                            path="${files[$i]}"
+                            if ! warp_private_input "$path"; then failed=1; continue; fi
+                            if [[ -f "$stage/$i" ]]; then
+                                tmp=$(mktemp "${path}.rollback.XXXXXX") || { failed=1; continue; }
+                                if ! cp -p -- "$stage/$i" "$tmp" || ! mv -fT -- "$tmp" "$path"; then
+                                    rm -f -- "$tmp"; failed=1
+                                fi
+                            else
+                                rm -f -- "$path" || failed=1
+                            fi
+                        done
+                        systemctl daemon-reload >/dev/null 2>&1 || failed=1
+                        if [[ "$failed" == 0 ]]; then
+                            for i in 0 1 2; do
+                                unit="${units[$i]}"
+                                if [[ "${prior_enabled[$i]}" == enabled ]]; then
+                                    systemctl enable "$unit" >/dev/null 2>&1 || failed=1
+                                fi
+                                if [[ "${prior_active[$i]}" == active ]]; then
+                                    systemctl start "$unit" >/dev/null 2>&1 && systemctl is-active --quiet "$unit" || failed=1
+                                fi
+                            done
+                        fi
+                    fi
+                fi
+                if [[ "$failed" == 1 ]]; then
+                    echo "WARP runtime rollback incomplete; private backup retained: $stage" >&2
+                    exit 1
+                fi
+                rm -rf -- "$stage" || exit 1
+                exit "$rc"
+            }
+            trap warp_runtime_cleanup EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            for i in "${!files[@]}"; do
+                path="${files[$i]}"
+                if [[ -f "$path" ]]; then cp -p -- "$path" "$stage/$i" || return 1; fi
+            done
+            armed=1
+            for i in 2 1; do
+                if [[ "${prior_enabled[$i]}" != absent ]]; then
+                    systemctl stop "${units[$i]}" >/dev/null 2>&1 || return 1
+                fi
+            done
+            "$action" || return 1
+            committed=1
+        )
+    }
+
     warp_start_required_unit() {
         local unit="$1"
         systemctl daemon-reload || return 1
@@ -5675,11 +5770,12 @@ install_warp_local_proxy() {
     fi
     WG_ALLOWED="0.0.0.0/0"
     [[ "$WG_ADDR" == *:* ]] && WG_ALLOWED="0.0.0.0/0, ::/0"
+    warp_write_runtime() {
     (
         umask 077
-        WP_TMP=$(mktemp "${WP_CFG}.XXXXXX")
+        WP_TMP=$(mktemp "${WP_CFG}.XXXXXX") || exit 1
         trap 'rm -f "${WP_TMP:-}"' EXIT
-        cat > "$WP_TMP" <<EOF
+        cat > "$WP_TMP" <<EOF || exit 1
 # wireproxy config (managed by hysteria2-installer, do not edit)
 [Interface]
 Address = ${WG_ADDR}
@@ -5695,10 +5791,10 @@ PersistentKeepalive = 25
 [Socks5]
 BindAddress = 127.0.0.1:${WARP_SOCKS_PORT}
 EOF
-        chmod 600 "$WP_TMP"
-        mv -f "$WP_TMP" "$WP_CFG"
+        chmod 600 "$WP_TMP" || exit 1
+        mv -f "$WP_TMP" "$WP_CFG" || exit 1
         trap - EXIT
-    )
+    ) || return 1
 
     # 5. wireproxy systemd 守护（同目录临时文件原子替换）
     local _wp_unit_tmp=""
@@ -5836,6 +5932,12 @@ EOF
     # Only migrate the existing outbound after service, health and timer checks.
     if ! warp_migrate_legacy_outbound "$WARP_SOCKS_ADDR"; then
         log_err "WARP 旧出站迁移失败，安装未完成。"
+        return 1
+    fi
+
+    }
+    if ! warp_runtime_transaction "$WP_CFG" /etc/systemd/system /usr/local/bin warp_write_runtime; then
+        log_err "WARP 服务配置事务未完成，请检查回滚状态。"
         return 1
     fi
 

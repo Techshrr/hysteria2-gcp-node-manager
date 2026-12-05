@@ -1,0 +1,138 @@
+"""Execute the actual WARP runtime transaction with isolated files and simulated unit state."""
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BASH = shutil.which('bash')
+
+def helpers(source):
+    bodies = []
+    for name in ('warp_private_input', 'warp_private_directory', 'warp_runtime_transaction'):
+        match = re.search(r'(?m)^(?P<indent>[ \t]*)' + name
+                          + r'\(\) \{\n.*?^(?P=indent)\}', source, re.S)
+        if not match:
+            raise AssertionError(name)
+        bodies.append(match.group(0))
+    return '\n'.join(bodies)
+
+FIXTURE = r'''
+set -euo pipefail
+ROOT="$1"; MODE="$2"
+unit_path() { printf '%s/units/%s' "$ROOT" "$1"; }
+systemctl() {
+    local cmd="$1" unit="${@: -1}" p state
+    p="$ROOT/state/$unit"
+    printf '%s\n' "$*" >> "$ROOT/trace"
+    case "$cmd" in
+        show)
+            if [[ "$3" == LoadState ]]; then
+                if [[ "$MODE" == foreign && "$unit" == wireproxy.service ]]; then echo loaded
+                elif [[ -f "$(unit_path "$unit")" ]]; then echo loaded
+                else echo not-found; return 1; fi
+            elif [[ "$3" == FragmentPath ]]; then
+                if [[ "$MODE" == foreign && "$unit" == wireproxy.service ]]; then echo /usr/lib/systemd/system/wireproxy.service
+                else unit_path "$unit"; echo; fi
+            else return 1; fi ;;
+        is-enabled) cat "$p.enabled" ;;
+        is-active)
+            state=$(cat "$p.active" 2>/dev/null || echo inactive)
+            if [[ "$2" != --quiet ]]; then echo "$state"; fi
+            [[ "$state" == active ]] ;;
+        stop)
+            if [[ "$MODE" == stop-fail && "$unit" == hy2-warp-watchdog.timer ]]; then return 1; fi
+            echo inactive > "$p.active" ;;
+        disable) echo disabled > "$p.enabled" ;;
+        enable) echo enabled > "$p.enabled" ;;
+        start)
+            if [[ "$MODE" == restore-fail && "$unit" == wireproxy.service ]]; then return 1; fi
+            echo active > "$p.active" ;;
+        daemon-reload) : ;;
+        *) return 1 ;;
+    esac
+}
+change_runtime() {
+    printf new > "$ROOT/wg/wp.conf"
+    chmod 600 "$ROOT/wg/wp.conf"
+    for unit in wireproxy.service hy2-warp-watchdog.service hy2-warp-watchdog.timer; do
+        printf new > "$ROOT/units/$unit"
+        chmod 644 "$ROOT/units/$unit"
+        echo active > "$ROOT/state/$unit.active"
+        if [[ "$unit" == hy2-warp-watchdog.service ]]; then echo static; else echo enabled; fi > "$ROOT/state/$unit.enabled"
+    done
+    printf new > "$ROOT/bin/hy2-warp-watchdog.sh"
+    chmod 755 "$ROOT/bin/hy2-warp-watchdog.sh"
+    if [[ "$MODE" == signal ]]; then kill -TERM "$BASHPID"; fi
+    [[ "$MODE" == fresh-success || "$MODE" == existing-success ]]
+}
+warp_runtime_transaction "$ROOT/wg/wp.conf" "$ROOT/units" "$ROOT/bin" change_runtime
+'''
+
+@unittest.skipUnless(BASH and os.name == 'posix', 'requires POSIX Bash')
+class WarpRuntimeTransactionTests(unittest.TestCase):
+    def test_cases(self):
+        names = ('wireproxy.service', 'hy2-warp-watchdog.service', 'hy2-warp-watchdog.timer')
+        for source in ('install.sh', 'portal.py'):
+            body = helpers((ROOT / source).read_text(encoding='utf-8'))
+            for mode in ('fresh-success', 'fresh-fail', 'existing-success', 'existing-fail',
+                         'existing-disabled', 'restore-fail', 'stop-fail', 'foreign', 'signal', 'unsafe'):
+                with self.subTest(source=source, mode=mode), tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    for d in ('wg', 'units', 'bin', 'state'):
+                        (root / d).mkdir(mode=0o700)
+                    files = [root / 'wg/wp.conf', root / 'bin/hy2-warp-watchdog.sh'] + [root / 'units' / x for x in names]
+                    if mode not in ('fresh-success', 'fresh-fail', 'signal', 'unsafe'):
+                        for i, f in enumerate(files):
+                            f.write_text('old')
+                            f.chmod(0o600 if i == 0 else 0o644)
+                        for x in names:
+                            (root / 'state' / f'{x}.active').write_text('inactive' if mode == 'existing-disabled' else 'active')
+                            (root / 'state' / f'{x}.enabled').write_text('static' if 'watchdog.service' in x else 'disabled' if mode == 'existing-disabled' else 'enabled')
+                    if mode == 'unsafe':
+                        files[0].symlink_to(root / 'absent')
+                    before = {f: (f.read_bytes(), f.stat().st_mode & 0o777) for f in files if f.is_file()}
+                    run = subprocess.run([BASH, '-c', body + '\n' + FIXTURE, 'fixture', td, mode],
+                                         text=True, capture_output=True, timeout=15)
+                    backups = list((root / 'wg').glob('.warp-runtime.*'))
+                    if mode in ('fresh-success', 'existing-success'):
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        self.assertTrue(all(f.read_text() == 'new' for f in files))
+                        self.assertEqual(backups, [])
+                    elif mode in ('restore-fail', 'stop-fail'):
+                        self.assertNotEqual(run.returncode, 0)
+                        self.assertEqual(len(backups), 1)
+                        self.assertIn('rollback incomplete', run.stderr)
+                        self.assertEqual((backups[0] / '0').read_bytes(), b'old')
+                    else:
+                        self.assertNotEqual(run.returncode, 0, run.stderr)
+                        self.assertEqual(backups, [])
+                        for f in files:
+                            if f in before:
+                                self.assertEqual((f.read_bytes(), f.stat().st_mode & 0o777), before[f])
+                            elif mode == 'unsafe' and f == files[0]:
+                                self.assertTrue(f.is_symlink())
+                            else:
+                                self.assertFalse(f.exists() or f.is_symlink())
+                        if mode in ('existing-fail', 'existing-disabled'):
+                            for x in names:
+                                self.assertEqual((root / 'state' / f'{x}.active').read_text().strip(),
+                                                 'inactive' if mode == 'existing-disabled' else 'active')
+                                if 'watchdog.service' not in x:
+                                    self.assertEqual((root / 'state' / f'{x}.enabled').read_text().strip(),
+                                                     'disabled' if mode == 'existing-disabled' else 'enabled')
+                    if mode == 'existing-success':
+                        trace = (root / 'trace').read_text().splitlines()
+                        self.assertLess(trace.index('stop hy2-warp-watchdog.timer'),
+                                        trace.index('stop hy2-warp-watchdog.service'))
+
+    def test_both_installers_use_transaction(self):
+        for source in ('install.sh', 'portal.py'):
+            text = (ROOT / source).read_text(encoding='utf-8')
+            self.assertIn('warp_runtime_transaction "$WP_CFG" /etc/systemd/system /usr/local/bin warp_write_runtime', text)
+
+if __name__ == '__main__':
+    unittest.main()
