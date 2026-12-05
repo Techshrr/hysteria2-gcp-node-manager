@@ -7144,16 +7144,28 @@ uninstall_all() {
                     preserve_warp_assets=1; break
                 fi
             done
-            if [[ -f /etc/systemd/system/wireproxy.service ]] \
+            if [[ "$preserve_warp_assets" == 0 && -f /etc/systemd/system/wireproxy.service ]] \
                     && ! grep -qxF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' /etc/systemd/system/wireproxy.service; then
                 preserve_warp_assets=1
             fi
+            if [[ "$preserve_warp_assets" == 0 && -f /etc/systemd/system/hy2-warp-watchdog.service ]] \
+                    && ! grep -qxF 'ExecStart=/usr/local/bin/hy2-warp-watchdog.sh' /etc/systemd/system/hy2-warp-watchdog.service; then
+                preserve_warp_assets=1
+            fi
+            if [[ "$preserve_warp_assets" == 0 && -f /etc/systemd/system/hy2-warp-watchdog.timer ]] \
+                    && ! grep -qxF 'Unit=hy2-warp-watchdog.service' /etc/systemd/system/hy2-warp-watchdog.timer; then
+                preserve_warp_assets=1
+            fi
             if [[ "$preserve_warp_assets" == 0 ]]; then
-                if [[ -f /etc/systemd/system/wireproxy.service ]]; then
-                    if ! systemctl disable --now wireproxy 2>/dev/null; then
+                # Stop the timer first; otherwise it can restart wireproxy during removal.
+                local _warp_unit
+                for _warp_unit in hy2-warp-watchdog.timer hy2-warp-watchdog.service wireproxy.service; do
+                    [[ -f "/etc/systemd/system/$_warp_unit" ]] || continue
+                    if ! systemctl disable --now "$_warp_unit" 2>/dev/null; then
                         preserve_warp_assets=1
+                        break
                     fi
-                fi
+                done
                 if [[ "$preserve_warp_assets" == 0 ]]; then
                     managed_wireproxy=1
                     rm -f /etc/systemd/system/wireproxy.service /etc/wireguard/wp.conf
@@ -7163,10 +7175,6 @@ uninstall_all() {
             if [[ "$preserve_warp_assets" == 1 ]]; then
                 log_err "WARP 资产归属不安全或服务停用失败；保留全部 WARP 文件及归属标记，请手动检查。"
             fi
-        fi
-        if [[ "$managed_wireproxy" == 1 ]]; then
-            systemctl disable --now hy2-warp-watchdog.timer 2>/dev/null || true
-            systemctl disable --now hy2-warp-watchdog.service 2>/dev/null || true
         fi
         # 证书自愈单元必须匹配本安装器模板，不能因同名删除管理员服务。
         local selfheal_unit

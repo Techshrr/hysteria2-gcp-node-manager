@@ -19,13 +19,13 @@ SRC = (ROOT / 'install.sh').read_text(encoding='utf-8').replace('\r\n', '\n')
 def block():
     body = re.search(r'^uninstall_all\(\) \{\n.*?^\}', SRC, re.S | re.M).group(0)
     start = body.index('        local managed_wireproxy=0 preserve_warp_assets=0\n')
-    end = body.index('        if [[ "$managed_wireproxy" == 1 ]]; then', start)
+    end = body.index('        # 证书自愈单元', start)
     return body[start:end]
 
 
 @unittest.skipUnless(BASH, 'requires bash')
 class WarpHalfInstallUninstallTests(unittest.TestCase):
-    def run_block(self, with_unit, unsafe=None):
+    def run_block(self, with_unit, unsafe=None, watchdog=False):
         with tempfile.TemporaryDirectory() as td:
             t = Path(td)
             for d in ('hy', 'bin', 'units', 'wg'):
@@ -36,6 +36,11 @@ class WarpHalfInstallUninstallTests(unittest.TestCase):
             if with_unit:
                 (t / 'units' / 'wireproxy.service').write_text(
                     'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf\n')
+            if watchdog:
+                (t / 'units/hy2-warp-watchdog.service').write_text(
+                    'ExecStart=/usr/local/bin/hy2-warp-watchdog.sh\n')
+                (t / 'units/hy2-warp-watchdog.timer').write_text(
+                    'Unit=hy2-warp-watchdog.service\n')
             marker = t / 'hy' / '.hy2-warp-owned'
             if unsafe == 'marker-link':
                 marker.unlink()
@@ -54,12 +59,22 @@ class WarpHalfInstallUninstallTests(unittest.TestCase):
                 (t / 'wg').chmod(0o777)
             elif unsafe == 'credential-fifo':
                 os.mkfifo(t / 'wg/wgcf-account.toml')
+            elif unsafe == 'foreign-watchdog':
+                (t / 'units/hy2-warp-watchdog.service').write_text('ExecStart=/opt/other\n')
             code = (block().replace('/usr/local/bin', str(t / 'bin'))
                     .replace('/etc/systemd/system', str(t / 'units'))
                     .replace('/etc/wireguard', str(t / 'wg'))
                     .replace('ExecStart=%s/wireproxy -c %s/wp.conf' % (t / 'bin', t / 'wg'),
-                             'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf'))
-            systemctl = 'return 1' if unsafe == 'stop-failure' else 'return 0'
+                             'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf')
+                    .replace('ExecStart=%s/hy2-warp-watchdog.sh' % (t / 'bin'),
+                             'ExecStart=/usr/local/bin/hy2-warp-watchdog.sh'))
+            systemctl = 'echo "STOP:$*"; '
+            if unsafe == 'stop-failure':
+                systemctl += 'return 1'
+            elif unsafe == 'watchdog-stop-failure':
+                systemctl += '[[ "$3" != hy2-warp-watchdog.timer ]]'
+            else:
+                systemctl += 'return 0'
             script = 'HY2_DIR=%s\nsystemctl() { %s; }\nlog_err() { :; }\nf() {\n%s\necho "M=$managed_wireproxy P=$preserve_warp_assets"\n}\nf' % (t / 'hy', systemctl, code)
             result = subprocess.run([BASH, '-c', script], capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -86,6 +101,23 @@ class WarpHalfInstallUninstallTests(unittest.TestCase):
             with self.subTest(unsafe=unsafe):
                 out, left = self.run_block(with_unit=True, unsafe=unsafe)
                 self.assertIn('M=0 P=1', out)
+                self.assertEqual(left, ['wgcf', 'wireproxy'])
+
+    def test_watchdog_stops_before_wireproxy(self):
+        out, left = self.run_block(with_unit=True, watchdog=True)
+        self.assertEqual([line for line in out.splitlines() if line.startswith('STOP:')],
+                         ['STOP:disable --now hy2-warp-watchdog.timer',
+                          'STOP:disable --now hy2-warp-watchdog.service',
+                          'STOP:disable --now wireproxy.service'])
+        self.assertIn('M=1 P=0', out)
+        self.assertEqual(left, [])
+
+    def test_watchdog_failure_or_foreign_service_preserves_files(self):
+        for unsafe in ('watchdog-stop-failure', 'foreign-watchdog'):
+            with self.subTest(unsafe=unsafe):
+                out, left = self.run_block(with_unit=True, unsafe=unsafe, watchdog=True)
+                self.assertIn('M=0 P=1', out)
+                self.assertNotIn('STOP:disable --now wireproxy.service', out)
                 self.assertEqual(left, ['wgcf', 'wireproxy'])
 
 
