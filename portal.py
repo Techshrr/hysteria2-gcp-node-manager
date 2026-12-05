@@ -18673,6 +18673,15 @@ warp_executable_input() {
     [[ ! -u "$path" && ! -g "$path" ]]
 }
 
+warp_start_required_unit() {
+    local unit="$1"
+    systemctl daemon-reload || return 1
+    systemctl enable "$unit" >/dev/null 2>&1 || return 1
+    systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+    systemctl restart "$unit" >/dev/null 2>&1 || return 1
+    systemctl is-active --quiet "$unit" || return 1
+}
+
 # Never execute a pre-existing binary from an untrusted path as root.
 for executable_dir in /usr /usr/local /usr/local/bin; do
     if [[ ! -d "$executable_dir" ]] || ! warp_private_directory "$executable_dir"; then
@@ -18919,11 +18928,9 @@ LimitNOFILE=65535
 [Install]
 WantedBy=multi-user.target
 WPSVCEOF
-systemctl daemon-reload
-systemctl enable wireproxy >/dev/null 2>&1 || true
-systemctl reset-failed wireproxy >/dev/null 2>&1 || true
-systemctl restart wireproxy >/dev/null 2>&1 || true
+warp_start_required_unit wireproxy.service || { echo "wireproxy 服务启动或启用失败，WARP 安装未完成。" >&2; exit 1; }
 sleep 3
+systemctl is-active --quiet wireproxy.service || { echo "wireproxy 服务未保持运行，WARP 安装未完成。" >&2; exit 1; }
 
 if ! curl --proxy "socks5h://${WARP_SOCKS_ADDR}" --silent --fail --max-time 10 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
     echo "wireproxy 已启动但 WARP socks5 探活失败（上游可能受限或被封禁）" >&2
@@ -18934,11 +18941,6 @@ log "WARP socks5 探活成功"
 # config.yaml 里旧 40000 端口的 WARP 出站不在这里 sed（2026-11-04 修）：脚本在出站
 # 应用锁之外，与正在进行的应用 / 回滚互相覆盖，且原地改写不落盘同步。脚本成功后
 # 由门户在 warp_apply_lock 内改写并原子落盘。
-
-if systemctl list-unit-files 2>/dev/null | grep -q '^warp-svc'; then
-    log "检测到旧的 cloudflare-warp 客户端，已停用（统一走 wireproxy 出口）"
-    systemctl disable --now warp-svc >/dev/null 2>&1 || true
-fi
 
 atomic_write_mode /usr/local/bin/hy2-warp-watchdog.sh 755 <<'WDE'
 #!/usr/bin/env bash
@@ -18974,8 +18976,11 @@ Unit=hy2-warp-watchdog.service
 [Install]
 WantedBy=timers.target
 WDTE
-systemctl daemon-reload
-systemctl enable --now hy2-warp-watchdog.timer >/dev/null 2>&1 || true
+warp_start_required_unit hy2-warp-watchdog.timer || { echo "WARP watchdog 定时器启动或启用失败，安装未完成。" >&2; exit 1; }
+if systemctl list-unit-files 2>/dev/null | grep -q '^warp-svc'; then
+    log "检测到旧的 cloudflare-warp 客户端，已停用（统一走 wireproxy 出口）"
+    systemctl disable --now warp-svc >/dev/null 2>&1 || true
+fi
 log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
 '''
                 res = subprocess.run(['bash', '-c', install_warp_sh], capture_output=True, text=True, errors='replace', timeout=180)

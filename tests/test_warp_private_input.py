@@ -110,6 +110,44 @@ done
             self.assertLess(guard, section.index('! -x "$WGCF_BIN"'))
             self.assertLess(guard, section.index('! -x "$WP_BIN"'))
 
+    def test_required_unit_reports_failures_in_both_installers(self):
+        for path in ('install.sh', 'portal.py'):
+            src = (ROOT / path).read_text(encoding='utf-8')
+            match = re.search(r'(?m)^\s*warp_start_required_unit\(\) \{\n.*?^\s*\}', src, re.S)
+            self.assertIsNotNone(match, path)
+            for unit in ('wireproxy.service', 'hy2-warp-watchdog.timer'):
+                for fail in ('none', 'daemon-reload', 'enable', 'reset-failed', 'restart', 'is-active'):
+                    with self.subTest(path=path, unit=unit, fail=fail):
+                        program = match.group(0) + '\n' + r'''
+set -euo pipefail
+systemctl() {
+    printf '%s\n' "$1" >> "$TRACE"
+    [[ "$1" != "$FAIL" ]]
+}
+export TRACE="$1" FAIL="$2"
+warp_start_required_unit "$3"
+'''
+                        with tempfile.TemporaryDirectory() as tmp:
+                            trace = Path(tmp) / 'calls'
+                            result = subprocess.run(
+                                [BASH, '-c', program, 'fixture', str(trace), fail, unit],
+                                capture_output=True, text=True, timeout=10)
+                            stages = ['daemon-reload', 'enable', 'reset-failed', 'restart', 'is-active']
+                            if fail in ('none', 'reset-failed'):
+                                self.assertEqual(result.returncode, 0, result.stderr)
+                                expected = stages
+                            else:
+                                self.assertNotEqual(result.returncode, 0)
+                                expected = stages[:stages.index(fail) + 1]
+                            self.assertEqual(trace.read_text().splitlines(), expected)
+            start = src.index('install_warp_local_proxy() {') if path == 'install.sh' else src.index("install_warp_sh = r'''")
+            section = src[start:]
+            self.assertLess(section.index('warp_start_required_unit wireproxy.service'),
+                            section.index('warp_start_required_unit hy2-warp-watchdog.timer'))
+            if path == 'install.sh':
+                self.assertLess(section.index('warp_start_required_unit hy2-warp-watchdog.timer'),
+                                section.index('warp_migrate_legacy_outbound'))
+
     def test_registration_logs_not_exposed_and_generated_profiles_rechecked(self):
         sh = (ROOT / 'install.sh').read_text(encoding='utf-8')
         sh = sh[sh.index('install_warp_local_proxy() {'):sh.index('\n# 安装 gost 入站代理引擎')]

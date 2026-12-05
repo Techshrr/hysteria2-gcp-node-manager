@@ -5397,6 +5397,15 @@ install_warp_local_proxy() {
         fi
     done
 
+    warp_start_required_unit() {
+        local unit="$1"
+        systemctl daemon-reload || return 1
+        systemctl enable "$unit" >/dev/null 2>&1 || return 1
+        systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+        systemctl restart "$unit" >/dev/null 2>&1 || return 1
+        systemctl is-active --quiet "$unit" || return 1
+    }
+
     # Check credential destinations before downloading or invoking wgcf.
     if ! warp_private_directory "$WGCF_DIR"; then
         log_err "WireGuard 配置目录所有者或权限不安全，拒绝安装。"
@@ -5673,20 +5682,23 @@ EOF
         log_err "落盘 wireproxy.service 失败。"
         return 1
     fi
-    systemctl daemon-reload
-    systemctl reset-failed wireproxy >/dev/null 2>&1 || true
-    systemctl enable --now wireproxy >/dev/null 2>&1 || true
+    if ! warp_start_required_unit wireproxy.service; then
+        log_err "wireproxy 服务启动或启用失败，WARP 安装未完成。"
+        return 1
+    fi
     sleep 3
+    if ! systemctl is-active --quiet wireproxy.service; then
+        log_err "wireproxy 服务未保持运行，WARP 安装未完成。"
+        return 1
+    fi
 
     # 6. 探活 wireproxy socks5
     if curl --proxy socks5h://"$WARP_SOCKS_ADDR" --silent --fail --max-time 8 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
         log_info "WARP socks5 探活成功 (上游出口 IP 已切换)"
     else
-        log_warn "WARP socks5 探活失败 (可能上游封禁或 NAT 类型受限), 服务已启动但需手动验证"
+        log_err "WARP socks5 探活失败，未迁移旧出站配置，安装未完成。"
+        return 1
     fi
-
-    # 7. 把 hysteria config.yaml 的 outbound warp_socks 端口同步到 19898
-    warp_migrate_legacy_outbound "$WARP_SOCKS_ADDR"
 
     # 8. Watchdog (走 WARP socks5 探活, 失败则重启 wireproxy，原子落盘)
     local _wd_sh_tmp=""
@@ -5767,8 +5779,15 @@ EOF
         log_err "落盘 hy2-warp-watchdog.timer 失败。"
         return 1
     fi
-    systemctl daemon-reload
-    systemctl enable --now hy2-warp-watchdog.timer >/dev/null 2>&1 || true
+    if ! warp_start_required_unit hy2-warp-watchdog.timer; then
+        log_err "WARP watchdog 定时器启动或启用失败，安装未完成。"
+        return 1
+    fi
+    # Only migrate the existing outbound after service, health and timer checks.
+    if ! warp_migrate_legacy_outbound "$WARP_SOCKS_ADDR"; then
+        log_err "WARP 旧出站迁移失败，安装未完成。"
+        return 1
+    fi
 
     # 统一出口：机器上若还残留官方 cloudflare-warp 客户端，停用避免两套 WARP 并存打架
     if systemctl list-unit-files 2>/dev/null | grep -q '^warp-svc'; then
