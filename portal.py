@@ -19057,7 +19057,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             finally:
                 try:
                     if warp_core_fd is not None:
-                        os.close(warp_core_fd)
+                        try:
+                            os.close(warp_core_fd)
+                        except OSError:
+                            pass
                 finally:
                     _warp_install_lock.release()
 

@@ -26,12 +26,16 @@ def fn(name):
 @unittest.skipUnless(BASH and shutil.which('jq'), 'requires bash and jq')
 class MenusRespectSuspensionTests(unittest.TestCase):
     def run_flow(self, flow, suspended):
+        if flow == 'flow_warp' and not shutil.which('flock'):
+            self.skipTest('requires flock for actual WARP lock')
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / 'portal.json').write_text(json.dumps({'traffic_suspend': {'suspended': suspended}}))
             script = '\n'.join([
                 'HY2_DIR=%s' % td, 'HY2_CONFIG=%s/portal.json' % td, 'log_warn() { :; }', 'check_root() { :; }', 'require_installed() { :; }',
                 'install_warp_local_proxy() { echo RAN; }', 'install_gost() { echo RAN; }', 'check_arch() { :; }',
                 'read() { echo RAN; return 1; }',
+                'log_err() { :; }',
+                fn('acquire_installer_core_lock'), fn('release_installer_core_lock'),
                 fn('traffic_suspended'), fn('refuse_if_suspended'), fn(flow),
                 '%s; echo "RC=$?"' % flow])
             return subprocess.run([BASH, '-c', script], capture_output=True, text=True, timeout=20).stdout
