@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 
 from .release import PRODUCT_REPOSITORY
-from .release_bundle import MAX_MANIFEST, REQUIRED, verify_bundle, _unique_object
+from .release_bundle import MAX_ARCHIVE, MAX_FILE, MAX_MANIFEST, REQUIRED, verify_bundle, _unique_object
 
 _OPENSSL = '/usr/bin/openssl'
 # RFC 8410 SubjectPublicKeyInfo, Ed25519 OID, 32-byte public key.
@@ -216,6 +216,85 @@ def stage_local_awg(node, parent, *, arch, line):
         policy['key_sha256'], expected_commit=policy['commit'], arch=arch, line=line)
 
 
+def ensure_signed_awg_controller(node, target):
+    """Install only the controller from a separately pinned signed product bundle.
+
+    Trust and candidate are operator-provisioned, not web request parameters.
+    The node and destination ancestors must be trusted. This does not execute
+    the controller or change its configuration, binaries, peers or services.
+    """
+    root = _awg_directory(node)
+    info = root.lstat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError('unsafe controller node directory')
+    trust = _awg_directory(root / 'awg-controller-trust')
+    info = trust.lstat()
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError('unsafe controller trust directory')
+    policy = json.loads(_awg_trust_read(trust / 'selection.json', 4096),
+                        object_pairs_hook=_unique_object)
+    if (type(policy) is not dict or set(policy) != {'schema', 'commit', 'version', 'key_sha256'}
+            or type(policy['schema']) is not int or policy['schema'] != 1
+            or type(policy['version']) is not str
+            or type(policy['key_sha256']) is not str
+            or not re.fullmatch(r'[0-9a-f]{64}', policy['key_sha256'])):
+        raise ValueError('invalid controller trust selection')
+    _awg_commit(policy['commit'])
+    source = _awg_directory(root / 'awg-controller-release')
+    manifest = _awg_read(source / 'manifest.json', MAX_MANIFEST)
+    files = verify_signed_bundle(manifest, _awg_read(source / 'bundle.zip', MAX_ARCHIVE),
+                                 _awg_read(source / 'manifest.sig', 64),
+                                 _awg_trust_read(trust / 'public.der', 128),
+                                 policy['key_sha256'], expected_version=policy['version'])
+    if set(files) != REQUIRED:
+        raise ValueError('unexpected controller product file set')
+    if json.loads(manifest, object_pairs_hook=_unique_object)['commit'] != policy['commit']:
+        raise ValueError('controller build commit mismatch')
+    payload = files['awgctl.sh']
+    if not payload or len(payload) > MAX_FILE:
+        raise ValueError('invalid signed controller')
+    destination = Path(target)
+    if not destination.is_absolute() or destination.name != 'hy2-awgctl':
+        raise ValueError('invalid controller destination')
+    parent = _awg_directory(destination.parent)
+    info = parent.lstat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError('unsafe controller destination directory')
+    try:
+        fd = os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        pass
+    else:
+        with os.fdopen(fd, 'rb') as handle:
+            info = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o755
+                    or info.st_size > MAX_FILE):
+                raise ValueError('unsafe existing controller')
+            if handle.read(MAX_FILE + 1) == payload:
+                return False
+    fd, name = tempfile.mkstemp(prefix='.signed-awgctl-', dir=parent)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fchmod(handle.fileno(), 0o755)
+            os.fsync(handle.fileno())
+        # Parse only, with a clean environment; never run the signed script here.
+        subprocess.run(['/bin/bash', '-n', name], check=True, timeout=5,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+        os.replace(name, destination)
+        directory_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    return True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Offline AWG manifest and archive verification; no installation')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -232,6 +311,9 @@ def main(argv=None):
     local.add_argument('--parent', required=True)
     local.add_argument('--arch', choices=AWG_ARCHES, required=True)
     local.add_argument('--line', choices=AWG_LINES, required=True)
+    controller = commands.add_parser('awg-controller')
+    controller.add_argument('--node', required=True)
+    controller.add_argument('--target', required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == 'awg-manifest':
@@ -244,6 +326,9 @@ def main(argv=None):
                 handle.flush()
                 os.fsync(handle.fileno())
             print(hashlib.sha256(payload).hexdigest())
+        elif args.command == 'awg-controller':
+            changed = ensure_signed_awg_controller(args.node, args.target)
+            print('Signed AWG controller installed' if changed else 'Signed AWG controller unchanged')
         elif args.command == 'awg-local-stage':
             print(stage_local_awg(args.node, args.parent, arch=args.arch, line=args.line))
         else:

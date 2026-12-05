@@ -100,6 +100,29 @@ jobs:
           bash -n "$stage/install.sh"
           test ! -x "$stage/install.sh"
           echo "Verified independent release staged without executing installer."
+          # Exercise real signed controller bytes via the actual terminal
+          # helper, with no services, network downloads or system destinations.
+          mkdir -m 700 "$work/node" "$work/node/awg-controller-trust" "$work/node/awg-controller-release" "$work/bin"
+          cp -a "$stage/gcp_node" "$work/node/"
+          cp "$artifact/manifest.json" "$artifact/bundle.zip" "$work/node/awg-controller-release/"
+          cp "$work/manifest.sig" "$work/node/awg-controller-release/"
+          install -m 600 "$work/public.der" "$work/node/awg-controller-trust/public.der"
+          printf '{"schema":1,"commit":"%s","version":"%s","key_sha256":"%s"}\n' "$(git rev-parse HEAD)" "$version" "$pin" > "$work/node/awg-controller-trust/selection.json"
+          # Extract the exact helper only, avoiding installer entry or host setup.
+          eval "$(sed -n '/^awg_ensure_ctl() {$/,/^}$/p' install.sh)"
+          HY2_DIR="$work/node"
+          AWG_CTL_BIN="$work/bin/hy2-awgctl"
+          log_err() { printf '%s\n' "$*" >&2; }
+          awg_fetch_ctl() { touch "$work/legacy-network"; return 1; }
+          awg_ensure_ctl --refresh
+          cmp "$AWG_CTL_BIN" awgctl.sh
+          test "$(stat -c %a "$AWG_CTL_BIN")" = 755
+          awg_ensure_ctl
+          printf 'tamper' >> "$work/node/awg-controller-release/bundle.zip"
+          if awg_ensure_ctl --refresh; then exit 1; fi
+          cmp "$AWG_CTL_BIN" awgctl.sh
+          test ! -e "$work/legacy-network"
+          echo "PASS signed AWG controller terminal delivery and fail-closed refresh"
 
       - name: Real systemd maintenance gate smoke (temporary synthetic unit)
         env:

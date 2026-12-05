@@ -12552,6 +12552,18 @@ if __name__ == '__main__':
         target_path = Path(AWG_CTL)
         if target_path.is_symlink():
             return False
+        # The production install path is fixed; never use a request-provided
+        # verifier location or trust pin. Missing/broken trust fails closed.
+        signed_root = Path('/etc/hysteria')
+        if any(os.path.lexists(signed_root / name) for name in
+               ('gcp_node', 'gcp-node-manager.json', 'awg-controller-trust',
+                'awg-controller-release')):
+            try:
+                from gcp_node.signature import ensure_signed_awg_controller
+                ensure_signed_awg_controller(signed_root, target_path)
+                return True
+            except Exception:
+                return False
         if not force and target_path.exists():
             return True
         try:
@@ -12619,6 +12631,11 @@ if __name__ == '__main__':
                 or timeout != timeout or timeout in (float('inf'), float('-inf')) or timeout <= 0):
             timeout = 420
         with awg_operation_lock:
+            signed_root = Path('/etc/hysteria')
+            if any(os.path.lexists(signed_root / name) for name in
+                   ('gcp_node', 'gcp-node-manager.json', 'awg-controller-trust',
+                    'awg-controller-release')) and not ensure_awgctl():
+                return 1, '', '独立 AWG 控制工具验签失败'
             proc = subprocess.run([AWG_CTL] + list(args), capture_output=True, text=True,
                                   encoding='utf-8', errors='replace', timeout=timeout)
         return proc.returncode, proc.stdout, proc.stderr
