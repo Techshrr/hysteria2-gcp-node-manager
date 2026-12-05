@@ -1,6 +1,11 @@
 """Independent signed AWG controller delivery, with real Ed25519 fixtures."""
+import ast
 import hashlib
 import json
+import os
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
 from pathlib import Path
 import subprocess
 import tempfile
@@ -81,6 +86,49 @@ class SignedAwgControllerTests(unittest.TestCase):
         with self.assertRaises(OSError):
             self.ensure()
         self.assertEqual(self.target.read_bytes(), self.payload)
+
+    def test_portal_helpers_reverify_before_execution_and_never_fetch(self):
+        # Extract the actual nested portal helpers, replacing only the host
+        # path in their namespace. Execute a harmless signed fixture, never
+        # the real AWG engine or any network operation.
+        source = (Path(__file__).resolve().parents[1] / 'portal.py').read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        names = {'ensure_awgctl', 'awg_run'}
+        functions = [n for n in ast.walk(tree)
+                     if isinstance(n, ast.FunctionDef) and n.name in names]
+        self.assertEqual({n.name for n in functions}, names)
+        self.assertEqual(len(functions), 2)
+        command = Mock(wraps=subprocess.run)
+        remote = Mock(side_effect=AssertionError('network fallback forbidden'))
+        env = {
+            'Path': lambda p: self.node if str(p) == '/etc/hysteria' else Path(p),
+            'AWG_CTL': str(self.target), 'os': os,
+            '_ensure_signed_awg_controller': ensure_signed_awg_controller,
+            'awg_operation_lock': threading.Lock(),
+            'subprocess': SimpleNamespace(run=command),
+            'resolve_update_ref': remote, '_remote_blob_sha': remote,
+            '_fetch_repo_file': remote,
+        }
+        exec(compile(ast.Module(body=functions, type_ignores=[]), 'portal.py', 'exec'), env)
+        self.assertTrue(env['ensure_awgctl'](force=True))
+        self.assertEqual(self.target.read_bytes(), self.payload)
+        rc, _, _ = env['awg_run'](['version'])
+        self.assertEqual(rc, 88)
+        command.assert_called_once()
+        command.reset_mock()
+        archive = self.source / 'bundle.zip'
+        archive.write_bytes(archive.read_bytes() + b'x')
+        self.assertFalse(env['ensure_awgctl'](force=True))
+        rc, _, _ = env['awg_run'](['version'])
+        self.assertEqual(rc, 1)
+        command.assert_not_called()
+        self.assertEqual(self.target.read_bytes(), self.payload)
+        self.make_bundle(self.payload)
+        env['_ensure_signed_awg_controller'] = None
+        self.assertFalse(env['ensure_awgctl']())
+        self.assertEqual(env['awg_run'](['version'])[0], 1)
+        command.assert_not_called()
+        remote.assert_not_called()
 
     def test_invalid_script_and_symlink_refused(self):
         self.ensure()

@@ -102,6 +102,12 @@ except Exception as _gcp_import_exc:
     _GCP_RUNTIME_AVAILABLE = False
     _GCP_RUNTIME_IMPORT_ERROR = type(_gcp_import_exc).__name__
 
+## Optional signed-controller verifier; older portal bundles may lack it.
+try:
+    from gcp_node.signature import ensure_signed_awg_controller as _ensure_signed_awg_controller
+except ImportError:
+    _ensure_signed_awg_controller = None
+
 # ---- GitHub API token（可选，2026-10-28）----
 #
 # GitHub 匿名 API 每个公网 IP 每小时只有 60 次，同机其它程序（实测 tokyo 上的
@@ -12559,8 +12565,9 @@ if __name__ == '__main__':
                ('gcp_node', 'gcp-node-manager.json', 'awg-controller-trust',
                 'awg-controller-release')):
             try:
-                from gcp_node.signature import ensure_signed_awg_controller
-                ensure_signed_awg_controller(signed_root, target_path)
+                if _ensure_signed_awg_controller is None:
+                    return False
+                _ensure_signed_awg_controller(signed_root, target_path)
                 return True
             except Exception:
                 return False

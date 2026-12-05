@@ -6279,19 +6279,25 @@ awg_ensure_ctl() {
         return 1
     fi
 
-    local signed_root="${HY2_DIR:-/etc/hysteria}"
+    local signed_root="/etc/hysteria"
+    # HY2_DIR is an internal installer constant, not a public environment override.
+    if [[ -v HY2_DIR ]]; then signed_root="$HY2_DIR"; fi
     if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == 1 ||
           -e "$signed_root/gcp_node" || -L "$signed_root/gcp_node" ||
           -e "$signed_root/gcp-node-manager.json" || -L "$signed_root/gcp-node-manager.json" ||
           -e "$signed_root/awg-controller-trust" || -L "$signed_root/awg-controller-trust" ||
           -e "$signed_root/awg-controller-release" || -L "$signed_root/awg-controller-release" ]]; then
+        if [[ -z "$signed_root" || -L "$signed_root" || ! -d "$signed_root/gcp_node" || -L "$signed_root/gcp_node" || ! -f "$signed_root/gcp_node/signature.py" || -L "$signed_root/gcp_node/signature.py" ]]; then
+            log_err "独立签名发布包缺少可信 AWG 验证器，拒绝回退到网络源码。"
+            return 1
+        fi
         if ! /usr/bin/python3 -I -B -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 from gcp_node.signature import main
 raise SystemExit(main(sys.argv[2:]))
 ' "$signed_root" awg-controller --node "$signed_root" --target "$AWG_CTL_BIN"; then
-            log_err "独立 AWG 控制工具验签失败；拒绝网络回退"
+            log_err "独立 AWG 控制工具验签失败；拒绝回退到网络源码。"
             return 1
         fi
         return 0
