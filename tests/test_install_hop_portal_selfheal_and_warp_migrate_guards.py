@@ -73,7 +73,8 @@ class InstallHopPortalSelfhealAndWarpMigrateGuardsTests(unittest.TestCase):
     def test_warp_migrate_legacy_outbound_runtime_validation_and_trap(self):
         """warp_migrate_legacy_outbound 须拒绝空/脏地址与符号链接配置，并挂 RETURN 清理陷阱。"""
         fn_warp = _extract_sh_func(INSTALL_SH, 'warp_migrate_legacy_outbound')
-        self.assertIn('trap \'trap - RETURN; rm -f -- "${_wm_tmp:-}"\' RETURN', fn_warp)
+        self.assertIn('trap \'trap - RETURN; rm -f -- "${_wm_tmp:-}";', fn_warp)
+        self.assertIn('_wm_keep_backup', fn_warp)
         self.assertIn('[[ -L "$HY2_CONFIG" ]]', fn_warp)
 
         bash = _find_bash()

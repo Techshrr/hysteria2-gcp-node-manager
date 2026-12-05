@@ -5293,24 +5293,39 @@ warp_migrate_legacy_outbound() {
         return 1
     fi
     [[ -f "$HY2_CONFIG" ]] && grep -qF 'addr: 127.0.0.1:40000' "$HY2_CONFIG" || return 0
-    local _wm_tmp=""
-    trap 'trap - RETURN; rm -f -- "${_wm_tmp:-}"' RETURN
+    [[ "$new_addr" != 127.0.0.1:40000 ]] || return 0
+    local _wm_tmp="" _wm_backup_dir="" _wm_keep_backup=0
+    trap 'trap - RETURN; rm -f -- "${_wm_tmp:-}"; if [[ -n "${_wm_backup_dir:-}" && "${_wm_keep_backup:-0}" == 0 ]]; then rm -f -- "$_wm_backup_dir/original"; rmdir -- "$_wm_backup_dir"; fi' RETURN
     _wm_tmp="$(umask 077; mktemp "${HY2_CONFIG}.migrate.XXXXXX")" || return 1
+    _wm_backup_dir="$(umask 077; mktemp -d "${HY2_CONFIG}.rollback.XXXXXX")" || return 1
+    cp -p -- "$HY2_CONFIG" "$_wm_backup_dir/original" || return 1
     NEW_ADDR="$new_addr" awk '
         {
-            idx = index($0, "addr: 127.0.0.1:40000")
-            while (idx > 0) {
-                $0 = substr($0, 1, idx - 1) "addr: " ENVIRON["NEW_ADDR"] substr($0, idx + 21)
-                idx = index($0, "addr: 127.0.0.1:40000")
+            rest = $0
+            out = ""
+            old = "addr: 127.0.0.1:40000"
+            while ((idx = index(rest, old)) > 0) {
+                out = out substr(rest, 1, idx - 1) "addr: " ENVIRON["NEW_ADDR"]
+                rest = substr(rest, idx + length(old))
             }
-            print
+            print out rest
         }
-    ' "$HY2_CONFIG" > "$_wm_tmp" && chmod 600 -- "$_wm_tmp" && mv -f -- "$_wm_tmp" "$HY2_CONFIG" || {
-        rm -f -- "$_wm_tmp"
-        return 1
-    }
+    ' "$_wm_backup_dir/original" > "$_wm_tmp" && chmod 600 -- "$_wm_tmp" && mv -fT -- "$_wm_tmp" "$HY2_CONFIG" || return 1
     systemctl reset-failed hysteria-server 2>/dev/null || true
-    systemctl restart hysteria-server 2>/dev/null || true
+    if systemctl restart hysteria-server 2>/dev/null && systemctl is-active --quiet hysteria-server; then
+        return 0
+    fi
+    log_err "WARP 配置迁移后核心服务未能运行，正在恢复原配置。"
+    if ! mv -fT -- "$_wm_backup_dir/original" "$HY2_CONFIG"; then
+        _wm_keep_backup=1
+        log_err "WARP 原配置恢复失败；私有备份保留在 ${_wm_backup_dir}/original。"
+        return 1
+    fi
+    systemctl reset-failed hysteria-server 2>/dev/null || true
+    if ! systemctl restart hysteria-server 2>/dev/null || ! systemctl is-active --quiet hysteria-server; then
+        log_err "原配置已恢复，但核心服务未能恢复运行，请检查服务状态。"
+    fi
+    return 1
 }
 
 install_warp_local_proxy() {
