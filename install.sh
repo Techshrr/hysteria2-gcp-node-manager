@@ -7118,20 +7118,51 @@ uninstall_all() {
         fi
         # 只有 systemd unit 确认为本安装器生成，才停用/删除 WARP 资产。
         # wireproxy 是共享二进制路径；不能把管理员原有服务误当成 Hy2 资产。
-        local managed_wireproxy=0
-        if [[ -f "$HY2_DIR/.hy2-warp-owned" && -f /etc/systemd/system/wireproxy.service ]] \
-                && grep -qF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' \
-                    /etc/systemd/system/wireproxy.service; then
-            managed_wireproxy=1
-            systemctl disable --now wireproxy 2>/dev/null || true
-            rm -f /etc/systemd/system/wireproxy.service /etc/wireguard/wp.conf
-            rm -f /usr/local/bin/wireproxy /usr/local/bin/wgcf /usr/local/bin/hy2-warp-watchdog.sh
-        elif [[ -f "$HY2_DIR/.hy2-warp-owned" && ! -e /etc/systemd/system/wireproxy.service ]]; then
-            # WARP 安装中途失败（wgcf 注册被限流等）：所有权标记已写、服务单元还没写。
-            # 二进制是本工具下载的（标记只在装好可信 wireproxy 后才写），一并清掉，
-            # 否则卸载后永久残留（2026-11-04 修）。
-            rm -f /usr/local/bin/wireproxy /usr/local/bin/wgcf
-            managed_wireproxy=1
+        local managed_wireproxy=0 preserve_warp_assets=0
+        local _warp_marker="$HY2_DIR/.hy2-warp-owned" _warp_path _warp_uid _warp_links _warp_mode
+        if [[ -e "$_warp_marker" || -L "$_warp_marker" ]]; then
+            # Check the marker and every affected path before trusting ownership.
+            for _warp_path in "$_warp_marker" /etc/systemd/system/wireproxy.service /usr/local/bin/wireproxy /usr/local/bin/wgcf /usr/local/bin/hy2-warp-watchdog.sh /etc/systemd/system/hy2-warp-watchdog.service /etc/systemd/system/hy2-warp-watchdog.timer /etc/wireguard/wp.conf /etc/wireguard/wgcf-account.toml /etc/wireguard/wgcf.conf /etc/wireguard/wgcf-profile.conf; do
+                if [[ -L "$_warp_path" ]]; then
+                    preserve_warp_assets=1; break
+                fi
+                [[ -e "$_warp_path" ]] || continue
+                if [[ ! -f "$_warp_path" ]] || ! read -r _warp_uid _warp_links _warp_mode < <(stat -c '%u %h %a' -- "$_warp_path") \
+                        || [[ "$_warp_uid" != "$EUID" || "$_warp_links" != 1 || ! "$_warp_mode" =~ ^[0-7]{3,4}$ ]] \
+                        || (( (8#$_warp_mode & 8#022) != 0 )); then
+                    preserve_warp_assets=1; break
+                fi
+            done
+            for _warp_path in "$HY2_DIR" /etc/systemd/system /usr/local/bin /etc/wireguard; do
+                if [[ -L "$_warp_path" ]]; then
+                    preserve_warp_assets=1; break
+                fi
+                [[ -e "$_warp_path" ]] || continue
+                if [[ ! -d "$_warp_path" ]] || ! read -r _warp_uid _warp_mode < <(stat -c '%u %a' -- "$_warp_path") \
+                        || [[ "$_warp_uid" != "$EUID" || ! "$_warp_mode" =~ ^[0-7]{3,4}$ ]] \
+                        || (( (8#$_warp_mode & 8#022) != 0 )); then
+                    preserve_warp_assets=1; break
+                fi
+            done
+            if [[ -f /etc/systemd/system/wireproxy.service ]] \
+                    && ! grep -qxF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' /etc/systemd/system/wireproxy.service; then
+                preserve_warp_assets=1
+            fi
+            if [[ "$preserve_warp_assets" == 0 ]]; then
+                if [[ -f /etc/systemd/system/wireproxy.service ]]; then
+                    if ! systemctl disable --now wireproxy 2>/dev/null; then
+                        preserve_warp_assets=1
+                    fi
+                fi
+                if [[ "$preserve_warp_assets" == 0 ]]; then
+                    managed_wireproxy=1
+                    rm -f /etc/systemd/system/wireproxy.service /etc/wireguard/wp.conf
+                    rm -f /usr/local/bin/wireproxy /usr/local/bin/wgcf /usr/local/bin/hy2-warp-watchdog.sh
+                fi
+            fi
+            if [[ "$preserve_warp_assets" == 1 ]]; then
+                log_err "WARP 资产归属不安全或服务停用失败；保留全部 WARP 文件及归属标记，请手动检查。"
+            fi
         fi
         if [[ "$managed_wireproxy" == 1 ]]; then
             systemctl disable --now hy2-warp-watchdog.timer 2>/dev/null || true
@@ -7249,6 +7280,9 @@ uninstall_all() {
         for hy2_path in "$HY2_DIR"/* "$HY2_DIR"/.[!.]* "$HY2_DIR"/..?*; do
             [[ -e "$hy2_path" || -L "$hy2_path" ]] || continue
             [[ "$hy2_path" == "$HY2_DIR/.core-operation.lock" ]] && continue
+            if [[ "$preserve_warp_assets" == 1 && "$hy2_path" == "$HY2_DIR/.hy2-warp-owned" ]]; then
+                continue
+            fi
             if [[ "$preserve_gost_config" == 1 \
                     && ( "$hy2_path" == "$HY2_DIR/gost.yml" || "$hy2_path" == "$HY2_DIR/gost-cert" ) ]]; then
                 continue
@@ -7302,6 +7336,10 @@ uninstall_all() {
             log_info "已保留 AmneziaWG（如需卸载：主菜单选 8，或执行 hy2-awgctl uninstall）。"
         fi
 
+        if [[ "$preserve_warp_assets" == 1 ]]; then
+            log_err "Hysteria 2 主体已清理，但 WARP 资产保留，卸载未全部完成。"
+            return 1
+        fi
         log_info "Hysteria 2 已彻底卸载完成！"
         if declare -F release_installer_core_lock >/dev/null 2>&1; then
             release_installer_core_lock
