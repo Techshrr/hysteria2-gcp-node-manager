@@ -130,6 +130,22 @@ class SignedAwgControllerTests(unittest.TestCase):
         command.assert_not_called()
         remote.assert_not_called()
 
+    def test_group_writable_destination_is_refused_before_installation(self):
+        parent = self.root / 'bin'
+        parent.mkdir(mode=0o700)
+        parent.chmod(0o775)
+        target = parent / 'hy2-awgctl'
+        with self.assertRaisesRegex(ValueError, 'unsafe controller destination directory'):
+            ensure_signed_awg_controller(self.node, target)
+        self.assertFalse(target.exists())
+        parent.chmod(0o755)
+        self.assertTrue(ensure_signed_awg_controller(self.node, target))
+        self.assertEqual(target.read_bytes(), self.payload)
+        parent.chmod(0o777)
+        with self.assertRaisesRegex(ValueError, 'unsafe controller destination directory'):
+            ensure_signed_awg_controller(self.node, target)
+        self.assertEqual(target.read_bytes(), self.payload)
+
     def test_invalid_script_and_symlink_refused(self):
         self.ensure()
         self.make_bundle(b'#!/bin/bash\nif then\n')

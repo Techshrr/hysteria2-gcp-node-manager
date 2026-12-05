@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Dedicated GitHub-hosted VM only. No external clients or forwarded traffic.
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && "$EUID" == 0 ]] ||
     { echo "Requires a disposable hosted root runner" >&2; exit 2; }
@@ -38,14 +38,24 @@ failure_line=unknown
 # Only the source line and numeric exit status, never BASH_COMMAND or xtrace.
 trap 'failure_line=$LINENO' ERR
 diagnose_failure() {
-    local rc="$1" category label value
+    local rc="$1" category label value pattern
     printf 'FAIL isolated AWG phase=%s exit=%s script_line=%s\n' "$phase" "$rc" "$failure_line" >&2
     # The raw log may contain client keys, configuration and command output.
     # Emit only hardcoded categories when their fixed indicators are present.
     if [[ -f "$work/private.log" ]]; then
-        for category in verifier controller snapshot archive key config dependency service rollback shell; do
+        for category in verifier node-directory trust-directory trust-file destination-directory existing-controller signature key-pin bundle commit-mismatch invalid-script controller snapshot archive key config dependency service rollback shell; do
             case "$category" in
                 verifier) pattern='AWG offline verification refused|invalid AWG trust|invalid controller trust|unsafe AWG|unsafe controller|ModuleNotFoundError' ;;
+                node-directory) pattern='unsafe controller node directory' ;;
+                trust-directory) pattern='unsafe controller trust directory' ;;
+                trust-file) pattern='unsafe AWG trust file|invalid AWG trust size|invalid controller trust selection' ;;
+                destination-directory) pattern='unsafe controller destination directory' ;;
+                existing-controller) pattern='unsafe existing controller' ;;
+                signature) pattern='release signature verification failed|invalid Ed25519 signature size' ;;
+                key-pin) pattern='untrusted release signing key|invalid Ed25519 public key format' ;;
+                bundle) pattern='archive.*mismatch|unexpected controller product file set|invalid manifest|invalid signed controller|invalid AWG input' ;;
+                commit-mismatch) pattern='controller build commit mismatch|expected immutable AWG build commit' ;;
+                invalid-script) pattern='returned non-zero exit status|Command .* timed out' ;;
                 controller) pattern='Signed AWG controller installed|Signed AWG controller unchanged' ;;
                 snapshot) pattern='无法为 AWG 安装创建回滚快照|无法为 AWG 更新创建回滚快照' ;;
                 archive) pattern='独立 AWG 签名验证失败|已验证 AWG 文件暂存失败|解压失败|安装包内含|新二进制无法执行|写入二进制失败' ;;
@@ -148,6 +158,32 @@ check_fence() {
 }
 check_fence
 
+# Hosted images can have a group-writable or runner-owned /usr/local/bin.
+# The production verifier correctly rejects such a destination. Establish
+# the same secure directory condition expected on a dedicated product host,
+# ONLY after the existing-state guards and external isolation above.
+# Do not follow symlinks, change parent directories, or relax the verifier.
+phase=controller-destination-preflight
+for directory in /usr /usr/local /usr/local/bin; do
+    [[ -d "$directory" && ! -L "$directory" ]] ||
+        { echo 'controller destination has a non-directory or symlink ancestor' >&2; exit 1; }
+done
+for directory in /usr /usr/local; do
+    read -r owner mode < <(stat -c '%u %a' "$directory")
+    [[ "$owner" == 0 ]] && (( (8#$mode & 8#022) == 0 )) ||
+        { echo 'controller destination ancestor is not root-controlled' >&2; exit 1; }
+done
+read -r owner group mode < <(stat -c '%u %g %a' /usr/local/bin)
+printf 'hosted controller destination before: uid=%s gid=%s mode=%s\n' "$owner" "$group" "$mode"
+if [[ "$owner" != 0 ]] || (( (8#$mode & 8#022) != 0 )); then
+    chown root:root -- /usr/local/bin
+    chmod 0755 -- /usr/local/bin
+    echo 'Hosted-only controller destination secured'
+fi
+read -r owner mode < <(stat -c '%u %a' /usr/local/bin)
+[[ "$owner" == 0 ]] && (( (8#$mode & 8#022) == 0 ))
+printf 'hosted controller destination ready: uid=%s mode=%s\n' "$owner" "$mode"
+
 phase=sign-and-provision
 mkdir -m 700 "$work/builds" "$work/stages"
 version="$(python3 -c 'from gcp_node.release import PRODUCT_VERSION; print(PRODUCT_VERSION)')"
@@ -169,13 +205,24 @@ cp "$dist/"*.tar.gz "$dist/awg-manifest.json" "$node/awg-release/"
 cp "$work/awg.sig" "$node/awg-release/awg-manifest.sig"
 cp "$artifact/manifest.json" "$artifact/bundle.zip" "$node/awg-controller-release/"
 cp "$work/product.sig" "$node/awg-controller-release/manifest.sig"
-ensure_controller() {
+verify_controller_at() {
     /usr/bin/python3 -I -B -c '
 import sys
 sys.path.insert(0, "/etc/hysteria")
 from gcp_node.signature import main
 raise SystemExit(main(sys.argv[1:]))
-' awg-controller --node "$node" --target "$ctl" >>"$work/private.log" 2>&1
+' awg-controller --node "$node" --target "$1" >>"$work/private.log" 2>&1
+}
+# Verify the exact same root-owned node inputs with a separate private
+# destination before attempting installation at the system executable path.
+phase=controller-private-verification
+mkdir -m 700 "$work/controller-check"
+verify_controller_at "$work/controller-check/hy2-awgctl"
+cmp "$stage/awgctl.sh" "$work/controller-check/hy2-awgctl"
+test "$(stat -c %a "$work/controller-check/hy2-awgctl")" = 755
+echo 'PASS signed product controller in private root-owned destination'
+ensure_controller() {
+    verify_controller_at "$ctl" || return 1
     cmp "$stage/awgctl.sh" "$ctl"
 }
 # No raw output from the controller (its client config can contain private keys).
