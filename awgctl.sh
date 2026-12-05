@@ -250,8 +250,6 @@ awg_transaction_restore() {
         dir_mode="${AWG_TRANSACTION_DIR_MODE:-700}"
         [[ "$dir_mode" =~ ^[0-7]{3,4}$ ]] || dir_mode="700"
         chmod "$dir_mode" -- "$AWG_DIR" || return 1
-    else
-        [[ ! -L "$AWG_DIR" ]] && rmdir -- "$AWG_DIR" 2>/dev/null || true
     fi
     index=4
     for path in "${binaries[@]}"; do
@@ -262,6 +260,14 @@ awg_transaction_restore() {
         fi
         index=$((index + 1))
     done
+    # VERSION lives in AWG_DIR too. Only remove the directory after every
+    # tracked file has been restored/removed. Never delete unknown contents.
+    if [[ -f "$AWG_TRANSACTION_DIR/original-dir.absent" ]]; then
+        [[ ! -L "$AWG_DIR" ]] || return 1
+        if [[ -e "$AWG_DIR" ]]; then
+            rmdir -- "$AWG_DIR" || return 1
+        fi
+    fi
     unit_dir="$(dirname -- "$AWG_SERVICE")"
     # 单元文件可能刚被删除或还原：一律重载，否则 systemd 留着过期单元
     if [[ -d "$unit_dir" ]]; then

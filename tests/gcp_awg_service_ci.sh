@@ -34,6 +34,62 @@ phase=preflight
 fence="hy2_awg_ci_$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
 fenced=0
 forward="$(sysctl -n net.ipv4.ip_forward)"
+failure_line=unknown
+# Only the source line and numeric exit status, never BASH_COMMAND or xtrace.
+trap 'failure_line=$LINENO' ERR
+diagnose_failure() {
+    local rc="$1" category label value
+    printf 'FAIL isolated AWG phase=%s exit=%s script_line=%s\n' "$phase" "$rc" "$failure_line" >&2
+    # The raw log may contain client keys, configuration and command output.
+    # Emit only hardcoded categories when their fixed indicators are present.
+    if [[ -f "$work/private.log" ]]; then
+        for category in verifier controller snapshot archive key config dependency service rollback shell; do
+            case "$category" in
+                verifier) pattern='AWG offline verification refused|invalid AWG trust|invalid controller trust|unsafe AWG|unsafe controller|ModuleNotFoundError' ;;
+                controller) pattern='Signed AWG controller installed|Signed AWG controller unchanged' ;;
+                snapshot) pattern='无法为 AWG 安装创建回滚快照|无法为 AWG 更新创建回滚快照' ;;
+                archive) pattern='独立 AWG 签名验证失败|已验证 AWG 文件暂存失败|解压失败|安装包内含|新二进制无法执行|写入二进制失败' ;;
+                key) pattern='生成服务端密钥对失败|Key is not the correct length or format|生成客户端密钥失败' ;;
+                config) pattern='渲染 AmneziaWG 服务端配置失败|服务端配置自检失败|写入 meta 失败|Configuration parsing error|Invalid argument' ;;
+                dependency) pattern='command not found|缺少 jq|缺少 ip 命令|缺少 iptables|缺少 flock|Operation not permitted|No such file or directory' ;;
+                service) pattern='服务未处于 active|服务显示 active|Failed to start|Job for amneziawg-server|更新后服务重启失败' ;;
+                rollback) pattern='事务失败且原状态恢复不完整' ;;
+                shell) pattern='unbound variable|syntax error|bad substitution|Permission denied' ;;
+            esac
+            if grep -Eq "$pattern" "$work/private.log"; then
+                printf 'diagnostic indicator: %s\n' "$category" >&2
+            fi
+        done
+    fi
+    # Read the actual unit state before the cleanup stops it. Only fixed
+    # allowlisted state strings are printed, never journal messages.
+    for label in LoadState ActiveState SubState Result AssertResult; do
+        value="$(systemctl show -p "$label" --value "$unit" 2>/dev/null || true)"
+        case "$value" in
+            loaded|not-found|masked|error|bad-setting|active|inactive|failed|activating|deactivating|dead|running|exited|start|stop|success|exit-code|timeout|signal|start-limit-hit|resources|protocol|yes|no)
+                printf 'unit %s=%s\n' "$label" "$value" >&2 ;;
+            *) printf 'unit %s=other-or-unavailable\n' "$label" >&2 ;;
+        esac
+    done
+    for label in controller metadata version config; do
+        case "$label" in
+            controller) value="$ctl" ;;
+            metadata) value="$state/awg_meta.json" ;;
+            version) value="$state/binaries.VERSION" ;;
+            config) value="$state/awg0.conf" ;;
+        esac
+        if [[ -f "$value" && ! -L "$value" ]]; then
+            printf 'fixture %s=present\n' "$label" >&2
+        else
+            printf 'fixture %s=absent-or-invalid\n' "$label" >&2
+        fi
+    done
+    if ip link show dev awg0 >/dev/null 2>&1; then
+        echo 'fixture interface=present' >&2
+    else
+        echo 'fixture interface=absent' >&2
+    fi
+}
 cleanup() {
     local rc=$?
     trap - EXIT
@@ -41,8 +97,8 @@ cleanup() {
     if [[ "$fenced" == 1 ]]; then
         # Never open the fence on failure while an optional service may remain.
         if [[ "$rc" != 0 ]]; then
+            diagnose_failure "$rc"
             systemctl stop "$unit" >>"$work/private.log" 2>&1
-            echo "FAIL isolated AWG service phase: $phase" >&2
         else
             nft delete table inet "$fence" || rc=1
         fi
@@ -127,12 +183,12 @@ run_ctl() {
     timeout --kill-after=5 150 "$ctl" "$@" >>"$work/private.log" 2>&1
 }
 healthy() {
-    systemctl is-active --quiet "$unit"
-    [[ "$(systemctl is-enabled "$unit")" == enabled ]]
-    ip link show dev awg0 >/dev/null
-    [[ "$(ip -4 -o addr show dev awg0 | awk '{print $4}')" == 10.66.66.1/24 ]]
-    [[ "$(awg show awg0 listen-port)" == "$port" ]]
-    pgrep -x amneziawg-go >/dev/null
+    systemctl is-active --quiet "$unit" || { echo 'health failed: unit inactive' >&2; return 1; }
+    [[ "$(systemctl is-enabled "$unit")" == enabled ]] || { echo 'health failed: unit not enabled' >&2; return 1; }
+    ip link show dev awg0 >/dev/null 2>&1 || { echo 'health failed: missing interface' >&2; return 1; }
+    [[ "$(ip -4 -o addr show dev awg0 | awk '{print $4}')" == 10.66.66.1/24 ]] || { echo 'health failed: interface address' >&2; return 1; }
+    [[ "$(awg show awg0 listen-port)" == "$port" ]] || { echo 'health failed: listen port' >&2; return 1; }
+    pgrep -x amneziawg-go >/dev/null || { echo 'health failed: userspace process' >&2; return 1; }
     check_fence
 }
 snapshot() {
@@ -142,10 +198,15 @@ snapshot() {
         /usr/local/bin/amneziawg-go /usr/local/bin/awg /usr/local/bin/awg-quick > "$1"
 }
 for line in 2 3; do
-    phase="awg$line controller and fresh install"
+    phase="awg$line signed controller verification"
     ensure_controller
+    echo "PASS AWG $line signed controller delivery"
+    phase="awg$line actual installer"
     run_ctl install --line "$line" --port "$port"
+    echo "PASS AWG $line installer exit status"
+    phase="awg$line native service health"
     healthy
+    phase="awg$line persisted version readback"
     [[ "$(jq -r '.line' "$state/awg_meta.json")" == "$line" ]]
     grep -Fxq "protocol_line=awg$line" "$state/binaries.VERSION"
 

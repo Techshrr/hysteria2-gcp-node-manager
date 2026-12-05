@@ -143,6 +143,51 @@ awg_transaction_restore
 ''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_fresh_rollback_removes_version_before_new_directory(self):
+        result = self.run_shell(r'''
+rmdir "$AWG_DIR"
+systemctl() {
+    case "$*" in
+        'is-active amneziawg-server') echo inactive; return 3 ;;
+        'is-enabled amneziawg-server') echo not-found; return 1 ;;
+        *) return 0 ;;
+    esac
+}
+awg_transaction_snapshot
+mkdir -p "$AWG_DIR"
+for path in "$AWG_META_FILE" "$AWG_CONFIG" "$AWG_PEERS_FILE" "$AWG_SERVICE" \
+            "$AWG_VERSION_FILE" "$AWG_GO_BIN" "$AWG_BIN" "$AWG_QUICK_BIN"; do
+    printf fixture > "$path"
+done
+awg_transaction_restore
+[[ ! -e "$AWG_DIR" && -z "$AWG_TRANSACTION_DIR" ]]
+for path in "$AWG_SERVICE" "$AWG_GO_BIN" "$AWG_BIN" "$AWG_QUICK_BIN"; do
+    [[ ! -e "$path" ]]
+done
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_fresh_rollback_retains_unknown_files_and_reports_incomplete(self):
+        result = self.run_shell(r'''
+rmdir "$AWG_DIR"
+systemctl() {
+    case "$*" in
+        'is-active amneziawg-server') echo inactive; return 3 ;;
+        'is-enabled amneziawg-server') echo not-found; return 1 ;;
+        *) return 0 ;;
+    esac
+}
+awg_transaction_snapshot
+mkdir -p "$AWG_DIR"
+printf fixture > "$AWG_VERSION_FILE"
+printf keep > "$AWG_DIR/untracked"
+if awg_transaction_restore; then exit 1; fi
+[[ ! -e "$AWG_VERSION_FILE" && "$(cat "$AWG_DIR/untracked")" == keep ]]
+[[ -d "$AWG_TRANSACTION_DIR" ]]
+awg_transaction_finish
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_snapshot_copy_failure_cleans_private_snapshot_directory(self):
         result = self.run_shell(r'''
 AWG_META_FILE="$AWG_DIR/awg_meta.json"
