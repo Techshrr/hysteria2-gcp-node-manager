@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Dedicated GitHub-hosted VM only. No external clients or forwarded traffic.
+# Separate local-only namespace fixture validates native tunnel traffic.
 set -Eeuo pipefail
 umask 077
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && "$EUID" == 0 ]] ||
@@ -238,6 +239,160 @@ healthy() {
     pgrep -x amneziawg-go >/dev/null || { echo 'health failed: userspace process' >&2; return 1; }
     check_fence
 }
+# Verify the controller-rendered server and client configurations using the
+# native binaries just installed on this disposable VM. This is a separate
+# local link, not a public listener or a forwarding/Internet test. The real
+# systemd service stays behind its original fence for the entire exercise.
+exercise_local_transfer() (
+    set -Eeuo pipefail
+    local suffix ns_s ns_c if_s if_c link_s link_c lab
+    local made_s=0 made_c=0 p pid server_pid
+    suffix="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+    ns_s="hy2awgs-$suffix"; ns_c="hy2awgc-$suffix"
+    if_s="as$suffix"; if_c="ac$suffix"
+    link_s="vs$suffix"; link_c="vc$suffix"
+    lab="$(mktemp -d "$work/transfer.XXXXXXXX")"
+    transfer_cleanup() {
+        local rc=$?
+        trap - EXIT
+        set +e
+        # Only namespaces created by this invocation may be removed.
+        for n in "$ns_s" "$ns_c"; do
+            if [[ "$n" == "$ns_s" && "$made_s" != 1 ]] ||
+               [[ "$n" == "$ns_c" && "$made_c" != 1 ]]; then continue; fi
+            for p in $(ip netns pids "$n"); do kill -TERM "$p" 2>/dev/null; done
+        done
+        sleep 0.2
+        for n in "$ns_s" "$ns_c"; do
+            if [[ "$n" == "$ns_s" && "$made_s" != 1 ]] ||
+               [[ "$n" == "$ns_c" && "$made_c" != 1 ]]; then continue; fi
+            for p in $(ip netns pids "$n"); do kill -KILL "$p" 2>/dev/null; done
+            ip netns delete "$n" || rc=1
+        done
+        wait 2>/dev/null || true
+        rm -rf -- "$lab"
+        exit "$rc"
+    }
+    trap transfer_cleanup EXIT
+    # No default gateway, physical interface, host-side veth or host route.
+    # Fresh namespaces contain only loopback and the isolated veth pair.
+    ip netns add "$ns_s"
+    made_s=1
+    ip netns add "$ns_c"
+    made_c=1
+    ip -n "$ns_s" link add "$link_s" type veth peer name "$link_c" netns "$ns_c"
+    for n in "$ns_s" "$ns_c"; do
+        ip -n "$n" link set lo up
+        ip netns exec "$n" sysctl -qw net.ipv4.ip_forward=0
+        [[ -z "$(ip -n "$n" -4 route show default)" ]]
+        [[ -z "$(ip -n "$n" -6 route show default)" ]]
+    done
+    ip -n "$ns_s" address add 192.0.2.1/30 dev "$link_s"
+    ip -n "$ns_c" address add 192.0.2.2/30 dev "$link_c"
+    ip -n "$ns_s" link set "$link_s" up
+    ip -n "$ns_c" link set "$link_c" up
+    # Strip only wg-quick address/DNS/route/hook directives. No private
+    # material is copied to Actions output or passed as a command argument.
+    # The exact server configuration and newly rendered client are used;
+    # only the fixture's endpoint differs from the persisted one.
+    [[ "$(jq -er '.peers[0].address' "$state/awg_peers.json")" == 10.66.66.2 ]]
+    timeout 30 "$ctl" client-conf ci_fixture --endpoint "192.0.2.1:$port" \
+        > "$lab/client.conf" 2>>"$work/private.log"
+    /usr/local/bin/awg-quick strip "$state/awg0.conf" > "$lab/server.uapi" 2>>"$work/private.log"
+    /usr/local/bin/awg-quick strip "$lab/client.conf" > "$lab/client.uapi" 2>>"$work/private.log"
+    [[ -s "$lab/server.uapi" && -s "$lab/client.uapi" ]]
+    # Foreground native processes have bounded readiness, and are terminated
+    # by namespace-scoped cleanup. Unique interface names also isolate UAPI.
+    ip netns exec "$ns_s" /usr/local/bin/amneziawg-go --foreground "$if_s" >>"$work/private.log" 2>&1 &
+    ip netns exec "$ns_c" /usr/local/bin/amneziawg-go --foreground "$if_c" >>"$work/private.log" 2>&1 &
+    for ((i=0; i<100; i++)); do
+        if ip -n "$ns_s" link show dev "$if_s" >/dev/null 2>&1 &&
+           ip -n "$ns_c" link show dev "$if_c" >/dev/null 2>&1 &&
+           ip netns exec "$ns_s" /usr/local/bin/awg show "$if_s" listen-port >/dev/null 2>&1 &&
+           ip netns exec "$ns_c" /usr/local/bin/awg show "$if_c" listen-port >/dev/null 2>&1; then break; fi
+        sleep 0.1
+    done
+    [[ "$i" -lt 100 ]] || { echo 'local transfer: userspace interface readiness failed' >&2; exit 1; }
+    timeout 15 ip netns exec "$ns_s" /usr/local/bin/awg setconf "$if_s" "$lab/server.uapi" >>"$work/private.log" 2>&1
+    timeout 15 ip netns exec "$ns_c" /usr/local/bin/awg setconf "$if_c" "$lab/client.uapi" >>"$work/private.log" 2>&1
+    ip -n "$ns_s" addr add 10.66.66.1/32 dev "$if_s"
+    ip -n "$ns_c" addr add 10.66.66.2/32 dev "$if_c"
+    ip -n "$ns_s" link set "$if_s" mtu 1280 up
+    ip -n "$ns_c" link set "$if_c" mtu 1280 up
+    ip -n "$ns_s" route add 10.66.66.2/32 dev "$if_s"
+    ip -n "$ns_c" route add 10.66.66.1/32 dev "$if_c"
+    for n in "$ns_s" "$ns_c"; do
+        [[ -z "$(ip -n "$n" -4 route show default)" ]]
+        [[ -z "$(ip -n "$n" -6 route show default)" ]]
+        [[ "$(ip -n "$n" -o link show | wc -l)" == 3 ]]
+    done
+    [[ "$(ip -n "$ns_s" -4 route get 10.66.66.2)" == *"dev $if_s "* ]]
+    [[ "$(ip -n "$ns_c" -4 route get 10.66.66.1)" == *"dev $if_c "* ]]
+    cat >"$lab/exchange.py" <<'PY'
+import hashlib
+from pathlib import Path
+import secrets
+import socket
+import sys
+
+def exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        block = sock.recv(size - len(data))
+        if not block:
+            raise RuntimeError('short transfer')
+        data.extend(block)
+    return bytes(data)
+
+if sys.argv[1] == 'server':
+    with socket.socket() as listener:
+        listener.settimeout(25)
+        listener.bind(('10.66.66.1', 29701))
+        listener.listen(1)
+        Path(sys.argv[2]).touch()
+        connection, address = listener.accept()
+        with connection:
+            connection.settimeout(15)
+            if address[0] != '10.66.66.2':
+                raise RuntimeError('wrong tunnel source')
+            request = exact(connection, 32768)
+            response = secrets.token_bytes(32768)
+            connection.sendall(hashlib.sha256(request).digest() + response)
+            if exact(connection, 32) != hashlib.sha256(response).digest():
+                raise RuntimeError('reverse payload mismatch')
+else:
+    with socket.create_connection(('10.66.66.1', 29701), timeout=20,
+                                  source_address=('10.66.66.2', 0)) as connection:
+        connection.settimeout(15)
+        request = secrets.token_bytes(32768)
+        connection.sendall(request)
+        if exact(connection, 32) != hashlib.sha256(request).digest():
+            raise RuntimeError('forward payload mismatch')
+        response = exact(connection, 32768)
+        connection.sendall(hashlib.sha256(response).digest())
+PY
+    timeout 45 ip netns exec "$ns_s" /usr/bin/python3 "$lab/exchange.py" server "$lab/ready" >>"$work/private.log" 2>&1 &
+    server_pid=$!
+    for ((i=0; i<100; i++)); do
+        [[ -f "$lab/ready" ]] && break
+        kill -0 "$server_pid" 2>/dev/null || exit 1
+        sleep 0.1
+    done
+    [[ -f "$lab/ready" ]]
+    timeout 45 ip netns exec "$ns_c" /usr/bin/python3 "$lab/exchange.py" client >>"$work/private.log" 2>&1
+    wait "$server_pid"
+    for side in s c; do
+        if [[ "$side" == s ]]; then n="$ns_s"; dev="$if_s"; else n="$ns_c"; dev="$if_c"; fi
+        # Never emit peer keys; require real recent handshakes and byte counters
+        # on both native endpoints, in addition to the random TCP exchange.
+        ip netns exec "$n" /usr/local/bin/awg show "$dev" latest-handshakes |
+            awk 'NF==2 && $2>0 {good++} END {exit !(NR==1 && good==1)}'
+        ip netns exec "$n" /usr/local/bin/awg show "$dev" transfer |
+            awk 'NF==3 && $2>=32768 && $3>=32768 {good++} END {exit !(NR==1 && good==1)}'
+    done
+    echo "PASS AWG $line isolated native handshake and verified bidirectional 32 KiB TCP payloads"
+)
+
 snapshot() {
     # Compare bytes privately; never emit key material or hashes to Actions logs.
     sha256sum "$state/awg_meta.json" "$state/awg_peers.json" "$state/awg0.conf" \
@@ -285,6 +440,9 @@ for line in 2 3; do
     systemctl start "$unit" >>"$work/private.log" 2>&1
     healthy
     [[ "$(awg show awg0 peers)" == "$pub" ]]
+    phase="awg$line isolated native bidirectional transfer"
+    exercise_local_transfer
+    check_fence
     phase="awg$line peer removal and uninstall"
     run_ctl peer-del ci_fixture
     jq -e '.peers | length == 0' "$state/awg_peers.json" >/dev/null
