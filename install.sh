@@ -5430,6 +5430,19 @@ install_warp_local_proxy() {
         fi
     done
 
+    warp_require_clean_recovery() {
+        local dir="$1" config="$2" path
+        # A killed installer may have left recovery data. Never guess that it
+        # is stale, delete it, or begin another transaction over an uncertain state.
+        for path in "$dir"/.wgcf-stage.* "$dir"/.warp-runtime.* "$config".rollback.* "$config".migrate.*; do
+            if [[ -e "$path" || -L "$path" ]]; then
+                echo "WARP recovery data exists; preserve it and reconcile the previous transaction before retrying." >&2
+                return 1
+            fi
+        done
+        return 0
+    }
+
     warp_prepare_credentials() {
         (
             umask 077
@@ -5591,6 +5604,7 @@ install_warp_local_proxy() {
             return 1
         fi
     done
+    warp_require_clean_recovery "$WGCF_DIR" "$HY2_CONFIG" || return 1
     WARP_SOCKS_PORT=19898
     WARP_SOCKS_ADDR="127.0.0.1:${WARP_SOCKS_PORT}"
 

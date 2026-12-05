@@ -18693,6 +18693,19 @@ warp_executable_input() {
     [[ ! -u "$path" && ! -g "$path" ]]
 }
 
+warp_require_clean_recovery() {
+    local dir="$1" config="$2" path
+    # A killed installer may have left recovery data. Never guess that it
+    # is stale, delete it, or begin another transaction over an uncertain state.
+    for path in "$dir"/.wgcf-stage.* "$dir"/.warp-runtime.* "$config".rollback.* "$config".migrate.*; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            echo "WARP recovery data exists; preserve it and reconcile the previous transaction before retrying." >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
 warp_prepare_credentials() {
     (
         umask 077
@@ -18861,6 +18874,7 @@ fi
 for credential in "$WGCF_ACCT" "$WGCF_CONF" "$WG_DIR/wgcf-profile.conf" /root/wgcf-profile.conf "$WP_CFG"; do
     warp_private_input "$credential" || { echo "WARP 凭据路径不安全，拒绝安装。" >&2; exit 1; }
 done
+warp_require_clean_recovery "$WG_DIR" "$HY2_CONF" || exit 1
 
 ARCH=$(uname -m)
 case "$ARCH" in

@@ -129,6 +129,61 @@ class WarpRuntimeTransactionTests(unittest.TestCase):
                         self.assertLess(trace.index('stop hy2-warp-watchdog.timer'),
                                         trace.index('stop hy2-warp-watchdog.service'))
 
+    def test_unresolved_recovery_stops_reinstallation_without_mutation(self):
+        for source in ('install.sh', 'portal.py'):
+            text = (ROOT / source).read_text(encoding='utf-8')
+            match = re.search(r'(?m)^(?P<indent>[ \t]*)warp_require_clean_recovery\(\) \{\n'
+                              r'.*?^(?P=indent)\}', text, re.S)
+            self.assertIsNotNone(match, source)
+            for mode in ('clean', 'credential-stage', 'runtime-stage', 'migration-backup',
+                         'migration-stage', 'dangling'):
+                with self.subTest(source=source, mode=mode), tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    wg, hy = root / 'wg', root / 'hy'
+                    wg.mkdir(mode=0o700)
+                    hy.mkdir(mode=0o700)
+                    config = hy / 'config.yaml'
+                    config.write_text('original')
+                    paths = {
+                        'credential-stage': wg / '.wgcf-stage.old',
+                        'runtime-stage': wg / '.warp-runtime.old',
+                        'migration-backup': hy / 'config.yaml.rollback.old',
+                        'migration-stage': hy / 'config.yaml.migrate.old',
+                        'dangling': wg / '.warp-runtime.dangling',
+                    }
+                    pending = paths.get(mode)
+                    if pending is not None:
+                        if mode == 'dangling':
+                            pending.symlink_to(root / 'absent')
+                        else:
+                            pending.write_text('recovery fixture')
+                    script = match.group(0) + '\n' + r'''
+set -euo pipefail
+warp_require_clean_recovery "$1" "$2"
+printf 'MUTATION_ALLOWED\n'
+'''
+                    run = subprocess.run([BASH, '-c', script, 'fixture', str(wg), str(config)],
+                                         capture_output=True, text=True, timeout=10)
+                    if mode == 'clean':
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        self.assertIn('MUTATION_ALLOWED', run.stdout)
+                    else:
+                        self.assertNotEqual(run.returncode, 0)
+                        self.assertNotIn('MUTATION_ALLOWED', run.stdout)
+                        self.assertIn('recovery data exists', run.stderr)
+                        if mode == 'dangling':
+                            self.assertTrue(pending.is_symlink())
+                        else:
+                            self.assertEqual(pending.read_text(), 'recovery fixture')
+                    self.assertEqual(config.read_text(), 'original')
+            if source == 'install.sh':
+                section = text[text.index('install_warp_local_proxy() {'):]
+                call = 'warp_require_clean_recovery "$WGCF_DIR" "$HY2_CONFIG"'
+            else:
+                section = text[text.index("install_warp_sh = r'''"):]
+                call = 'warp_require_clean_recovery "$WG_DIR" "$HY2_CONF"'
+            self.assertLess(section.index(call), section.index('! -x "$WGCF_BIN"'))
+
     def test_both_installers_use_transaction(self):
         for source in ('install.sh', 'portal.py'):
             text = (ROOT / source).read_text(encoding='utf-8')
