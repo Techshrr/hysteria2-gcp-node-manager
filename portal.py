@@ -18572,7 +18572,13 @@ if __name__ == '__main__':
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             if not _warp_install_lock.acquire(blocking=False):
                 return self.reply_json(409, {'ok': False, 'error': 'WARP 正在安装中，请等待当前任务完成'})
+            warp_core_fd = None
             try:
+                # Share the installer lock before any service or configuration writes.
+                try:
+                    warp_core_fd = acquire_core_operation_lock()
+                except RuntimeError:
+                    return self.reply_json(409, {'ok': False, 'error': '节点核心操作正在运行，请稍后重试'})
                 # 安装脚本 subprocess 超时 180 秒，必须同步抬连接死线。
                 if not self._extend_deadline(240, heavy=True):
                     return self.reply_json(409, {'ok': False, 'error':
@@ -19049,7 +19055,11 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             except Exception as e:
                 return self.reply_json(500, {'ok': False, 'error': f'执行异常: {str(e)}'})
             finally:
-                _warp_install_lock.release()
+                try:
+                    if warp_core_fd is not None:
+                        os.close(warp_core_fd)
+                finally:
+                    _warp_install_lock.release()
 
         def do_HEAD(self):
             """HEAD 与 GET 走同一套路由，只是不发正文（2026-11-04 修）。

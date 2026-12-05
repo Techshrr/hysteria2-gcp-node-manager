@@ -7644,7 +7644,15 @@ close_installer_ports() {
 
 # 流量超额停用期间不能走这些菜单（2026-11-04 修）：它们会 restart hysteria-server /
 # gost，与 9 / 11 号菜单一样绕过控制台的流量限额。
-flow_warp() { check_root; refuse_if_suspended || return 1; install_warp_local_proxy; }
+flow_warp() {
+    check_root
+    refuse_if_suspended || return 1
+    (
+        # The lock is scoped to this subshell, including error/exit paths.
+        acquire_installer_core_lock || exit 1
+        install_warp_local_proxy
+    )
+}
 flow_gost() { check_root; refuse_if_suspended || return 1; install_gost; }
 flow_uninstall() { check_root; uninstall_all; }
 

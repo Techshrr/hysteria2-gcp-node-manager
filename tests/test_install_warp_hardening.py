@@ -2,11 +2,14 @@
 
 import ast
 import copy
+import os
+import tempfile
 import sys
 import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PORTAL = ROOT / 'portal.py'
@@ -70,11 +73,26 @@ class InstallWarpHardeningTests(unittest.TestCase):
                 return 200, dict(ok=True, **payload)
 
         # 模拟 save_data 磁盘满失败：内存里的 warp_enabled 与 warp_rules 必须回滚
-        status, payload = fn(FakeHandler(), '/tok/')
-        self.assertEqual(status, 500)
-        self.assertFalse(payload['ok'])
-        self.assertFalse(state.get('warp_enabled'), 'save_data 失败后 warp_enabled 未回滚')
-        self.assertNotIn('warp_rules', state, 'save_data 失败后新增的 warp_rules 未回滚')
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+                os.environ, {'HY2_CORE_OPERATION_LOCK': str(Path(td) / 'core.lock')}):
+            if portal.fcntl is not None:
+                held = portal.acquire_core_operation_lock()
+                try:
+                    status, payload = fn(FakeHandler(), '/tok/')
+                    self.assertEqual(status, 409)
+                    self.assertFalse(payload['ok'])
+                    self.assertFalse(lock.locked())
+                finally:
+                    os.close(held)
+            status, payload = fn(FakeHandler(), '/tok/')
+            self.assertEqual(status, 500)
+            self.assertFalse(payload['ok'])
+            self.assertFalse(state.get('warp_enabled'), 'save_data 失败后 warp_enabled 未回滚')
+            self.assertNotIn('warp_rules', state, 'save_data 失败后新增的 warp_rules 未回滚')
+            # Both the thread guard and the actual file lock must be released.
+            self.assertFalse(lock.locked())
+            fd = portal.acquire_core_operation_lock()
+            os.close(fd)
 
         # 模拟并发调用：锁被占用时必须直接返 409
         with lock:

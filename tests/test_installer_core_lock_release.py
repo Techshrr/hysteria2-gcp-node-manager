@@ -155,5 +155,35 @@ class InstallerCoreLockReleaseTests(unittest.TestCase):
             self.assertIn('ALL_RELEASED', res.stdout)
 
 
+    @unittest.skipUnless(FLOCK, 'requires real flock')
+    def test_warp_menu_serializes_core_mutation_and_releases_lock(self):
+        src = INSTALL.read_text(encoding='utf-8')
+        with tempfile.TemporaryDirectory() as td:
+            script = '\n'.join([
+                'set -euo pipefail',
+                'HY2_DIR="$1"; MODE=success',
+                'check_root() { :; }; refuse_if_suspended() { :; }; log_err() { :; }',
+                _extract_fn(src, 'acquire_installer_core_lock'),
+                _extract_fn(src, 'release_installer_core_lock'),
+                _extract_fn(src, 'flow_warp'),
+                'install_warp_local_proxy() {',
+                '  if flock -n "$HY2_DIR/.core-operation.lock" true; then exit 99; fi',
+                '  printf "ENTERED:%s\\n" "$MODE"',
+                '  [[ "$MODE" == success ]] || exit 17',
+                '}',
+                'exec 8>>"$HY2_DIR/.core-operation.lock"; flock -n 8',
+                'if flow_warp; then exit 91; fi',
+                'flock -u 8; exec 8>&-',
+                'flow_warp',
+                'flock -n "$HY2_DIR/.core-operation.lock" true',
+                'MODE=failure; if flow_warp; then exit 92; fi',
+                'flock -n "$HY2_DIR/.core-operation.lock" true',
+            ])
+            run = subprocess.run([BASH, '-c', script, 'fixture', td],
+                                 capture_output=True, text=True, timeout=20)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(run.stdout.splitlines(), ['ENTERED:success', 'ENTERED:failure'])
+
+
 if __name__ == '__main__':
     unittest.main()
