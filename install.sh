@@ -5472,7 +5472,7 @@ install_warp_local_proxy() {
             trap 'rc=$?; trap - EXIT; if [[ "$committed" == 0 ]]; then
                 if [[ "$new_profile" == 1 && "$profile" -ef "$stage/wgcf-profile.conf" ]]; then rm -f -- "$profile" || rollback_failed=1; fi
                 if [[ "$rollback_failed" == 0 && "$new_account" == 1 && "$account" -ef "$stage/account.toml" ]]; then rm -f -- "$account" || rollback_failed=1; fi
-            fi; if [[ "$rollback_failed" == 1 ]]; then
+            fi; if [[ "$committed" == 0 && ( "$new_account" == 1 || "$new_profile" == 1 ) ]]; then sync -f "$dir" || rollback_failed=1; fi; if [[ "$rollback_failed" == 1 ]]; then
                 echo "WARP credential rollback incomplete; private stage retained: $stage" >&2; exit 1
             fi; rm -rf -- "$stage" || exit 1; exit "$rc"' EXIT
             trap 'exit 130' INT
@@ -5487,6 +5487,8 @@ install_warp_local_proxy() {
             HOME="$stage" "$binary" --config "$stage/account.toml" generate >/dev/null 2>&1 || return 1
             warp_private_input "$stage/account.toml" && [[ -s "$stage/account.toml" ]] && chmod 600 "$stage/account.toml" || return 1
             warp_private_input "$stage/wgcf-profile.conf" && [[ -s "$stage/wgcf-profile.conf" ]] && chmod 600 "$stage/wgcf-profile.conf" || return 1
+            # Persist staged account/profile before exposing either name.
+            sync -f "$stage" || return 1
             if [[ -e "$account" ]]; then
                 # Generation must not change the identity of an existing account.
                 warp_private_input "$account" && cmp -s -- "$account" "$stage/account.toml" || return 1
@@ -5498,6 +5500,7 @@ install_warp_local_proxy() {
             fi
             new_profile=1
             ln -T -- "$stage/wgcf-profile.conf" "$profile" || return 1
+            sync -f "$dir" || return 1
             committed=1
         )
     }

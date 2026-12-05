@@ -54,12 +54,12 @@ class WarpMenuRestartTest(unittest.TestCase):
         self.assertIn('addr: 127.0.0.1:19898', after)
         self.assertNotIn('127.0.0.1:40000', after)
         calls = [line for line in out.splitlines() if line.startswith('SYSTEMCTL')]
-        self.assertEqual(calls, ['SYSTEMCTL reset-failed hysteria-server', 'SYSTEMCTL restart hysteria-server', 'SYSTEMCTL is-active --quiet hysteria-server'])
+        self.assertEqual(calls, ['SYSTEMCTL is-active --quiet hysteria-server', 'SYSTEMCTL reset-failed hysteria-server', 'SYSTEMCTL restart hysteria-server', 'SYSTEMCTL is-active --quiet hysteria-server'])
 
 
     def test_migration_rollback_and_backup_retention(self):
         old = 'outbounds:\n  - name: warp\n    socks5:\n      addr: 127.0.0.1:40000\n'
-        for mode in ('success', 'restart', 'inactive', 'both', 'restore-fail', 'nochange', 'same-address'):
+        for mode in ('success', 'restart', 'inactive', 'both', 'restore-fail', 'stopped', 'nochange', 'same-address'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 config = Path(tmp) / 'config.yaml'
                 original = old.replace('40000', '19898') if mode == 'nochange' else old
@@ -75,12 +75,12 @@ systemctl() {
         RESTARTS=$((RESTARTS+1))
         if [[ "$MODE" == both || ( "$MODE" == restart && "$RESTARTS" == 1 ) || "$MODE" == restore-fail ]]; then return 1; fi
     fi
-    if [[ "$1" == is-active && "$MODE" == inactive && "$RESTARTS" == 1 ]]; then return 1; fi
+    if [[ "$1" == is-active && ( ( "$MODE" == inactive && "$RESTARTS" == 1 ) || "$MODE" == stopped ) ]]; then return 1; fi
     return 0
 }
-mv() {
+cp() {
     if [[ "$MODE" == restore-fail && "$3" == */original ]]; then return 1; fi
-    command mv "$@"
+    command cp "$@"
 }
 addr=127.0.0.1:19898
 [[ "$MODE" != same-address ]] || addr=127.0.0.1:40000
@@ -93,6 +93,19 @@ warp_migrate_legacy_outbound "$addr"
                     self.assertEqual(config.read_text(encoding='utf-8'), old)
                     self.assertEqual(config.stat().st_mode & 0o777, 0o640)
                     self.assertEqual(run.stdout.count('SYSTEMCTL restart hysteria-server'), 2)
+                    if mode == 'both':
+                        backups = list(Path(tmp).glob('*.rollback.*/original'))
+                        self.assertEqual(len(backups), 1)
+                        self.assertEqual(backups[0].read_text(encoding='utf-8'), old)
+                        record = backups[0].parent / 'migration.tsv'
+                        self.assertTrue(record.is_file())
+                        self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+                    else:
+                        self.assertEqual(list(Path(tmp).iterdir()), [config])
+                elif mode == 'stopped':
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertEqual(config.read_text(encoding='utf-8'), old)
+                    self.assertNotIn('SYSTEMCTL restart', run.stdout)
                     self.assertEqual(list(Path(tmp).iterdir()), [config])
                 elif mode == 'restore-fail':
                     self.assertNotEqual(run.returncode, 0)

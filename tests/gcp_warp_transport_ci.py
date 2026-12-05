@@ -107,7 +107,10 @@ def communication(binary, work, source):
         server.chmod(0o600)
         render(source, profile, client)
         for config in (server, client):
-            cmd(str(binary), '-n', '-c', str(config))
+            result = cmd(str(binary), '-n', '-c', str(config))
+            if b'Config OK' not in result.stdout:
+                raise RuntimeError('native wireproxy configtest did not affirm valid configuration')
+        print('PASS native wireproxy configuration parsing: ' + source, flush=True)
         reply = secrets.token_bytes(32768)
         response = work / 'response'
         response.write_bytes(reply)
@@ -153,6 +156,8 @@ HTTPServer(('127.0.0.1', 18081), Handler).serve_forever()
                          '--data-binary', '@' + str(request), url, timeout=25)
             if result.stdout != hashlib.sha256(payload).digest() + reply:
                 raise RuntimeError('authenticated local tunnel payload mismatch')
+            print('PASS isolated wireproxy payload round trip: ' + source + ' ' +
+                  ('IPv6' if host.startswith('[') else 'IPv4'), flush=True)
         print('PASS pinned wireproxy real IPv4/IPv6 SOCKS5 transfer: ' + source, flush=True)
     finally:
         for process in reversed(processes):
@@ -181,8 +186,15 @@ def main():
             sig.ensure_warp_dependencies(node, binary, arch)
             print('PASS six-asset pinned selection, ELF and publication: ' + arch, flush=True)
             if arch == 'amd64':
-                cmd(str(binary / 'wgcf'), '--version')
-                cmd(str(binary / 'wireproxy'), '--version')
+                # wgcf's pinned Cobra root has no --version flag. Help does
+                # not register a device or read/write account configuration.
+                wgcf_help = cmd(str(binary / 'wgcf'), '--help')
+                if b'Available Commands:' not in wgcf_help.stdout or b'generate' not in wgcf_help.stdout:
+                    raise RuntimeError('wgcf native help did not expose expected commands')
+                wireproxy_version = cmd(str(binary / 'wireproxy'), '--version')
+                if b'wireproxy, version ' not in wireproxy_version.stdout:
+                    raise RuntimeError('wireproxy native version output missing')
+                print('PASS native pinned wgcf help and wireproxy version', flush=True)
                 native = binary / 'wireproxy'
         for i, source in enumerate(('install.sh', 'portal.py')):
             work = root / ('transport-' + str(i))

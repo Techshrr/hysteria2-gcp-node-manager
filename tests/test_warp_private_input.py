@@ -160,7 +160,7 @@ warp_start_required_unit "$3"
                          'empty-account', 'empty-profile', 'account-link', 'profile-link',
                          'account-mutated', 'publish-fail', 'foreign-profile', 'missing-account',
                          'empty-existing-account', 'register-missing', 'generate-missing',
-                         'signal-after-profile'):
+                         'signal-after-profile', 'sync-stage-fail', 'sync-publish-fail'):
                 with self.subTest(path=path, mode=mode), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     account, profile = root / 'wgcf-account.toml', root / 'wgcf.conf'
@@ -201,6 +201,12 @@ fi
                     before = {p: p.read_bytes() for p in (account, profile) if p.exists()}
                     program = '\n'.join(helpers) + '\n' + r'''
 set -euo pipefail
+SYNC_CALLS=0
+sync() {
+    SYNC_CALLS=$((SYNC_CALLS+1))
+    if [[ ( "$MODE" == sync-stage-fail && "$SYNC_CALLS" == 1 ) || ( "$MODE" == sync-publish-fail && "$SYNC_CALLS" == 2 ) ]]; then return 1; fi
+    command sync "$@"
+}
 ln() {
     if [[ "$MODE" == publish-fail && "$4" == */wgcf.conf ]]; then return 1; fi
     if [[ "$MODE" == foreign-profile && "$4" == */wgcf.conf ]]; then printf foreign > "$4"; fi

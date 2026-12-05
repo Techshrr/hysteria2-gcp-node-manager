@@ -41,7 +41,7 @@ class FakeSystemd:
             self.states[unit][0] = 'disabled'
         elif cmd == 'enable':
             self.states[unit][0] = 'enabled'
-        elif cmd in ('start', 'restart'):
+        elif cmd in ('start', 'restart', 'try-restart'):
             if self.fail_start:
                 rc = 1
             else:
@@ -172,7 +172,7 @@ class WarpRecoveryTests(unittest.TestCase):
                 self.assertEqual(len(list(wg.glob('.warp-recovered.*'))), 1)
 
     def test_migration_recovery_checks_both_digests_and_unit(self):
-        for case in ('old', 'new', 'pending', 'changed', 'legacy', 'restart-fail'):
+        for case in ('old', 'new', 'pending', 'changed', 'legacy', 'restart-fail', 'stopped', 'suspended', 'bad-state'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
                 node, wg, units, binary = self.fixture(Path(td))
                 stage = node / 'config.yaml.rollback.fixture'
@@ -192,12 +192,22 @@ class WarpRecoveryTests(unittest.TestCase):
                 self.write(unit, b'[Service]\nExecStart=/usr/local/bin/hysteria server -c /etc/hysteria/config.yaml\n', 0o644)
                 system = FakeSystemd({'hysteria-server.service': unit})
                 system.fail_start = case == 'restart-fail'
-                if case in ('changed', 'legacy', 'restart-fail'):
+                if case == 'stopped':
+                    system.states['hysteria-server.service'][1] = 'inactive'
+                if case == 'suspended':
+                    self.write(node / 'portal.json', b'{"traffic_suspend":{"suspended":true}}')
+                if case == 'bad-state':
+                    self.write(node / 'portal.json', b'{"traffic_suspend":null}')
+                if case in ('changed', 'legacy', 'restart-fail', 'stopped', 'suspended', 'bad-state'):
                     with self.assertRaises((ValueError, RuntimeError)):
                         recovery.recover(node, wg, units, binary, run=system)
                     self.assertTrue(stage.exists())
                     if case != 'restart-fail':
-                        self.assertFalse(any(a[0] == 'restart' for a in system.calls))
+                        self.assertFalse(any(a[0] in ('start', 'restart', 'try-restart') for a in system.calls))
+                    if case in ('stopped', 'suspended', 'bad-state'):
+                        self.assertEqual(config.read_bytes(), new)
+                    if case == 'restart-fail':
+                        self.assertEqual(config.read_bytes(), old)
                 else:
                     self.assertEqual(recovery.recover(node, wg, units, binary, run=system)['status'], 'restored')
                     self.assertEqual(config.read_bytes(), old)

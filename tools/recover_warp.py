@@ -292,8 +292,18 @@ def migration_rollback(stage, node, units_dir, run=systemctl):
     if (property_value(run, 'hysteria-server.service', 'LoadState') != 'loaded' or
             property_value(run, 'hysteria-server.service', 'FragmentPath') != str(unit_path)):
         raise ValueError('foreign core unit')
+    # An interruption may be followed by a quota hold or intentional stop.
+    # Refuse automatic restart of an inactive core. Never bypass a hold.
+    portal_state = read_path(node / 'portal.json', 16 * 1024 * 1024, allow_missing=True)
+    if portal_state is not None:
+        state = json.loads(portal_state[0])
+        if not isinstance(state, dict) or not isinstance(state.get('traffic_suspend', {}), dict):
+            raise ValueError('unknown core suspension state')
+        if state.get('traffic_suspend', {}).get('suspended') is True:
+            raise ValueError('core is quota-suspended')
+    must(run, 'is-active', '--quiet', 'hysteria-server.service')
     replace_file(config, original, original_mode)
-    must(run, 'restart', 'hysteria-server.service')
+    must(run, 'try-restart', 'hysteria-server.service')
     must(run, 'is-active', '--quiet', 'hysteria-server.service')
     if pending:
         pending[0].rename(archived_candidate)
