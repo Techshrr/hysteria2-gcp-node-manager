@@ -1991,6 +1991,10 @@ _MAX_BINARY_ARCHIVE_BYTES = 160 * 1024 * 1024
 _MAX_BINARY_EXTRACT_BYTES = 256 * 1024 * 1024
 
 
+class RemoteResponseTooLarge(ValueError):
+    """A bounded remote metadata response exceeded its permitted size."""
+
+
 def _read_bounded_bytes(resp, limit=_MAX_REMOTE_META_BYTES):
     """带体积上限读取外部响应，防止异常超大响应耗尽门户内存。"""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
@@ -2000,7 +2004,7 @@ def _read_bounded_bytes(resp, limit=_MAX_REMOTE_META_BYTES):
     except TypeError:
         raw = resp.read()
     if len(raw) > limit:
-        raise ValueError('响应体积过大（超过 %d 字节）' % limit)
+        raise RemoteResponseTooLarge('响应体积过大（超过 %d 字节）' % limit)
     return raw
 
 
@@ -7965,6 +7969,10 @@ def install_singbox():
             return False, '取不到 sing-box 最新版本信息: TLS 验证失败'
         fallback = True
         release = _singbox_fallback_release()
+    except RemoteResponseTooLarge:
+        return False, '取不到 sing-box 最新版本信息: 响应体积过大（超过 %d 字节）' % _MAX_REMOTE_META_BYTES
+    except json.JSONDecodeError:
+        return False, '取不到 sing-box 最新版本信息: 响应不是有效 JSON'
     except Exception as exc:
         return False, '取不到 sing-box 最新版本信息: %s' % type(exc).__name__
     if not isinstance(release, dict):

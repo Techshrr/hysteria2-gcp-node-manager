@@ -12,6 +12,7 @@ import hashlib
 import http.client
 import json
 import os
+import pwd
 from pathlib import Path
 import secrets
 import socket
@@ -1608,6 +1609,191 @@ def exercise_portal_http(root):
     print('PASS real portal HTTP login, cookie attributes, authenticated reads, invalid action, logout and session revocation', flush=True)
 
 
+def exercise_portal_browser(root):
+    """Real Chrome/ChromeDriver, no browser dependencies downloaded by this test.
+
+    Run the browser and driver as the non-root hosted runner user; the parent
+    can only communicate with the local driver. No browser screenshot, raw log,
+    cookie, page content or fixture credential is persisted to CI artifacts.
+    """
+    portal = read_json(root, 'portal.json')
+    access = read_json(root, 'portal-access.json')
+    original = credential_state(root)
+    base = 'http://127.0.0.1:' + str(portal['port']) + '/' + portal['token'] + '/'
+    uid = 'ci_browser_' + secrets.token_hex(6)
+    password = secrets.token_hex(24)
+    runner = pwd.getpwnam(os.environ['HY2_CI_BROWSER_USER'])
+    require(runner.pw_uid != 0, 'browser must not run as root')
+    driver_binary = Path(os.environ['HY2_CI_CHROMEDRIVER'])
+    chrome_binary = Path(os.environ['HY2_CI_CHROME'])
+    for binary in (driver_binary, chrome_binary):
+        require(binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK),
+                'hosted browser tool missing')
+    port = free_port(socket.SOCK_STREAM)
+    proc = subprocess.Popen([
+        '/usr/sbin/runuser', '-u', runner.pw_name, '--', str(driver_binary),
+        '--port=' + str(port), '--allowed-ips=127.0.0.1', '--log-level=OFF',
+    ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': runner.pw_dir,
+             'LANG': 'C.UTF-8'})
+    session = None
+    phase = 'driver startup'
+
+    def call(method, path, body=None):
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
+        try:
+            connection.request(method, path, body=None if body is None else json.dumps(body),
+                               headers={'Content-Type': 'application/json'})
+            response = connection.getresponse()
+            raw = response.read(4 * 1024 * 1024 + 1)
+            require(len(raw) <= 4 * 1024 * 1024, 'oversized WebDriver response')
+            require(response.status == 200, 'WebDriver command rejected: HTTP ' + str(response.status))
+            result = json.loads(raw)
+            require(isinstance(result, dict) and 'value' in result, 'invalid WebDriver response')
+            return result['value']
+        finally:
+            connection.close()
+
+    def action(method, path, body=None):
+        require(session is not None, 'browser session not initialized')
+        return call(method, '/session/' + session + path, body)
+
+    def script(source, *args):
+        return action('POST', '/execute/sync', {'script': source, 'args': list(args)})
+
+    def element(selector):
+        obj = action('POST', '/element', {'using': 'css selector', 'value': selector})
+        identifier = obj.get('element-6066-11e4-a52e-4f735466cecf') if isinstance(obj, dict) else None
+        require(isinstance(identifier, str) and identifier and
+                all(ch.isalnum() or ch in '.-_' for ch in identifier), 'invalid browser element ID')
+        return '/element/' + identifier
+
+    def click(selector):
+        action('POST', element(selector) + '/click', {})
+
+    def fill(selector, value):
+        path = element(selector)
+        action('POST', path + '/clear', {})
+        action('POST', path + '/value', {'text': value})
+
+    def exists(selector):
+        return script('return document.querySelector(arguments[0]) !== null;', selector) is True
+
+    def wait_element(selector, label):
+        wait_for(lambda: exists(selector), label, timeout=30)
+
+    def driver_ready():
+        if proc.poll() is not None:
+            raise RuntimeError('hosted ChromeDriver exited early')
+        value = call('GET', '/status')
+        return isinstance(value, dict) and value.get('ready') is True
+
+    try:
+        wait_for(driver_ready, 'local ChromeDriver', timeout=20)
+        phase = 'browser session'
+        value = call('POST', '/session', {'capabilities': {'alwaysMatch': {
+            'browserName': 'chrome',
+            'acceptInsecureCerts': False,
+            'goog:loggingPrefs': {'browser': 'ALL'},
+            'goog:chromeOptions': {'binary': str(chrome_binary), 'args': [
+                '--headless=new', '--window-size=1440,1000', '--disable-dev-shm-usage',
+                '--disable-background-networking', '--disable-sync', '--no-first-run',
+                '--proxy-server=http://127.0.0.1:1', '--proxy-bypass-list=127.0.0.1',
+            ]},
+        }}})
+        candidate = value.get('sessionId') if isinstance(value, dict) else None
+        require(isinstance(candidate, str) and candidate.isascii() and candidate.isalnum(),
+                'invalid WebDriver session ID')
+        session = candidate
+        action('POST', '/timeouts', {'pageLoad': 30000, 'script': 10000, 'implicit': 0})
+        phase = 'desktop login and tab navigation'
+        action('POST', '/url', {'url': base})
+        wait_element('form.login-form', 'real browser login form')
+        fill('#username', access['username'])
+        fill('#password', access['password'])
+        click('form.login-form button[type="submit"]')
+        wait_element('[data-tab="users"]', 'real browser dashboard')
+        require(script('return window.innerWidth >= 1000;') is True, 'desktop viewport not applied')
+        click('[data-tab="users"]')
+        wait_element('#pane-users.active', 'real users tab activation')
+
+        phase = 'desktop customer creation'
+        click('#pane-users details:has(form.js-user-form) > summary')
+        fill('#f_uid', uid)
+        fill('#f_pwd', password)
+        fill('#f_days', '2')
+        fill('#f_traffic', '1')
+        click('form.js-user-form button[type="submit"]')
+        user_button = '.btn-user-connect[data-uid="' + uid + '"]'
+        wait_element(user_button, 'created user appears in browser after reload')
+        user = read_json(root, 'portal.json')['users'].get(uid)
+        require(isinstance(user, dict) and user['password'] == password and
+                user['status'] == 'active' and user['limit_bytes'] == 1024**3,
+                'browser creation did not persist customer')
+
+        phase = 'desktop customer connection modal'
+        click(user_button)
+        wait_element('#user-modal.show #um-uri', 'real asynchronous connection modal')
+        require(script('return document.querySelector("#um-uri").value.startsWith("hysteria2://");')
+                is True, 'browser connection link missing')
+        require(exists('#user-modal.show #um-body .qr-frame svg'), 'browser QR code missing')
+        click('#um-close')
+        wait_for(lambda: not exists('#user-modal.show'), 'modal closes')
+
+        phase = 'mobile width and deletion cancellation'
+        action('POST', '/goog/cdp/execute', {'cmd': 'Emulation.setDeviceMetricsOverride',
+               'params': {'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': False}})
+        require(script('return window.innerWidth === 390;') is True, 'narrow viewport not applied')
+        require(exists('#pane-users.active'), 'users tab lost after narrow viewport')
+        delete_button = 'tr:has(' + user_button + ') form.js-confirm-delete button[type="submit"]'
+        click(delete_button)
+        wait_element('#custom-confirm-modal.show', 'real delete confirmation')
+        require(script('return document.activeElement.id === "confirm-btn-cancel";') is True,
+                'dangerous confirmation default focus is not cancel')
+        click('#confirm-btn-cancel')
+        wait_for(lambda: not exists('#custom-confirm-modal.show'), 'cancel closes confirmation')
+        require(exists(user_button) and uid in read_json(root, 'portal.json')['users'],
+                'cancelled deletion changed customer state')
+        phase = 'mobile confirmed deletion'
+        click(delete_button)
+        wait_element('#custom-confirm-modal.show', 'repeat delete confirmation')
+        click('#confirm-btn-ok')
+        wait_for(lambda: exists('#pane-users.active') and not exists(user_button),
+                 'confirmed deletion reflected in browser', timeout=30)
+        require(uid not in read_json(root, 'portal.json')['users'], 'browser deletion did not persist')
+        phase = 'browser logout and console'
+        click('form[action$="/logout"] button[type="submit"]')
+        wait_element('form.login-form', 'browser logout returns to login')
+        action('POST', '/url', {'url': base})
+        wait_element('form.login-form', 'logout prevents renewed dashboard access')
+        logs = action('POST', '/log', {'type': 'browser'})
+        require(isinstance(logs, list), 'invalid browser log response')
+        require(not any(isinstance(item, dict) and item.get('level') == 'SEVERE' and
+                        item.get('source') in ('javascript', 'security') for item in logs),
+                'browser reported JavaScript or security console errors')
+        require(credential_state(root) == original, 'browser flow changed node identity')
+        print('PASS real Chrome desktop login/create/connect-modal, narrow viewport, '
+              'delete cancel/confirm, logout and console', flush=True)
+    except Exception as exc:
+        # WebDriver and browser diagnostics can contain the private portal URL
+        # or input values. Report only a fixed stage and exception type.
+        raise RuntimeError('browser acceptance failed at ' + phase + ': ' +
+                           type(exc).__name__) from None
+    finally:
+        if session is not None:
+            try:
+                action('DELETE', '')
+            except Exception:
+                pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
 def package(path):
     return tuple((Path(path) / name).read_bytes()
                  for name in ('manifest.json', 'bundle.zip', 'manifest.sig'))
@@ -1695,6 +1881,8 @@ def main():
             if mode == 'fresh-current':
                 phase = 'current fresh install: portal HTTP management'
                 exercise_portal_http(root)
+                phase = 'current fresh install: real browser management'
+                exercise_portal_browser(root)
                 phase = 'current fresh install: boot guard'
                 exercise_fresh_core_guard(root, maintenance)
                 return
