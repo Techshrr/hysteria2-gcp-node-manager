@@ -106,23 +106,7 @@ done
             start = src.index('install_warp_local_proxy() {') if path == 'install.sh' else src.index("install_warp_sh = r'''")
             section = src[start:]
             self.assertIn('in /usr /usr/local /usr/local/bin; do', section)
-            guard = section.index('warp_executable_input "
-        sh = (ROOT / 'install.sh').read_text(encoding='utf-8')
-        sh = sh[sh.index('install_warp_local_proxy() {'):sh.index('\n# 安装 gost 入站代理引擎')]
-        py = (ROOT / 'portal.py').read_text(encoding='utf-8')
-        py = py[py.index("install_warp_sh = r'''"):]
-        py = py[:py.index("\n'''")]
-        for src, log, directory in ((sh, '_wgcf_log', 'WGCF_DIR'), (py, 'WGCF_LOG', 'WG_DIR')):
-            self.assertNotIn('tail -n 20 "$' + log + '"', src)
-            self.assertIn('$' + directory + '/wgcf-profile.conf', src)
-            self.assertIn('warp_private_input "$WGCF_CONF" && [[ -s "$WGCF_CONF" ]]', src)
-            self.assertIn('warp_private_input "$WGCF_ACCT" && [[ -s "$WGCF_ACCT" ]]', src)
-            self.assertNotIn('chmod 600 "$WGCF_CONF" 2>/dev/null || true', src)
-
-
-if __name__ == '__main__':
-    unittest.main()
-)
+            guard = section.index('warp_executable_input "' + chr(36))
             self.assertLess(guard, section.index('! -x "$WGCF_BIN"'))
             self.assertLess(guard, section.index('! -x "$WP_BIN"'))
 
