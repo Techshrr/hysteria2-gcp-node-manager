@@ -25,17 +25,17 @@
 
 ## 安装与发布（开发阶段）
 
-**本项目尚无可用于生产的一键安装命令。** 私有仓库不能依赖公开 raw/CDN 地址；不使用上游安装入口，不把长期 GitHub 写权限令牌放在节点上。
+**本项目尚无可用于生产的一键安装命令。** 仓库已公开，但独立发布仍不得依赖未验签的 raw/CDN 地址；不使用上游安装入口，不把长期 GitHub 写权限令牌放在节点上。
 
 独立发布设计：固定提交构建 ZIP 和清单，使用离线签名密钥签署清单；节点从独立可信渠道获得验证器、公钥及其固定指纹，先验签，再逐文件验 SHA-256。只在完整验收后的正式发布流程中执行安装或升级。
 
 ### AWG 二进制开发候选包
 
-AWG 构建工作流固定已审阅的上游提交；开发分支修改该工作流时或手动仅构建时，生成私有 Actions Artifact `UNSIGNED-awg-candidates-<commit>`（两条协议线 × 三种架构、SHA256SUMS，保留 7 天）。不会自动发布 Release。它仍是未签名开发候选包，不代表已完成真实隧道、多架构运行或私有签名分发验收。现有 AWG 安装器仍依赖独立上游二进制源，禁止将开发候选包直接用于生产安装。
+AWG 构建工作流固定已审阅的上游提交；开发分支修改该工作流时或手动仅构建时，生成 Actions Artifact `UNSIGNED-awg-candidates-<commit>`（两条协议线 × 三种架构、SHA256SUMS，保留 7 天）。不会自动发布 Release。它仍是未签名开发候选包。AMD64 隔离环境已验证签名安装、服务生命周期及本地双向隧道和转发规则；非 AMD64 实机、正式签名及生产网络仍未验收。独立产品节点使用已验签的本地 AWG 候选包，拒绝回退到旧在线下载。公开仓库的 Actions Artifact 不应被当成私密存储，禁止将开发候选包直接用于生产安装。
 
 ### 未签名候选包与独立交接
 
-开发分支 push 的 GCP foundation 工作流在自身测试全部通过后构建并上传仅含 `manifest.json` 与 `bundle.zip` 的 `UNSIGNED-development-candidate-<commit>` 私有仓库 Actions artifact（保留 7 天）。不是 GitHub Release，也不代表其它工作流已通过。不会上传任何密钥、签名或节点数据。
+GCP foundation 工作流在同仓库开发分支 PR 测试通过后，单独检出确切 PR head（而非合并测试提交），重复构建并上传仅含 `manifest.json` 与 `bundle.zip` 的 `UNSIGNED-development-candidate-<commit>` Actions Artifact（保留 7 天）。也可在该开发分支手动运行。仓库公开，Artifact 不是私密存储。不是 GitHub Release，也不代表其它工作流已通过。不会上传任何密钥、签名或节点数据。
 
 发布人员应在**另行获取且已经审阅的可信源码副本**中执行 `python3 -m gcp_node.release_build --repo . --commit <已审阅的完整SHA> --version 0.1.0.dev0 --review-dir <仅含上述两个文件的私有目录>`。该命令从可信 Git 对象重新构建并逐字节比较两份文件；拒绝额外文件、不同版本、不同提交和篡改。不执行下载内容、不签名、不安装。候选包自身的清单摘要不是身份凭证。只有人工独立审核全部验收结果并获批准后，才能考虑离线签名与受控分发；本开发阶段禁止生产安装。
 

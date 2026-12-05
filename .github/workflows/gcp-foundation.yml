@@ -133,28 +133,40 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: PYTHONPATH="$PWD" python3 tests/gcp_systemd_ci_smoke.py
 
+      # The development push trigger was removed to avoid duplicate CI.
+      # Use the exact same-repository PR head, not the synthetic merge commit.
+      - name: Checkout reviewed development head for candidate build
+        if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/gcp-accounting-foundation') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/gcp-accounting-foundation')
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: candidate-source
+          persist-credentials: false
+
       - name: Prepare reproducible UNSIGNED development candidate
-        if: github.event_name == 'push' && github.ref == 'refs/heads/feat/gcp-accounting-foundation'
+        if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/gcp-accounting-foundation') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/gcp-accounting-foundation')
+        working-directory: candidate-source
         id: unsigned-candidate
         env:
           PYTHONDONTWRITEBYTECODE: "1"
+          CANDIDATE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           umask 077
           commit="$(git rev-parse HEAD)"
-          test "$commit" = "$GITHUB_SHA"
+          test "$commit" = "$CANDIDATE_COMMIT"
           version="$(python3 -c 'from gcp_node.release import PRODUCT_VERSION; print(PRODUCT_VERSION)')"
           parent="$(mktemp -d "$RUNNER_TEMP/unsigned-candidate.XXXXXXXX")"
           artifact="$(python3 -m gcp_node.release_build --repo . --commit "$commit" --version "$version" --parent "$parent")"
           python3 -m gcp_node.release_build --repo . --commit "$commit" --version "$version" --review-dir "$artifact"
           test "$(find "$artifact" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 2
-          printf 'path=%s\n' "$artifact" >> "$GITHUB_OUTPUT"
+          printf 'path=%s\ncommit=%s\n' "$artifact" "$commit" >> "$GITHUB_OUTPUT"
 
       - name: Upload UNSIGNED candidate for independent review (not a release)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/feat/gcp-accounting-foundation'
+        if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/gcp-accounting-foundation') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/gcp-accounting-foundation')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: UNSIGNED-development-candidate-${{ github.sha }}
+          name: UNSIGNED-development-candidate-${{ steps.unsigned-candidate.outputs.commit }}
           path: |
             ${{ steps.unsigned-candidate.outputs.path }}/manifest.json
             ${{ steps.unsigned-candidate.outputs.path }}/bundle.zip

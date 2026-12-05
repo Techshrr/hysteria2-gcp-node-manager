@@ -18836,6 +18836,27 @@ warp_runtime_transaction() {
             path="${files[$i]}"
             if [[ -f "$path" ]]; then cp -p -- "$path" "$stage/$i" || return 1; fi
         done
+        # Persist the original unit states and backup identities before any mutation.
+        # This record is private evidence, never a script or permission to resume.
+        (
+            set -e
+            printf 'WARP_RUNTIME_RECOVERY_V1\n' || exit 1
+            for i in "${!files[@]}"; do
+                if [[ -f "$stage/$i" ]]; then
+                    digest=$(sha256sum -- "$stage/$i") || exit 1
+                    mode=$(stat -c %a -- "$stage/$i") || exit 1
+                    printf 'file\t%s\tpresent\t%s\t%s\n' "$i" "$mode" "${digest%% *}" || exit 1
+                else
+                    printf 'file\t%s\tabsent\n' "$i" || exit 1
+                fi
+            done
+            for i in "${!units[@]}"; do
+                printf 'unit\t%s\t%s\t%s\n' "${units[$i]}" "${prior_enabled[$i]}" "${prior_active[$i]}" || exit 1
+            done
+        ) > "$stage/recovery.tsv" || return 1
+        chmod 600 "$stage/recovery.tsv" || return 1
+        # Flush the backup and directory entry before stopping or replacing services.
+        sync -f "$stage" || return 1
         armed=1
         for i in 2 1; do
             if [[ "${prior_enabled[$i]}" != absent ]]; then

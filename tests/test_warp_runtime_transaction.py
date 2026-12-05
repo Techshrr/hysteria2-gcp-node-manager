@@ -1,5 +1,6 @@
 """Execute the actual WARP runtime transaction with isolated files and simulated unit state."""
 import os
+import hashlib
 import re
 import shutil
 import subprocess
@@ -55,7 +56,16 @@ systemctl() {
         *) return 1 ;;
     esac
 }
+sync() {
+    if [[ "$MODE" == sync-fail ]]; then return 1; fi
+    command sync "$@"
+}
 change_runtime() {
+    local recovery
+    recovery=$(find "$ROOT/wg" -name recovery.tsv -type f)
+    [[ -n "$recovery" && "$(stat -c %a "$recovery")" == 600 ]] || return 1
+    grep -qx WARP_RUNTIME_RECOVERY_V1 "$recovery" || return 1
+    cp "$recovery" "$ROOT/observed-recovery"
     printf new > "$ROOT/wg/wp.conf"
     chmod 600 "$ROOT/wg/wp.conf"
     for unit in wireproxy.service hy2-warp-watchdog.service hy2-warp-watchdog.timer; do
@@ -79,7 +89,7 @@ class WarpRuntimeTransactionTests(unittest.TestCase):
         for source in ('install.sh', 'portal.py'):
             body = helpers((ROOT / source).read_text(encoding='utf-8'))
             for mode in ('fresh-success', 'fresh-fail', 'existing-success', 'existing-fail',
-                         'existing-disabled', 'restore-fail', 'stop-fail', 'foreign', 'signal', 'unsafe'):
+                         'existing-disabled', 'restore-fail', 'stop-fail', 'foreign', 'signal', 'unsafe', 'sync-fail'):
                 with self.subTest(source=source, mode=mode), tempfile.TemporaryDirectory() as td:
                     root = Path(td)
                     for d in ('wg', 'units', 'bin', 'state'):
@@ -102,11 +112,25 @@ class WarpRuntimeTransactionTests(unittest.TestCase):
                         self.assertEqual(run.returncode, 0, run.stderr)
                         self.assertTrue(all(f.read_text() == 'new' for f in files))
                         self.assertEqual(backups, [])
+                        record = (root / 'observed-recovery').read_text().splitlines()
+                        self.assertEqual(record[0], 'WARP_RUNTIME_RECOVERY_V1')
+                        self.assertEqual(len(record), 9)
+                        if mode == 'fresh-success':
+                            self.assertEqual(record[1:6], [f'file\t{i}\tabsent' for i in range(5)])
+                            self.assertEqual(record[6:], [f'unit\t{x}\tabsent\tinactive' for x in names])
+                        else:
+                            digest = hashlib.sha256(b'old').hexdigest()
+                            self.assertEqual(record[1:6], [f'file\t{i}\tpresent\t{600 if i == 0 else 644}\t{digest}' for i in range(5)])
+                            self.assertEqual(record[6:], [f'unit\t{x}\t{"static" if i == 1 else "enabled"}\tactive' for i, x in enumerate(names)])
                     elif mode in ('restore-fail', 'stop-fail'):
                         self.assertNotEqual(run.returncode, 0)
                         self.assertEqual(len(backups), 1)
                         self.assertIn('rollback incomplete', run.stderr)
                         self.assertEqual((backups[0] / '0').read_bytes(), b'old')
+                        record = backups[0] / 'recovery.tsv'
+                        self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+                        self.assertIn('unit\twireproxy.service\tenabled\tactive', record.read_text())
+                        self.assertIn(hashlib.sha256(b'old').hexdigest(), record.read_text())
                     else:
                         self.assertNotEqual(run.returncode, 0, run.stderr)
                         self.assertEqual(backups, [])
@@ -124,6 +148,10 @@ class WarpRuntimeTransactionTests(unittest.TestCase):
                                 if 'watchdog.service' not in x:
                                     self.assertEqual((root / 'state' / f'{x}.enabled').read_text().strip(),
                                                      'disabled' if mode == 'existing-disabled' else 'enabled')
+                    if mode == 'sync-fail':
+                        self.assertFalse((root / 'observed-recovery').exists())
+                        self.assertFalse(any(line.startswith(('stop ', 'disable ', 'enable ', 'start '))
+                                             for line in (root / 'trace').read_text().splitlines()))
                     if mode == 'existing-success':
                         trace = (root / 'trace').read_text().splitlines()
                         self.assertLess(trace.index('stop hy2-warp-watchdog.timer'),
