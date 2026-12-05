@@ -1,7 +1,7 @@
 """菜单装 WARP 时只在确实有旧版 40000 出站时才改配置、重启 Hysteria（2026-11-13 修）。
 
 旧实现无条件 `systemctl restart hysteria-server`：新装机的配置里根本没有 127.0.0.1:40000，
-装一次 WARP 就把所有在线用户断开一次。这里执行 install_warp_local_proxy 的第 7 步本身。
+装一次 WARP 就把所有在线用户断开一次。这里执行 install_warp_local_proxy 中健康检查之后的实际迁移调用。
 """
 import re
 import shutil
@@ -20,9 +20,10 @@ def fn(name):
 
 def migration_step():
     body = fn('install_warp_local_proxy')
-    step = body[body.index('    # 7.'):body.index('    # 8.')]
-    helper = fn('warp_migrate_legacy_outbound') if 'warp_migrate_legacy_outbound() {' in SRC else ''
-    return helper + '\n' + step
+    start = body.index('    if ! warp_migrate_legacy_outbound ')
+    end = body.index('\n    fi', start) + len('\n    fi')
+    step = body[start:end]
+    return fn('warp_migrate_legacy_outbound') + '\n' + step
 
 
 @unittest.skipUnless(shutil.which('bash'), 'requires bash')
@@ -34,9 +35,12 @@ class WarpMenuRestartTest(unittest.TestCase):
             script = '\n'.join([
                 'HY2_CONFIG="$1"; WARP_SOCKS_ADDR=127.0.0.1:19898',
                 'systemctl() { echo "SYSTEMCTL $*"; }',
-                migration_step()])
+                'log_err() { echo "$*" >&2; }',
+                'run_migration() {',
+                migration_step(), '}', 'run_migration'])
             run = subprocess.run([shutil.which('bash'), '-c', script, 'bash', str(config)],
                                  capture_output=True, text=True, encoding='utf-8', timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
             return run.stdout, config.read_text(encoding='utf-8')
 
     def test_current_config_is_left_alone(self):

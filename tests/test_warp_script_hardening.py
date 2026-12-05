@@ -98,10 +98,21 @@ class WarpScriptHardeningTests(unittest.TestCase):
 
     def test_warp_restarts_and_watchdogs_reset_failed_before_restart(self):
         portal_script = _extract_portal_warp_script()
-        self.assertGreaterEqual(portal_script.count('systemctl reset-failed wireproxy'), 2)
+        for source in (portal_script, INSTALL_TEXT):
+            helper = re.search(r'(?m)^\s*warp_start_required_unit\(\) \{\n.*?^\s*\}', source, re.S)
+            self.assertIsNotNone(helper)
+            body = helper.group(0)
+            self.assertLess(body.index('systemctl reset-failed "$unit"'),
+                            body.index('systemctl restart "$unit"'))
+            self.assertIn('warp_start_required_unit wireproxy.service', source)
+        watchdog = re.search(r"<<'WDE'\n(.*?)\nWDE", portal_script, re.S)
+        self.assertIsNotNone(watchdog)
+        self.assertLess(watchdog.group(1).index('systemctl reset-failed wireproxy'),
+                        watchdog.group(1).index('systemctl restart wireproxy'))
         m = re.search(r'cat > (?:/usr/local/bin/hy2-warp-watchdog\.sh|"\$_wd_sh_tmp") <<EOWD\n(.*?)\nEOWD', INSTALL_TEXT, re.S)
         self.assertIsNotNone(m)
-        self.assertIn('systemctl reset-failed wireproxy', m.group(1))
+        self.assertLess(m.group(1).index('systemctl reset-failed wireproxy'),
+                        m.group(1).index('systemctl restart wireproxy'))
 
 
 if __name__ == '__main__':
