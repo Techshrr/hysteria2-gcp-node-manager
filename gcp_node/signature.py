@@ -3,13 +3,18 @@
 Uses Debian/Ubuntu's OpenSSL 3 CLI without shell expansion, network access or
 private key handling. Verification failure never yields executable content.
 """
+import argparse
 import hashlib
+import json
 import os
+import re
+import stat
 from pathlib import Path
 import subprocess
 import tempfile
 
-from .release_bundle import MAX_MANIFEST, REQUIRED, verify_bundle
+from .release import PRODUCT_REPOSITORY
+from .release_bundle import MAX_MANIFEST, REQUIRED, verify_bundle, _unique_object
 
 _OPENSSL = '/usr/bin/openssl'
 # RFC 8410 SubjectPublicKeyInfo, Ed25519 OID, 32-byte public key.
@@ -45,3 +50,159 @@ def verify_manifest_signature(manifest, signature, public_key_der, trusted_key_s
 def verify_signed_bundle(manifest, archive, signature, public_key_der, trusted_key_sha256, *, expected_version, required_files=REQUIRED):
     verify_manifest_signature(manifest, signature, public_key_der, trusted_key_sha256)
     return verify_bundle(manifest, archive, hashlib.sha256(manifest).hexdigest(), expected_version=expected_version, required_files=required_files)
+
+
+# Separate signed object type for independently built AWG dependency archives.
+# This deliberately does not change the existing product bundle schema.
+AWG_ARCHES = ('amd64', 'arm64', 'armv7')
+AWG_LINES = ('2', '3')
+AWG_MAX_ARCHIVE = 160 * 1024 * 1024
+AWG_MANIFEST = 'awg-manifest.json'
+
+
+def awg_asset_name(arch, line):
+    if arch not in AWG_ARCHES or line not in AWG_LINES:
+        raise ValueError('unsupported AWG architecture or protocol line')
+    return f'amneziawg-linux-{arch}-awg{line}.tar.gz'
+
+
+AWG_ASSETS = frozenset(awg_asset_name(a, l) for a in AWG_ARCHES for l in AWG_LINES)
+
+
+def _awg_read(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+            raise ValueError('invalid AWG input file')
+        data = handle.read(limit + 1)
+    if not 0 < len(data) <= limit:
+        raise ValueError('invalid AWG input size')
+    return data
+
+
+def _awg_commit(commit):
+    if type(commit) is not str or not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise ValueError('expected immutable AWG build commit')
+
+
+def _awg_directory(path):
+    path = Path(path)
+    if not stat.S_ISDIR(path.lstat().st_mode):
+        raise ValueError('AWG input directory must not be a symlink')
+    return path
+
+
+def build_awg_manifest(directory, commit):
+    """Build the unsigned manifest from the exact six archives. No signing."""
+    _awg_commit(commit)
+    root = _awg_directory(directory)
+    if {p.name for p in root.iterdir()} != AWG_ASSETS | {'SHA256SUMS'}:
+        raise ValueError('unexpected AWG candidate file set')
+    assets = {}
+    for name in sorted(AWG_ASSETS):
+        raw = _awg_read(root / name, AWG_MAX_ARCHIVE)
+        assets[name] = {'size': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+    # Check the build's independent checksum list; no duplicate or extra rows.
+    sums = {}
+    for row in _awg_read(root / 'SHA256SUMS', MAX_MANIFEST).decode('ascii').splitlines():
+        match = re.fullmatch(r'([0-9a-f]{64})  (?:\./)?([A-Za-z0-9.-]+)', row)
+        if not match or match[2] in sums:
+            raise ValueError('invalid or duplicate AWG checksum row')
+        sums[match[2]] = match[1]
+    if sums != {name: meta['sha256'] for name, meta in assets.items()}:
+        raise ValueError('AWG checksum list disagrees with candidate bytes')
+    obj = {'schema': 1, 'kind': 'awg-binaries', 'product': PRODUCT_REPOSITORY,
+           'commit': commit, 'assets': assets}
+    return (json.dumps(obj, sort_keys=True, separators=(',', ':')) + '\n').encode('ascii')
+
+
+def verify_awg_manifest(manifest, signature, public_key, key_sha256, *, expected_commit):
+    """Authenticate complete asset index with an independently supplied key pin."""
+    _awg_commit(expected_commit)
+    verify_manifest_signature(manifest, signature, public_key, key_sha256)
+    obj = json.loads(manifest, object_pairs_hook=_unique_object)
+    if (type(obj) is not dict or set(obj) != {'schema', 'kind', 'product', 'commit', 'assets'}
+            or type(obj['schema']) is not int or obj['schema'] != 1
+            or obj['kind'] != 'awg-binaries' or obj['product'] != PRODUCT_REPOSITORY
+            or obj['commit'] != expected_commit or type(obj['assets']) is not dict
+            or set(obj['assets']) != AWG_ASSETS):
+        raise ValueError('invalid AWG manifest identity or asset set')
+    for meta in obj['assets'].values():
+        if (type(meta) is not dict or set(meta) != {'size', 'sha256'}
+                or type(meta['size']) is not int or not 0 < meta['size'] <= AWG_MAX_ARCHIVE
+                or type(meta['sha256']) is not str or not re.fullmatch(r'[0-9a-f]{64}', meta['sha256'])):
+            raise ValueError('invalid AWG asset metadata')
+    return obj['assets']
+
+
+def stage_awg_archive(directory, parent, manifest, signature, public_key, key_sha256,
+                      *, expected_commit, arch, line):
+    """Stage verified archive bytes, never unpack or execute a binary.
+
+    The caller supplies a trusted private parent and independently obtained
+    verifier, key pin and exact build commit. The untrusted candidate directory
+    can contain other architectures, but only the selected exact file is read.
+    """
+    name = awg_asset_name(arch, line)
+    assets = verify_awg_manifest(manifest, signature, public_key, key_sha256,
+                                 expected_commit=expected_commit)
+    source = _awg_directory(directory)
+    root = _awg_directory(parent)
+    info = root.lstat()
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError('AWG staging parent must be private and owned by caller')
+    meta = assets[name]
+    raw = _awg_read(source / name, meta['size'])
+    if len(raw) != meta['size'] or hashlib.sha256(raw).hexdigest() != meta['sha256']:
+        raise ValueError('AWG archive digest or size mismatch')
+    stage = Path(tempfile.mkdtemp(prefix='awg-verified-', dir=root))
+    target = stage / name
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        target.unlink(missing_ok=True)
+        stage.rmdir()
+        raise
+    return target
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Offline AWG manifest and archive verification; no installation')
+    commands = parser.add_subparsers(dest='command', required=True)
+    build = commands.add_parser('awg-manifest')
+    build.add_argument('--directory', required=True)
+    build.add_argument('--commit', required=True)
+    stage = commands.add_parser('awg-stage')
+    for name in ('directory', 'parent', 'manifest', 'signature', 'public-key', 'key-sha256', 'commit'):
+        stage.add_argument('--' + name, required=True)
+    stage.add_argument('--arch', choices=AWG_ARCHES, required=True)
+    stage.add_argument('--line', choices=AWG_LINES, required=True)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == 'awg-manifest':
+            root = Path(args.directory)
+            payload = build_awg_manifest(root, args.commit)
+            fd = os.open(root / AWG_MANIFEST,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            print(hashlib.sha256(payload).hexdigest())
+        else:
+            print(stage_awg_archive(
+                args.directory, args.parent, _awg_read(args.manifest, MAX_MANIFEST),
+                _awg_read(args.signature, 64), _awg_read(args.public_key, 128),
+                args.key_sha256, expected_commit=args.commit, arch=args.arch, line=args.line))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.exit(1, 'AWG offline verification refused: ' + str(error) + '\n')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

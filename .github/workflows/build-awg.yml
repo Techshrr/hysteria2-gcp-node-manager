@@ -310,6 +310,32 @@ jobs:
             done
           done
 
+      - name: Verify independent AWG signature and offline archive staging
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -m 700 "$work/stage"
+          commit="$(git rev-parse HEAD)"
+          test "$commit" = "$GITHUB_SHA"
+          python3 -m gcp_node.signature awg-manifest --directory dist --commit "$commit"
+          openssl genpkey -algorithm ED25519 -out "$work/key.pem"
+          openssl pkey -in "$work/key.pem" -pubout -outform DER -out "$work/public.der"
+          openssl pkeyutl -sign -inkey "$work/key.pem" -rawin -in dist/awg-manifest.json -out "$work/test.sig"
+          pin="$(sha256sum "$work/public.der" | cut -d ' ' -f 1)"
+          rm -f "$work/key.pem"
+          for arch in amd64 arm64 armv7; do
+            for line in 2 3; do
+              staged="$(python3 -m gcp_node.signature awg-stage --directory dist --parent "$work/stage" --manifest dist/awg-manifest.json --signature "$work/test.sig" --public-key "$work/public.der" --key-sha256 "$pin" --commit "$commit" --arch "$arch" --line "$line")"
+              cmp "$staged" "dist/amneziawg-linux-$arch-awg$line.tar.gz"
+              test "$(stat -c %a "$staged")" = 600
+            done
+          done
+          test "$(find "$work/stage" -type f | wc -l)" -eq 6
+          echo "PASS independently verified six real AWG archives; no test key or signature uploaded"
+
       - name: Upload unsigned AWG candidates
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -317,6 +343,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/SHA256SUMS
+            dist/awg-manifest.json
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
