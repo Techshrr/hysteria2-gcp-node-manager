@@ -18648,6 +18648,33 @@ atomic_write_mode() {
     fi
 }
 
+warp_private_input() {
+    local path="$1" owner links mode
+    [[ ! -L "$path" ]] || return 1
+    [[ -e "$path" ]] || return 0
+    [[ -f "$path" ]] || return 1
+    read -r owner links mode < <(stat -c '%u %h %a' -- "$path") || return 1
+    [[ "$owner" == "$EUID" && "$links" == 1 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$mode & 8#022) == 0 ))
+}
+warp_private_directory() {
+    local path="$1" owner mode
+    [[ ! -L "$path" ]] || return 1
+    [[ -e "$path" ]] || return 0
+    [[ -d "$path" ]] || return 1
+    read -r owner mode < <(stat -c '%u %a' -- "$path") || return 1
+    [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$mode & 8#022) == 0 ))
+}
+
+if ! warp_private_directory "$WG_DIR"; then
+    echo "WireGuard 配置目录所有者或权限不安全，拒绝安装。" >&2
+    exit 1
+fi
+for credential in "$WGCF_ACCT" "$WGCF_CONF" "$WG_DIR/wgcf-profile.conf" /root/wgcf-profile.conf "$WP_CFG"; do
+    warp_private_input "$credential" || { echo "WARP 凭据路径不安全，拒绝安装。" >&2; exit 1; }
+done
+
 ARCH=$(uname -m)
 case "$ARCH" in
     x86_64|amd64)   WG_A="amd64"; WP_A="amd64" ;;
@@ -18787,37 +18814,38 @@ if [ -L "$WG_DIR" ] || [ -L "$WGCF_ACCT" ] || [ -L "$WGCF_CONF" ] || [ -L "$WP_C
     echo "WireGuard 配置目录或文件不允许为符号链接" >&2
     exit 1
 fi
-mkdir -p "$WG_DIR"
-chmod 700 "$WG_DIR" 2>/dev/null || true
+mkdir -p "$WG_DIR" && warp_private_directory "$WG_DIR" && chmod 700 "$WG_DIR" || exit 1
 if [ ! -f "$WGCF_ACCT" ]; then
     log "匿名注册 Cloudflare WARP 设备..."
     WGCF_LOG=$(umask 077; mktemp)
     if ! (umask 077; "$WGCF_BIN" --config "$WGCF_ACCT" register --accept-tos >"$WGCF_LOG" 2>&1); then
-        tail -n 20 "$WGCF_LOG" >&2 || true
         rm -f "$WGCF_LOG"
-        echo "WARP 匿名注册失败" >&2
+        echo "WARP 匿名注册失败；请检查上游服务及网络（原始凭据日志不公开）。" >&2
         exit 1
     fi
     rm -f "$WGCF_LOG"
 fi
-chmod 600 "$WGCF_ACCT" 2>/dev/null || true
+warp_private_input "$WGCF_ACCT" && [[ -s "$WGCF_ACCT" ]] && chmod 600 "$WGCF_ACCT" || { echo "WARP 账户文件不安全或缺失。" >&2; exit 1; }
 if [ ! -f "$WGCF_CONF" ]; then
     WGCF_LOG=$(umask 077; mktemp)
     if ! (umask 077; cd "$WG_DIR" && "$WGCF_BIN" --config "$WGCF_ACCT" generate >"$WGCF_LOG" 2>&1); then
-        tail -n 20 "$WGCF_LOG" >&2 || true
         rm -f "$WGCF_LOG"
-        echo "WARP 配置生成失败" >&2
+        echo "WARP 配置生成失败（原始凭据日志不公开）。" >&2
         exit 1
     fi
     rm -f "$WGCF_LOG"
 fi
+for credential in "$WGCF_CONF" "$WG_DIR/wgcf-profile.conf" /root/wgcf-profile.conf; do
+    warp_private_input "$credential" || { echo "WARP 生成配置路径不安全。" >&2; exit 1; }
+done
 [ -f "${WG_DIR}/wgcf-profile.conf" ] && [ ! -f "$WGCF_CONF" ] && mv -f "${WG_DIR}/wgcf-profile.conf" "$WGCF_CONF"
 [ -f /root/wgcf-profile.conf ] && [ ! -f "$WGCF_CONF" ] && mv -f /root/wgcf-profile.conf "$WGCF_CONF"
 if [ ! -f "$WGCF_CONF" ]; then
     echo "未找到 wgcf 生成的 WireGuard 配置" >&2
     exit 1
 fi
-chmod 600 "$WGCF_CONF" 2>/dev/null || true
+warp_private_input "$WGCF_CONF" && [[ -s "$WGCF_CONF" ]] && chmod 600 "$WGCF_CONF" || { echo "WARP 配置文件不安全或缺失。" >&2; exit 1; }
+warp_private_input "$WP_CFG" || { echo "wireproxy 配置路径不安全。" >&2; exit 1; }
 
 WG_PRIV=$(awk '/^PrivateKey/{print $3; exit}' "$WGCF_CONF" | tr -d '\r')
 WG_PUB=$(awk -F'= ' '/^PublicKey/{print $2; exit}' "$WGCF_CONF" | tr -d '\r')

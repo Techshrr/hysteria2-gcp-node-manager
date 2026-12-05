@@ -5358,6 +5358,36 @@ install_warp_local_proxy() {
             return 1
         fi
     fi
+    warp_private_input() {
+        local path="$1" owner links mode
+        [[ ! -L "$path" ]] || return 1
+        [[ -e "$path" ]] || return 0
+        [[ -f "$path" ]] || return 1
+        read -r owner links mode < <(stat -c '%u %h %a' -- "$path") || return 1
+        [[ "$owner" == "$EUID" && "$links" == 1 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+        (( (8#$mode & 8#022) == 0 ))
+    }
+    warp_private_directory() {
+        local path="$1" owner mode
+        [[ ! -L "$path" ]] || return 1
+        [[ -e "$path" ]] || return 0
+        [[ -d "$path" ]] || return 1
+        read -r owner mode < <(stat -c '%u %a' -- "$path") || return 1
+        [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+        (( (8#$mode & 8#022) == 0 ))
+    }
+
+    # Check credential destinations before downloading or invoking wgcf.
+    if ! warp_private_directory "$WGCF_DIR"; then
+        log_err "WireGuard 配置目录所有者或权限不安全，拒绝安装。"
+        return 1
+    fi
+    for _wpath in "$WGCF_ACCT" "$WGCF_CONF" "$WGCF_DIR/wgcf-profile.conf" /root/wgcf-profile.conf /etc/wireguard/wp.conf; do
+        if ! warp_private_input "$_wpath"; then
+            log_err "WARP 凭据路径不安全，拒绝安装。"
+            return 1
+        fi
+    done
     WARP_SOCKS_PORT=19898
     WARP_SOCKS_ADDR="127.0.0.1:${WARP_SOCKS_PORT}"
 
@@ -5506,8 +5536,7 @@ install_warp_local_proxy() {
     fi
 
     # 3. 匿名注册 WARP 设备 (一次性)
-    mkdir -p "$WGCF_DIR"
-    chmod 700 "$WGCF_DIR" 2>/dev/null || true
+    mkdir -p "$WGCF_DIR" && warp_private_directory "$WGCF_DIR" && chmod 700 "$WGCF_DIR" || return 1
     # BUGFIX: wgcf generate 输出的 wgcf-profile.conf 总是写到 $HOME 不受 --config 控制,
     # 必须先 cd 到目标目录再用相对路径生成
     local _wgcf_log=""
@@ -5515,25 +5544,28 @@ install_warp_local_proxy() {
         log_step "匿名注册 Cloudflare WARP 设备 (无邮件/验证码)..."
         _wgcf_log=$(umask 077; mktemp)
         if ! (umask 077; "$WGCF_BIN" --config "$WGCF_ACCT" register --accept-tos >"$_wgcf_log" 2>&1); then
-            tail -n 20 "$_wgcf_log" >&2 || true
+            # wgcf may include account tokens or keys in diagnostic output.
             rm -f "$_wgcf_log"
-            log_err "WARP 匿名注册失败"
+            log_err "WARP 匿名注册失败；请检查上游服务及网络（原始凭据日志不公开）。"
             return 1
         fi
         rm -f "$_wgcf_log"
     fi
-    chmod 600 "$WGCF_ACCT" 2>/dev/null || true
+    warp_private_input "$WGCF_ACCT" && [[ -s "$WGCF_ACCT" ]] && chmod 600 "$WGCF_ACCT" || { log_err "WARP 账户文件不安全或缺失。"; return 1; }
     if [[ ! -f "$WGCF_CONF" ]]; then
         # cd 到 /etc/wireguard/ 后, generate 输出的 wgcf-profile.conf 也会在这里
         _wgcf_log=$(umask 077; mktemp)
         if ! (umask 077; cd "$WGCF_DIR" && "$WGCF_BIN" --config "$WGCF_ACCT" generate >"$_wgcf_log" 2>&1); then
-            tail -n 20 "$_wgcf_log" >&2 || true
             rm -f "$_wgcf_log"
-            log_err "WARP 配置生成失败"
+            log_err "WARP 配置生成失败（原始凭据日志不公开）。"
             return 1
         fi
         rm -f "$_wgcf_log"
     fi
+    # Recheck the generated paths before any rename or chmod.
+    for _wpath in "$WGCF_CONF" "$WGCF_DIR/wgcf-profile.conf" /root/wgcf-profile.conf; do
+        warp_private_input "$_wpath" || { log_err "WARP 生成配置路径不安全。"; return 1; }
+    done
     # 把 $HOME 残留的 wgcf-profile.conf 移过来 (兼容老版本 wgcf 行为)
     if [[ ! -f "$WGCF_CONF" && -f "/root/wgcf-profile.conf" ]]; then
         mv /root/wgcf-profile.conf "$WGCF_CONF"
@@ -5542,10 +5574,11 @@ install_warp_local_proxy() {
     if [[ -f "${WGCF_DIR}/wgcf-profile.conf" && ! -f "$WGCF_CONF" ]]; then
         mv "${WGCF_DIR}/wgcf-profile.conf" "$WGCF_CONF"
     fi
-    chmod 600 "$WGCF_CONF" 2>/dev/null || true
+    warp_private_input "$WGCF_CONF" && [[ -s "$WGCF_CONF" ]] && chmod 600 "$WGCF_CONF" || { log_err "WARP 配置文件不安全或缺失。"; return 1; }
 
     # 4. 生成 wireproxy 配置 (只暴露 socks5 在 127.0.0.1)
     WP_CFG="/etc/wireguard/wp.conf"
+    warp_private_input "$WP_CFG" || { log_err "wireproxy 配置路径不安全。"; return 1; }
     WG_PRIV=$(awk '/^PrivateKey/{print $3; exit}' "$WGCF_CONF" | tr -d '\r')
     WG_PUB=$(awk -F'= ' '/^PublicKey/{print $2; exit}' "$WGCF_CONF" | tr -d '\r')
     WG_EP=$(awk -F'= ' '/^Endpoint/{print $2; exit}' "$WGCF_CONF" | tr -d '\r')
