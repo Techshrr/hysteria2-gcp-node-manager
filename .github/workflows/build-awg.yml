@@ -35,6 +35,7 @@ on:
       - feat/gcp-accounting-foundation
     paths:
       - '.github/workflows/build-awg.yml'
+      - 'tests/gcp_awg_service_ci.sh'
     tags:
       - 'awg-v*'
 
@@ -396,10 +397,37 @@ jobs:
           retention-days: 7
           compression-level: 0
 
+  service-acceptance:
+    name: Isolated native signed AWG service lifecycle
+    needs: [package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout product source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned candidates from this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: UNSIGNED-awg-candidates-${{ github.sha }}
+          path: dist
+
+      - name: Verify checksums and exercise actual systemd AWG service
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          bash -n tests/gcp_awg_service_ci.sh
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            GITHUB_SHA="$GITHUB_SHA" /bin/bash tests/gcp_awg_service_ci.sh "$PWD" "$PWD/dist"
+
   # Development pushes cannot enter the historical publication path.
   release:
     name: Publish explicitly requested AWG release
-    needs: [package]
+    needs: [package, service-acceptance]
     runs-on: ubuntu-latest
     permissions:
       contents: write
