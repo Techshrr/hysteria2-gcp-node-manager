@@ -17,6 +17,14 @@
 
 不使用 Google OAuth、Compute API、Billing API、BigQuery，不读取服务账号 token。旧版网络等级记录保留为本机历史记录，不自动重新验证。管理员须自行核实实际网络等级变化；本机保护不是实际账单或跨项目额度保证。离线 SKU 工具仅保留为旧版兼容的独立命令行工具，不进入门户或保护流程，亦不是交付前置条件。
 
+### Google 服务网络流量的可选估算扣减
+
+默认仍使用原始物理网卡 TX 上限；不默认把任何 Google IP 或 ASN 当成明确免费流量。Google 的 [VM-to-Google service 定价](https://cloud.google.com/vpc/network-pricing#vm-to-google-service) 指定若干免费产品，而 [官方 IP 范围说明](https://cloud.google.com/vpc/docs/configure-private-google-access#ip-addr-defaults) 说明 goog.json 减去 cloud.json 仅是 Google 服务网络的 IP 范围，不是逐个免费产品或计费 SKU 的清单。
+
+有意接受网络级估算的管理员可在面板明确勾选「估算排除 Google 服务网络流量」。系统只下载 Google 公开 IPv4/IPv6 清单，排除客户云 IP 段，通过独立 nftables netdev 出站计数器和原始网卡 TX 增量计量。无需 Google 登录、服务账号、账单授权、流量内容检查或修改现有路由；不对未知、过期、重置、计量范围不一致的区间扣减。WARP 隧道外层和普通用户返回流量不按内层 Google 域名豁免。估算不证明实际费用为零，不能作为账单保证。选择严格模式仍计入全部原始 TX。
+
+估算模式需要 Linux 5.16+ 的 netdev egress 支持及 nft 命令；不可用时新增区间全部计入限额。公开清单最多使用 24 小时，独立计数器为非持久化、仅计数的内核对象；关闭模式后不使用该计数器，也不再启动新的清单刷新，已有被动计数表可能留存至重启。新估算状态使用 schema 3，旧版只接受 schema 2；回滚到不支持此状态的版本时启动保护将拒绝不兼容账本，不自动清零。真实账单及实际 GCP 主机网络行为尚未验收。
+
 ## ✨ 功能
 
 - **Hysteria 2 主协议**：官方二进制（amd64 / arm64 / armv7），默认开启端口跳跃（UDP 20000-40000）与 Salamander 混淆；证书支持自签、已有证书或域名自动申请 Let's Encrypt。

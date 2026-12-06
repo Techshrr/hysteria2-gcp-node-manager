@@ -50,6 +50,64 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 -m unittest discover -s tests -p 'test_gcp_*.py' -v
 
+      - name: Native Google-network counter in a disposable network namespace
+        run: |
+          set -euo pipefail
+          if ! command -v nft >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq nftables
+          fi
+          sudo -n unshare --net -- env PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+          import ipaddress
+          import json
+          import socket
+          import subprocess
+          import time
+          from gcp_node.sampling import _google_counter, _google_rules, _nft_run
+
+          def ip(*args):
+              return subprocess.run(['ip', *args], check=True, capture_output=True, text=True).stdout
+
+          # This namespace has only a veth pair and explicit fixture routes.
+          # No packets reach the public addresses or the runner's actual NIC.
+          ip('link', 'add', 'gcpv0', 'type', 'veth', 'peer', 'name', 'gcpv1')
+          ip('link', 'set', 'gcpv0', 'up')
+          ip('link', 'set', 'gcpv1', 'up')
+          ip('addr', 'add', '192.0.2.1/24', 'dev', 'gcpv0')
+          ip('-6', 'addr', 'add', '2001:db8::1/64', 'dev', 'gcpv0', 'nodad')
+          mac = json.loads(ip('-j', 'link', 'show', 'dev', 'gcpv1'))[0]['address']
+          for address in ('8.8.8.130', '8.8.8.1', '2001:4860:8000::130', '2001:4860::1'):
+              v6 = ':' in address
+              args = ('-6',) if v6 else ()
+              ip(*args, 'route', 'add', address + ('/128' if v6 else '/32'), 'dev', 'gcpv0')
+              ip(*args, 'neigh', 'replace', address, 'lladdr', mac, 'nud', 'permanent', 'dev', 'gcpv0')
+          assert not ip('route', 'show', 'default').strip()
+          assert not ip('-6', 'route', 'show', 'default').strip()
+          ranges = tuple(map(ipaddress.ip_network, ('8.8.8.128/25', '2001:4860:8000::/33')))
+          payload = _google_rules(['gcpv0'], ranges, epoch='1' * 32, expiry=int(time.time()) + 3600)
+          _nft_run('-f', '-', payload=payload)
+          def count():
+              record = _google_counter(['gcpv0'])
+              assert record is not None and record[0] == '1' * 32, record
+              return record[1][0]
+          def send(address):
+              with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket.SOCK_DGRAM) as s:
+                  assert s.sendto(b'x' * 512, (address, 12345)) == 512
+              time.sleep(0.05)
+          before = count()
+          send('8.8.8.130')
+          after4 = count()
+          assert after4 > before, (before, after4)
+          send('8.8.8.1')
+          assert count() == after4
+          send('2001:4860:8000::130')
+          after6 = count()
+          assert after6 > after4, (after4, after6)
+          send('2001:4860::1')
+          assert count() == after6
+          print('PASS isolated IPv4/IPv6 destination counters and nonmatching traffic')
+          PY
+
       - name: Product-owned installer and terminal upgrade regression
         env:
           PYTHONDONTWRITEBYTECODE: "1"

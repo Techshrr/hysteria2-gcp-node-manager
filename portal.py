@@ -3693,13 +3693,14 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         <button class="nq-ghost-btn" type="button" id="btn-gcp-refresh">🔄 刷新</button>
       </div>
       <div class="gcp-stats">
-        <div class="gcp-stat"><span>本机已用 TX</span><strong id="gcp-used">—</strong></div>
+        <div class="gcp-stat"><span>本机限额已计入</span><strong id="gcp-used">—</strong></div>
         <div class="gcp-stat"><span>本机上限</span><strong id="gcp-limit">195 GiB</strong></div>
         <div class="gcp-stat"><span>本机剩余</span><strong id="gcp-remaining">—</strong></div>
         <div class="gcp-stat"><span>网络等级</span><strong id="gcp-tier">未检查</strong></div>
       </div>
       <div class="gcp-progress-track"><div class="gcp-progress-fill" id="gcp-progress-bar" style="width:0%"></div></div>
       <div class="gcp-meta" id="gcp-meta">尚未识别实例或由管理员确认网络等级。</div>
+      <div class="gcp-meta" id="gcp-google-usage" role="status">原始 TX：— · Google 服务网络估算：—</div>
       <details class="gcp-settings">
         <summary>配置与操作</summary>
         <div class="gcp-form-grid">
@@ -3714,7 +3715,8 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
             <small>默认 195 GiB，留出安全余量；达到上限会停用全部对外代理服务。</small>
           </div>
         </div>
-        <p class="gcp-warning">重要：这是单台实例的原始出站 TX 保护，不是 GCP 账单账户剩余额度。不会扣除候选免费流量；不需要 Google 登录、服务账号权限或账单授权。网络等级由管理员在云控制台自行核实。</p>
+        <label class="gcp-field"><span><input id="gcp-google-estimate" type="checkbox"> 估算排除 Google 服务网络流量（可选）</span><small>仅依据公开 Google IP 清单减去客户云 IP 清单；不能证明每个目的服务均免费。默认关闭。缺失或异常计数的区间不扣减。</small></label>
+        <p class="gcp-warning">单台实例出站保护，不是 GCP 账单余额。无需 Google 登录或服务账号授权；网络等级由管理员自行核实。</p>
         <div class="gcp-actions">
           <button class="button" type="button" id="btn-gcp-check">识别实例并确认 Standard Tier</button>
           <button class="button primary" type="button" id="btn-gcp-enable">保存额度并启用保护</button>
@@ -20282,7 +20284,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 status['candidate_exempt_bytes'] = None
                 status['verified_billing_bytes'] = None
                 status['network_tier_source'] = 'local_record_not_live_verified'
-                status['warning'] = '本机原始 TX 保护，不代表 GCP 账单账户剩余额度；未扣除任何候选免费流量。'
+                status['warning'] = '本机原始 TX 保护，不代表 GCP 账单账户剩余额度；仅在明确选择估算模式时扣除本机 Google 服务网络估算值。'
                 return self.reply_json(200, {'ok': True, 'quota': status})
             except Exception as exc:
                 return self.reply_json(503, {'ok': False, 'error': 'GCP guard status unavailable: ' + type(exc).__name__})
@@ -20349,7 +20351,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 status['candidate_exempt_bytes'] = None
                 status['verified_billing_bytes'] = None
                 status['network_tier_source'] = 'local_record_not_live_verified'
-                status['warning'] = '本机原始 TX 保护，不代表 GCP 账单账户剩余额度；未扣除任何候选免费流量。'
+                status['warning'] = '本机原始 TX 保护，不代表 GCP 账单账户剩余额度；仅在明确选择估算模式时扣除本机 Google 服务网络估算值。'
                 return status
 
             try:
@@ -20392,6 +20394,8 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                         candidate = _gcp_build_config(
                             identity, tier, config['interfaces'],
                             limit_bytes=config['limit_bytes'], enabled=config['enabled'])
+                        if config.get('google_estimate_enabled', False):
+                            candidate['google_estimate_enabled'] = True
                         _gcp_save_config(GCP_QUOTA_CONFIG_PATH, candidate)
                     return self.reply_json(200, {'ok': True, 'quota': _status_payload(),
                                                   'message': 'GCP 实例已识别；网络等级仅为本机管理员记录，不调用云 API'})
@@ -20421,9 +20425,20 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     raw_limit = str(raw_limit).strip()
                     if not raw_limit.isascii() or not raw_limit.isdigit() or not 1 <= int(raw_limit) <= 1024:
                         return self.reply_json(400, {'ok': False, 'error': '限额必须为 1 至 1024 的整数 GiB'})
+                    raw_estimate = params.get('google_estimate', config.get('google_estimate_enabled', False))
+                    if raw_estimate is True or raw_estimate == 'true':
+                        estimate = True
+                    elif raw_estimate is False or raw_estimate == 'false':
+                        estimate = False
+                    else:
+                        return self.reply_json(400, {'ok': False, 'error': 'Google 服务网络估算开关不合法'})
                     candidate = dict(config)
                     candidate.update({'enabled': True, 'interfaces': sorted(interfaces),
                                       'limit_bytes': int(raw_limit) * _GCP_GIB})
+                    if estimate:
+                        candidate['google_estimate_enabled'] = True
+                    else:
+                        candidate.pop('google_estimate_enabled', None)
                     _gcp_validate_config(candidate)
                     ledger_path = GCP_QUOTA_STATE_DIR / 'ledger.json'
                     if not os.path.lexists(ledger_path) and (
@@ -20481,8 +20496,6 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 if not 0 < config['tier_checked_at'] <= int(time.time()):
                     _gcp_apply_suspension(True)
                     return self.reply_json(409, {'ok': False, 'error': '本机网络等级记录无效，拒绝重置账本'})
-                # A reset establishes a new baseline, not proof that the next
-                # sample or identity is safe. Release only after a durable poll.
                 _gcp_reset_state(config, GCP_QUOTA_STATE_DIR, confirmed=True)
                 _gcp_poll_once(GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR,
                                _gcp_apply_suspension, identity_reader=_gcp_worker_identity)

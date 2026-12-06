@@ -16,7 +16,7 @@ import tempfile
 from .accounting import CycleLedger, DEFAULT_LIMIT_BYTES, GIB
 from .compute_api import NetworkTierStatus
 from .discovery import ComputeIdentity
-from .sampling import CycleState, read_guard_sample
+from .sampling import CycleState, read_guard_sample, read_google_estimate_sample
 from .state_store import StateStore, poll
 
 MAX_CONFIG = 65536
@@ -90,10 +90,12 @@ def _validate_identity(identity):
 
 
 def validate_config(config):
-    if type(config) is not dict or set(config) != _CONFIG_FIELDS:
+    if type(config) is not dict or set(config) not in (_CONFIG_FIELDS, _CONFIG_FIELDS | {'google_estimate_enabled'}):
         raise ValueError('invalid GCP config schema')
     if type(config['schema']) is not int or config['schema'] != 1:
         raise ValueError('unsupported GCP config schema')
+    if type(config.get('google_estimate_enabled', False)) is not bool:
+        raise ValueError('Google network estimate opt-in must be boolean')
     if type(config['enabled']) is not bool:
         raise ValueError('enabled must be boolean')
     interfaces = config['interfaces']
@@ -237,6 +239,23 @@ def policy_transaction(config_path):
         os.close(fd)
 
 
+def _collect_sample(config, sample_reader, *, prepare=False):
+    if config.get('google_estimate_enabled', False) and sample_reader is read_guard_sample:
+        return read_google_estimate_sample(config['interfaces'], prepare=prepare)
+    return sample_reader(config['interfaces'])
+
+
+def _quota_used(config, state):
+    # The legacy candidate_tx field is never an exemption. Only the new
+    # explicitly opted-in, bracketed local network estimate is deductible.
+    estimated = state.google_estimated_tx if config.get('google_estimate_enabled', False) else 0
+    return state.ledger.raw_tx - estimated
+
+
+def _quota_trip(config, state):
+    return state.ledger.uncertain or _quota_used(config, state) >= config['limit_bytes']
+
+
 def startup_check(config_path, state_directory, *, sample_reader=read_guard_sample, clock=time.time):
     """Check a prospective current TX sample without rewriting the ledger.
 
@@ -261,18 +280,18 @@ def startup_check(config_path, state_directory, *, sample_reader=read_guard_samp
             raise RuntimeError('GCP durable collector sample is stale or invalid')
         if [row[0] for row in prior.sample.interfaces] != config['interfaces']:
             raise RuntimeError('GCP configured interfaces differ from ledger')
-        current = sample_reader(config['interfaces'])
+        current = _collect_sample(config, sample_reader)
         if not 0 <= int(clock()) - current.timestamp <= 10:
             raise RuntimeError('GCP startup sample is stale or invalid')
         if current == prior.sample:
             # An exact duplicate cannot prove new collector activity.
             raise RuntimeError('GCP startup sample did not advance')
         prospective = prior.advance(current)
-        if prospective.ledger.should_trip(config['limit_bytes']):
+        if _quota_trip(config, prospective):
             raise RuntimeError('GCP quota exceeded or continuity uncertain')
         if load_config(config_path) != config:
             raise RuntimeError('GCP policy changed during startup check')
-    return {'enabled': True, 'prospective_used_bytes': prospective.ledger.protective_tx,
+    return {'enabled': True, 'prospective_used_bytes': _quota_used(config, prospective),
             'limit_bytes': config['limit_bytes'], 'cycle': prospective.cycle}
 
 
@@ -324,7 +343,7 @@ def initialize_state(config, state_directory, *, sample_reader=read_guard_sample
                 raise FileExistsError('GCP ledger already exists; explicit safe reset is required')
         except FileNotFoundError:
             pass
-        sample = sample_reader(config['interfaces'])
+        sample = _collect_sample(config, sample_reader, prepare=True)
         state = CycleState(sample, CycleLedger())
         store.save(state)
     return state
@@ -351,7 +370,7 @@ def poll_once(config_path, state_directory, suspend_callback, *,
                 current = identity_reader()
                 if not identity_matches(current, config['identity']):
                     raise RuntimeError('GCP instance identity changed')
-            return sample_reader(config['interfaces'])
+            return _collect_sample(config, sample_reader, prepare=True)
 
         state = poll(StateStore(state_directory), collect)
     except Exception:
@@ -360,19 +379,22 @@ def poll_once(config_path, state_directory, suspend_callback, *,
         except Exception:
             pass
         raise
-    suspend_callback(state.ledger.should_trip(config['limit_bytes']))
+    suspend_callback(_quota_trip(config, state))
     return state
 
 
 def quota_status(config, state=None):
     validate_config(config)
     enabled = config['enabled']
+    estimate_enabled = config.get('google_estimate_enabled', False)
     if state is None:
         return {
             'enabled': enabled,
             'status': 'disabled' if not enabled else 'baseline_required',
             'tripped': enabled, 'uncertain': enabled,
             'used_bytes': None, 'remaining_bytes': None, 'percent': None,
+            'raw_tx_bytes': None, 'google_estimated_tx_bytes': None,
+            'google_estimate_enabled': estimate_enabled, 'google_estimate_available': False,
             'cycle': None, 'last_sample_at': None,
             'interfaces': list(config['interfaces']),
             'limit_bytes': config['limit_bytes'],
@@ -380,15 +402,19 @@ def quota_status(config, state=None):
             'tier_checked_at': config['tier_checked_at'],
             'identity': config['identity'],
         }
-    used = state.ledger.protective_tx
+    used = _quota_used(config, state)
     limit = config['limit_bytes']
     uncertain = state.ledger.uncertain
-    tripped = enabled and state.ledger.should_trip(limit)
+    tripped = enabled and _quota_trip(config, state)
     return {
         'enabled': enabled,
         'status': 'uncertain' if uncertain else ('tripped' if tripped else ('monitoring' if enabled else 'disabled')),
         'tripped': tripped, 'uncertain': uncertain,
         'used_bytes': used, 'remaining_bytes': max(0, limit - used),
+        'raw_tx_bytes': state.ledger.raw_tx,
+        'google_estimated_tx_bytes': state.google_estimated_tx,
+        'google_estimate_enabled': estimate_enabled,
+        'google_estimate_available': estimate_enabled and state.sample.google is not None,
         'percent': min(100.0, used * 100.0 / limit),
         'cycle': state.cycle, 'last_sample_at': state.sample.timestamp,
         'interfaces': list(config['interfaces']),
@@ -429,7 +455,7 @@ def read_status(config_path, state_directory, *, clock=time.time, boot_reader=_r
     except Exception:
         fresh = False
     if not fresh and result['status'] == 'monitoring':
-        result.update(status='evidence_stale', tripped=True, uncertain=True)
+        result.update(status='evidence_stale', tripped=True, uncertain=True, google_estimate_available=False)
     if result['uncertain']:
         result['remaining_bytes'] = None
     return result

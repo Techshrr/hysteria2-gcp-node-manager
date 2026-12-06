@@ -57,23 +57,41 @@ class StateStore:
         if len(data) > MAX_STATE:
             raise ValueError('state exceeds size limit')
         obj = json.loads(data, object_pairs_hook=_unique_object)
-        if type(obj) is not dict or set(obj) != {'schema', 'sample', 'ledger'} or type(obj['schema']) is not int or obj['schema'] != 2:
+        if (type(obj) is not dict or type(obj.get('schema')) is not int
+                or obj['schema'] not in (2, 3)
+                or set(obj) != ({'schema', 'sample', 'ledger'} if obj['schema'] == 2
+                                else {'schema', 'sample', 'ledger', 'google_estimated_tx'})):
             raise ValueError('unsupported state schema')
         sample, ledger = obj['sample'], obj['ledger']
-        if type(sample) is not dict or set(sample) != {'timestamp', 'boot_id', 'interfaces', 'monotonic_ns'}:
+        fields = {'timestamp', 'boot_id', 'interfaces', 'monotonic_ns'}
+        if obj['schema'] == 3:
+            fields.add('google')
+        if type(sample) is not dict or set(sample) != fields:
             raise ValueError('invalid sample schema')
         if type(ledger) is not dict or set(ledger) != {'raw_tx', 'candidate_tx', 'uncertain'}:
             raise ValueError('invalid ledger schema')
         if type(sample['interfaces']) is not list or any(type(r) is not list for r in sample['interfaces']):
             raise ValueError('invalid interface schema')
+        google = sample.get('google')
+        if google is not None:
+            if type(google) is not list or len(google) != 3 or any(type(row) is not list for row in google[1:]):
+                raise ValueError('invalid Google estimate evidence')
+            google = (google[0], tuple(google[1]), tuple(google[2]))
         return CycleState(Sample(sample['timestamp'], sample['boot_id'],
                                  tuple(tuple(r) for r in sample['interfaces']),
-                                 sample['monotonic_ns']), CycleLedger(**ledger))
+                                 sample['monotonic_ns'], google), CycleLedger(**ledger),
+                          obj.get('google_estimated_tx', 0))
 
     def save(self, state):
         if not isinstance(state, CycleState):
             raise ValueError('invalid cycle state')
-        payload = json.dumps({'schema': 2, 'sample': vars(state.sample), 'ledger': vars(state.ledger)}, sort_keys=True, separators=(',', ':')).encode('ascii')
+        sample = dict(vars(state.sample))
+        obj = {'schema': 2, 'sample': sample, 'ledger': vars(state.ledger)}
+        if state.sample.google is not None or state.google_estimated_tx:
+            obj.update(schema=3, google_estimated_tx=state.google_estimated_tx)
+        else:
+            sample.pop('google')
+        payload = json.dumps(obj, sort_keys=True, separators=(',', ':')).encode('ascii')
         if len(payload) > MAX_STATE:
             raise ValueError('state exceeds size limit')
         fd, temp = tempfile.mkstemp(prefix='.ledger-', dir=self.directory)

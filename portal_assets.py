@@ -5070,6 +5070,8 @@ const gcpEls = {
   progress: document.getElementById('gcp-progress-bar'),
   interfaces: document.getElementById('gcp-interfaces'),
   limitGiB: document.getElementById('gcp-limit-gib'),
+  googleEstimate: document.getElementById('gcp-google-estimate'),
+  googleUsage: document.getElementById('gcp-google-usage'),
   msg: document.getElementById('gcp-msg'),
   refresh: document.getElementById('btn-gcp-refresh'),
   check: document.getElementById('btn-gcp-check'),
@@ -5079,6 +5081,8 @@ const gcpEls = {
 };
 
 let gcpLimitDirty = false;
+let gcpEstimateDirty = false;
+if (gcpEls.googleEstimate) gcpEls.googleEstimate.addEventListener('change', () => { gcpEstimateDirty = true; });
 let gcpCanEnable = false;
 if (gcpEls.limitGiB) gcpEls.limitGiB.addEventListener('input', () => { gcpLimitDirty = true; });
 
@@ -5145,6 +5149,13 @@ function renderGcpQuota(q) {
   if (q.status === 'evidence_stale') meta += ' · 本机计量证据过期或主机已重启；可用余量未知';
   if (q.suspended === true) meta += ' · 当前存在 GCP 熔断原因；正常周期、提高额度或明确重置后按本机策略恢复';
   if (gcpEls.meta) gcpEls.meta.textContent = meta;
+  if (gcpEls.googleEstimate && !gcpEstimateDirty) gcpEls.googleEstimate.checked = q.google_estimate_enabled === true;
+  if (gcpEls.googleUsage) {
+    const estimated = q.google_estimate_enabled === true;
+    gcpEls.googleUsage.textContent = '原始 TX：' + gcpFmtBytes(q.raw_tx_bytes)
+      + ' · Google 服务网络估算：' + gcpFmtBytes(q.google_estimated_tx_bytes)
+      + (estimated ? (q.google_estimate_available ? '（估算扣减，非账单证明）' : '（新计数不可用，本区间不扣减）') : '（不扣减）');
+  }
   if (gcpEls.interfaces && !gcpEls.interfaces.value) {
     const available = Array.isArray(q.available_interfaces) ? q.available_interfaces : [];
     gcpEls.interfaces.value = ifaces || available.join(',');
@@ -5245,7 +5256,7 @@ if (gcpEls.enable) {
       confirmed = typeof showConfirm === 'function'
         ? await showConfirm({
             title: '保存 GCP 本机出站保护额度',
-            text: '按所选物理网卡原始 TX 计量。修改额度保留已有账本，不清零；达到上限或计量不确定时自动停服，控制中心仍可用。其他停用原因不会解除。',
+            text: '修改额度保留已有账本；达到上限或计量不确定时停服。' + (gcpEls.googleEstimate && gcpEls.googleEstimate.checked ? '已选择 Google 服务网络估算扣减：不是逐产品免费证明，可能与账单不同。' : '全部原始 TX 计入限额。'),
             icon: '⚠️', confirmText: '启用本机保护', isWarn: true
           })
         : window.confirm('启用后达到上限或计量不确定时将自动停止全部对外代理服务，是否继续？');
@@ -5256,9 +5267,11 @@ if (gcpEls.enable) {
     try {
       const result = await gcpPost('enable', {
         interfaces: gcpEls.interfaces ? gcpEls.interfaces.value.trim() : '',
-        limit_gib: gcpEls.limitGiB ? gcpEls.limitGiB.value.trim() : '195'
+        limit_gib: gcpEls.limitGiB ? gcpEls.limitGiB.value.trim() : '195',
+        google_estimate: gcpEls.googleEstimate && gcpEls.googleEstimate.checked ? 'true' : 'false'
       });
       gcpLimitDirty = false;
+      gcpEstimateDirty = false;
       gcpSetMsg(result.message || 'GCP 本机保护已启用', 'ok');
       await loadGcpQuota(false);
     } catch (err) { gcpSetMsg(err.message || String(err), 'err'); }
