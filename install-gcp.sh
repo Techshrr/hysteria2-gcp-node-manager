@@ -4,10 +4,10 @@ set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 readonly REPO=https://github.com/Techshrr/hysteria2-gcp-node-manager.git
-readonly COMMIT=e6580f3fccce4b72e223e7f532a52a2e1a2bef4b
+readonly COMMIT=3e095b9f1bacd769d5ed02a1f82026a4ed190c8b
 readonly VERSION=0.1.0.dev0
-readonly MANIFEST_SHA=450cc12dabcc44a9bf30e571f1859c6008999766b83edaabe6d07e80bc86e625
-readonly BUNDLE_SHA=5a89b6afb51901c23e7c715eaab6802fceeba8b06428269412250306232f1e2f
+readonly MANIFEST_SHA=c40bacce9a0084207ec2efa0ffa0591a28754fce44b9786fa8ec86a6284c9bf0
+readonly BUNDLE_SHA=e43f9bb575363efdb86999bdd5368173d699a68a24656320aa1301da71febc86
 apply=0
 isolated=0
 candidate=''

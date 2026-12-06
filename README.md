@@ -26,6 +26,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Techshrr/hysteria2-gcp-node-
 
 自动化隔离安装需显式传入 `--apply-fresh --isolated-host`；只校验可传 `--stage-only`。无需 Google 账号授权。
 
+开发分支入口固定到 `3e095b9f1bacd769d5ed02a1f82026a4ed190c8b`。该入口脚本的 SHA-256 为 `f147ea2da91f00f46a7717291417b75c0c0bd9a383734a28b6bc89b8b7882f88`。上面的 main 命令仍安装以下公开版本。
+
 ### 固定源码与验收
 
 - 独立版本：[e6580f3fccce4b72e223e7f532a52a2e1a2bef4b](https://github.com/Techshrr/hysteria2-gcp-node-manager/tree/e6580f3fccce4b72e223e7f532a52a2e1a2bef4b)
@@ -144,6 +146,14 @@ GCP foundation 工作流在同仓库开发分支 PR 测试通过后，单独检�
 ```
 
 已安装时第 1 / 4 项默认**沿用现有门户**，用户与控制台接入不受影响。
+
+运行下表命令前，进入与节点已安装版本一致的源码目录。公开入口的临时暂存目录可能在重启时清理。以本页 main 命令安装的版本为例：
+
+```bash
+git clone https://github.com/Techshrr/hysteria2-gcp-node-manager.git ~/hy2-manager
+git -C ~/hy2-manager checkout --detach e6580f3fccce4b72e223e7f532a52a2e1a2bef4b
+cd ~/hy2-manager
+```
 
 常用命令：
 

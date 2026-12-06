@@ -2,7 +2,7 @@ name: Independent candidate entry acceptance
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/gcp-accounting-foundation]
     paths:
       - 'install-gcp.sh'
       - 'README.md'
@@ -29,7 +29,7 @@ jobs:
       - name: Checkout pinned development candidate for independent reference
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: e6580f3fccce4b72e223e7f532a52a2e1a2bef4b
+          ref: 3e095b9f1bacd769d5ed02a1f82026a4ed190c8b
           path: candidate-reference
           fetch-depth: 1
           persist-credentials: false

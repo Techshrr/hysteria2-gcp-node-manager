@@ -14,9 +14,9 @@ import sys
 import tempfile
 
 
-PIN = 'e6580f3fccce4b72e223e7f532a52a2e1a2bef4b'
-MANIFEST = '450cc12dabcc44a9bf30e571f1859c6008999766b83edaabe6d07e80bc86e625'
-BUNDLE = '5a89b6afb51901c23e7c715eaab6802fceeba8b06428269412250306232f1e2f'
+PIN = '3e095b9f1bacd769d5ed02a1f82026a4ed190c8b'
+MANIFEST = 'c40bacce9a0084207ec2efa0ffa0591a28754fce44b9786fa8ec86a6284c9bf0'
+BUNDLE = 'e43f9bb575363efdb86999bdd5368173d699a68a24656320aa1301da71febc86'
 
 
 def require(value, message):
