@@ -4,6 +4,7 @@ No WARP registration, Cloudflare credentials, public proxy listener, kernel
 WireGuard dependency, external data-plane destination or production resources.
 All peer traffic runs in two private network namespaces without default routes.
 """
+import argparse
 import base64
 import hashlib
 import os
@@ -173,19 +174,27 @@ HTTPServer(('127.0.0.1', 18081), Handler).serve_forever()
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--expected-arch', choices=('amd64', 'arm64'), default='amd64')
+    parser.add_argument('--native-only', action='store_true')
+    args = parser.parse_args()
     if (os.environ.get('GITHUB_ACTIONS') != 'true' or
             os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted' or os.geteuid() != 0 or
-            not Path('/run/systemd/system').is_dir() or sig.warp_native_arch() != 'amd64'):
-        raise SystemExit('requires disposable hosted AMD64 Linux runner')
+            not Path('/run/systemd/system').is_dir()):
+        raise SystemExit('requires disposable hosted root Linux runner')
+    native_arch = sig.warp_native_arch()
+    if native_arch != args.expected_arch:
+        raise SystemExit('native WARP runner architecture mismatch')
     with tempfile.TemporaryDirectory(prefix='hy2-warp-transport-') as directory:
         root = Path(directory)
-        for arch in sig.WARP_PINS:
+        arches = (native_arch,) if args.native_only else tuple(sig.WARP_PINS)
+        for arch in arches:
             node, binary = root / ('node-' + arch), root / ('bin-' + arch)
             node.mkdir(mode=0o700)
             binary.mkdir(mode=0o700)
             sig.ensure_warp_dependencies(node, binary, arch)
-            print('PASS six-asset pinned selection, ELF and publication: ' + arch, flush=True)
-            if arch == 'amd64':
+            print('PASS pinned selection, ELF and publication: ' + arch, flush=True)
+            if arch == native_arch:
                 # wgcf's pinned Cobra root has no --version flag. Help does
                 # not register a device or read/write account configuration.
                 wgcf_help = cmd(str(binary / 'wgcf'), '--help')
@@ -200,6 +209,7 @@ def main():
             work = root / ('transport-' + str(i))
             work.mkdir(mode=0o700)
             communication(native, work, source)
+        print('PASS native WARP end-to-end fixture architecture=' + native_arch, flush=True)
 
 
 if __name__ == '__main__':

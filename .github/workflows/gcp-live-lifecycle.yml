@@ -24,12 +24,19 @@ permissions:
 
 jobs:
   real-lifecycle:
-    name: Signed node acceptance (${{ matrix.mode }})
+    name: Signed node acceptance (${{ matrix.mode }} / ${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
         mode: [lifecycle, fresh-current, gost-security, xray-security, singbox-security]
-    runs-on: ubuntu-24.04
+        arch: [amd64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - mode: lifecycle
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
       - name: Checkout immutable development source
@@ -37,6 +44,28 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Confirm native host architecture and prerequisites
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          case "$(uname -m)/$EXPECTED_ARCH" in
+            x86_64/amd64|aarch64/arm64) ;;
+            *) echo "Native architecture mismatch" >&2; exit 1 ;;
+          esac
+          test -d /run/systemd/system
+          for tool in python3 openssl nft ip ss curl systemctl; do
+            command -v "$tool" >/dev/null
+          done
+          echo "PASS native $EXPECTED_ARCH runner prerequisites"
+
+      - name: Native ARM64 WARP dependency and real isolated transport
+        if: matrix.arch == 'arm64'
+        run: |
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            /usr/bin/python3 -I -B "$PWD/tests/gcp_warp_transport_ci.py" --expected-arch arm64 --native-only
+
       - name: Build and sign two real source releases with disposable test key
         shell: bash
         run: |
@@ -75,6 +104,7 @@ jobs:
           # creates an ingress fence before installing any network service.
           sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
             GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            HY2_CI_EXPECTED_ARCH="${{ matrix.arch }}" \
             HY2_CI_REALITY_TLS_FIXTURE="$work/reality-tls-fixture" \
             HY2_CI_BROWSER_USER="$browser_user" HY2_CI_CHROME="$chrome" \
             HY2_CI_CHROMEDRIVER="$chromedriver" \

@@ -311,6 +311,14 @@ jobs:
             done
           done
 
+      - name: Install ARMv7 userspace emulator (CI only)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+          test -x /usr/bin/qemu-arm
+          /usr/bin/qemu-arm --version
+
       - name: Verify independent AWG signature and offline archive staging
         shell: bash
         run: |
@@ -336,6 +344,10 @@ jobs:
           done
           test "$(find "$work/stage" -type f | wc -l)" -eq 6
           echo "PASS independently verified six real AWG archives; no test key or signature uploaded"
+          # Exercise the same independently verified ARMv7 candidates under
+          # userspace emulation, as an unprivileged runner. No kernel or service
+          # acceptance is inferred from these checks.
+          python3 -I -B tests/gcp_armv7_smoke_ci.py "$work/stage"
 
       - name: Exercise real signed AWG installer binary acquisition (private fixture)
         shell: bash
@@ -398,9 +410,17 @@ jobs:
           compression-level: 0
 
   service-acceptance:
-    name: Isolated native signed AWG service lifecycle
+    name: Isolated native signed AWG service lifecycle (${{ matrix.arch }})
     needs: [package]
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -422,7 +442,8 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS)
           bash -n tests/gcp_awg_service_ci.sh
           sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
-            GITHUB_SHA="$GITHUB_SHA" /bin/bash tests/gcp_awg_service_ci.sh "$PWD" "$PWD/dist"
+            GITHUB_SHA="$GITHUB_SHA" HY2_CI_EXPECTED_ARCH="${{ matrix.arch }}" \
+            /bin/bash tests/gcp_awg_service_ci.sh "$PWD" "$PWD/dist"
 
   # Development pushes cannot enter the historical publication path.
   release:

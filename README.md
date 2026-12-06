@@ -271,3 +271,8 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 安装只有在通过本机 SOCKS5、强制禁用 NO_PROXY 绕行的 HTTPS Cloudflare trace 明确返回唯一的 `warp=on` 或 `warp=plus` 后才继续。普通 HTTP 成功不算 WARP 出口验收。CI 使用两台本机隔离网络命名空间中的真实 wireproxy 对端测试双栈流量，不使用生产账号、不进行 Cloudflare 注册，因此不能代替真实 Cloudflare 出口实测。
 
 异常中断时不得直接删除恢复目录。可信独立源码中的 `python3 tools/recover_warp.py` 默认只检查待恢复操作类型；在明确授权的隔离主机中，停止其他维护操作、核对现场后，可显式运行 `sudo python3 tools/recover_warp.py --apply-rollback --isolated-host --reviewed-evidence`。执行器持有核心共享锁，按保留记录回滚未提交的依赖发布、凭据硬链接、运行时配置/单元或新格式旧出站迁移；已提交依赖只完成清理。恢复证据改名保存在私有目录，禁止外传或直接清除。不处理归属不明、旧格式无完整记录、多事务并存、原始失败状态或外部修改的文件；不会撤销远端 wgcf 注册。恢复工具在独立审阅的研发源码中提供，当前仍不随既有签名产品包分发；不启用无人值守开机恢复，不允许生产安装或运行恢复测试。正式交付前需通过新 CI 和获授权真实环境验收。
+
+
+### 跨架构验收矩阵（开发阶段）
+
+在现有 GitHub Actions 工作流增加 Ubuntu 24.04 原生 ARM64 验收：真实签名节点安装、升级、回退、门户 HTTP 管理、真实 Hysteria 连接，以及两套 WARP 配置的独立双栈本地隧道；AWG 2/3 复用同一构建的签名测试候选包，执行原生 ARM64 服务、双向传输、保护规则及回滚。原 AMD64 测试保留。ARMv7 新增 QEMU Cortex-A15 用户态命令、AWG 密钥生成/推导与固定 WARP 依赖可执行性检查，不能替代原生 ARMv7 主机的内核、systemd、完整节点和网络验收。所有结果以 Actions 实际日志为准。无生产签名、发布或外部 WARP 注册；QEMU 仅为 CI 依赖，不进入节点运行环境。

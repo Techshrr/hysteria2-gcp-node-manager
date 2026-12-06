@@ -326,7 +326,8 @@ WARP_MAX_BINARY = 64 * 1024 * 1024
 def warp_native_arch():
     value = platform.machine().lower()
     arch = {'x86_64': 'amd64', 'amd64': 'amd64', 'aarch64': 'arm64',
-            'arm64': 'arm64', 'armv7l': 'armv7', 'armv7': 'armv7'}.get(value)
+            'arm64': 'arm64', 'armv7l': 'armv7', 'armv7': 'armv7',
+            'armhf': 'armv7'}.get(value)
     if arch is None:
         raise ValueError('unsupported WARP architecture')
     return arch

@@ -5,7 +5,16 @@ set -Eeuo pipefail
 umask 077
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && "$EUID" == 0 ]] ||
     { echo "Requires a disposable hosted root runner" >&2; exit 2; }
-[[ $# == 2 && "$(uname -m)" == x86_64 && -d /run/systemd/system ]] || exit 2
+[[ $# == 2 && -d /run/systemd/system ]] || exit 2
+case "$(uname -m)" in
+    x86_64) native_arch=amd64 ;;
+    aarch64) native_arch=arm64 ;;
+    *) echo "Unsupported native AWG CI runner architecture" >&2; exit 2 ;;
+esac
+[[ "$native_arch" == "${HY2_CI_EXPECTED_ARCH:-amd64}" ]] || {
+    echo "Native AWG runner architecture mismatch" >&2; exit 2;
+}
+echo "RUN native AWG architecture=$native_arch"
 repo="$(realpath -e -- "$1")"
 dist="$(realpath -e -- "$2")"
 cd "$repo"
@@ -566,7 +575,7 @@ for line in 2 3; do
     [[ "$(awg show awg0 peers)" == "$pub" ]]
 
     phase="awg$line tampered archive rollback"
-    archive="$node/awg-release/amneziawg-linux-amd64-awg$line.tar.gz"
+    archive="$node/awg-release/amneziawg-linux-$native_arch-awg$line.tar.gz"
     cp "$archive" "$work/good.tar.gz"
     printf 'invalid' >> "$archive"
     if run_ctl update --line "$line"; then exit 1; fi
@@ -598,7 +607,7 @@ for line in 2 3; do
         [[ ! -e "/usr/local/bin/$bin" ]]
     done
     check_fence
-    echo "PASS AWG $line native signed install, peer lifecycle, same-line update, tamper rollback, stop/start and uninstall"
+    echo "PASS AWG $line native signed install, peer lifecycle, same-line update, tamper rollback, stop/start and uninstall ($native_arch)"
 done
 phase=cleanup
 rm -rf -- "$node"

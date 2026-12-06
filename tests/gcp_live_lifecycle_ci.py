@@ -1805,6 +1805,11 @@ def main():
             'authorized GitHub-hosted root runner required')
     require(len(sys.argv) == 7 and Path('/run/systemd/system').is_dir(), 'invalid CI runtime')
     repo, old_path, new_path, public_path, version, mode = sys.argv[1:]
+    expected_arch = os.environ.get('HY2_CI_EXPECTED_ARCH', 'amd64')
+    actual_arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(os.uname().machine)
+    require(actual_arch is not None and actual_arch == expected_arch,
+            'native signed lifecycle architecture mismatch')
+    print('RUN native signed lifecycle architecture=' + actual_arch, flush=True)
     require(mode in ('lifecycle', 'fresh-current', 'gost-security', 'xray-security', 'singbox-security'), 'invalid test mode')
     sys.path.insert(0, str(Path(repo).resolve(strict=True)))
     from gcp_node.release_install import supervised_install, check_fresh_host, RECEIPT
@@ -1940,11 +1945,14 @@ def main():
                 phase = label + ': real connection and authentication'
                 test_real_connection(root, work, label)
                 if label == 'upgrade':
+                    if actual_arch == 'arm64':
+                        phase = 'native ARM64 real portal HTTP management'
+                        exercise_portal_http(root)
                     phase = 'encrypted backup and configuration recovery'
                     exercise_data_recovery(maintenance, candidate, version, root, work, before)
                     phase = 'restricted customer migration'
                     exercise_customer_migration(maintenance, candidate, version, root, work, before)
-            print('PASS real signed installation, upgrade and rollback lifecycle', flush=True)
+            print('PASS real signed installation, upgrade and rollback lifecycle (' + actual_arch + ')', flush=True)
             # Reinstall the current signed code before injecting an intentionally
             # unrecoverable test fault. Leave it stopped for runner disposal.
             phase = 'GCP fault acceptance: enter maintenance'
