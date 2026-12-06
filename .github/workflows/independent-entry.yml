@@ -1,0 +1,42 @@
+name: Independent candidate entry acceptance
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'install-gcp.sh'
+      - 'README.md'
+      - 'tests/independent_entry_ci.py'
+      - '.github/workflows/independent-entry.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: independent-entry-acceptance
+  cancel-in-progress: true
+
+jobs:
+  isolated-entry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout entry
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Checkout pinned development candidate for independent reference
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: 724961c3e8d1d6b0964376fc95facca632d754e2
+          path: candidate-reference
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify homepage digest, offline staging and real online isolated installation
+        run: |
+          set -euo pipefail
+          bash -n install-gcp.sh
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            /usr/bin/python3 -I -B "$PWD/tests/independent_entry_ci.py" "$PWD"

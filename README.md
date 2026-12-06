@@ -8,6 +8,31 @@
 
 基于 **Hysteria 2** 官方服务端的独立节点管理项目，保留上游 Web 控制台、多用户管理与集群接入，针对高丢包与 UDP QoS 环境做了优化。
 
+## 安装（仅限全新隔离测试机）
+
+支持 Debian / Ubuntu systemd 环境。需预装 Git、Python 3、OpenSSL、curl 与 sha256sum。若缺少，在测试机上通过系统包管理器安装。以下已经通过真实在线安装验收的入口会从 **Techshrr/hysteria2-gcp-node-manager** 获取固定提交，验证候选包摘要及每个文件，并使用既有签名安装监督器。
+
+以 root 在明确授权的全新隔离测试机执行：
+
+```bash
+installer=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Techshrr/hysteria2-gcp-node-manager/main/install-gcp.sh -o "$installer" && printf '%s  %s\n' 'f9c6b44f8baae59ef2ba5809a99621bff57918030e3022460190146079cf8270' "$installer" | sha256sum -c - && bash "$installer" --apply-fresh --isolated-host
+```
+
+若仅检查和暂存，去掉末尾的两个参数即可；默认不会修改系统服务。脚本使用本机临时测试签名，不是所有者的正式发行签名，不保留测试私钥。已存在的节点拒绝覆盖安装。不得用于生产节点。
+
+### 固定源码与验收
+
+- 独立版本：[724961c3e8d1d6b0964376fc95facca632d754e2](https://github.com/Techshrr/hysteria2-gcp-node-manager/tree/724961c3e8d1d6b0964376fc95facca632d754e2)
+- [完整功能与技术说明](https://github.com/Techshrr/hysteria2-gcp-node-manager/blob/724961c3e8d1d6b0964376fc95facca632d754e2/README.md)
+- [独立签名安装与维护交接](https://github.com/Techshrr/hysteria2-gcp-node-manager/blob/724961c3e8d1d6b0964376fc95facca632d754e2/docs/operator-install.md)
+- [GCP 专项及候选构建](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47621030887)
+- [全量回归](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47621030900)
+- [隔离实机生命周期](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47621028234)
+
+若已下载该次构建的候选 ZIP，将其中 manifest.json 与 bundle.zip 放入同一私有目录，并向已校验的 install-gcp.sh 传入 --candidate-dir /实际目录，可完全离线完成校验和暂存。
+
+[查看交付验收与尚存限制](docs/acceptance.md)
+
 ## GCP 本机流量保护（无需 Google 账号授权）
 
 1. 在自己的 Google Cloud 控制台自行核实实例的外部网络等级为 Standard；不要向本系统提交任何 Google 密码、OAuth 令牌、服务账号密钥或账单资料。
@@ -40,11 +65,11 @@
 - **集群节点**：内置 REST API，可接入 Teyir 控制台或发卡商城，支持整机流量超额停用 / 恢复。
 - **安全下载**：所有核心都从官方发布下载并校验 SHA256；面板与脚本更新先锁定到具体 commit 并逐文件核对，失败不会覆盖现有版本，更新后健康检查不过会自动回滚。
 
-## 安装与发布（开发阶段）
+## 完整签名发行与维护（开发阶段）
 
 操作人员请参阅 [独立安装与签名交接](docs/operator-install.md)。此文档使用现有签名入口，不依赖上游一键安装脚本或 Google 账户授权。
 
-**本项目尚无可用于生产的一键安装命令。** 仓库已公开，但独立发布仍不得依赖未验签的 raw/CDN 地址；不使用上游安装入口，不把长期 GitHub 写权限令牌放在节点上。
+**本项目已有独立测试安装入口，但尚无可用于生产的一键安装命令。** 仓库已公开，但独立发布仍不得依赖未验签的 raw/CDN 地址；不使用上游安装入口，不把长期 GitHub 写权限令牌放在节点上。
 
 独立发布设计：固定提交构建 ZIP 和清单，使用离线签名密钥签署清单；节点从独立可信渠道获得验证器、公钥及其固定指纹，先验签，再逐文件验 SHA-256。只在完整验收后的正式发布流程中执行安装或升级。
 
