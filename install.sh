@@ -7553,6 +7553,16 @@ uninstall_all() {
             log_err "Hysteria 2 主体已清理，但 WARP 资产保留，卸载未全部完成。"
             return 1
         fi
+        local manager_source
+        manager_source="$(dirname -- "${BASH_SOURCE[0]}")"
+        if [[ -f "$manager_source/gcp_node/release_update.py" ]]; then
+            systemctl daemon-reload || return 1
+            python3 -I -B -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from gcp_node.release_update import remove_uninstalled_unit_gates
+remove_uninstalled_unit_gates()' "$manager_source" || return 1
+            systemctl daemon-reload || return 1
+        fi
         log_info "Hysteria 2 已彻底卸载完成！"
         if declare -F release_installer_core_lock >/dev/null 2>&1; then
             release_installer_core_lock

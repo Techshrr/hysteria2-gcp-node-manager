@@ -13,6 +13,30 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class FreshInstallTests(unittest.TestCase):
+    def test_uninstall_cleans_only_known_overrides_of_removed_units(self):
+        from gcp_node.release_update import DROPIN, PROXY_DROPIN_DATA, remove_uninstalled_unit_gates
+        with tempfile.TemporaryDirectory() as d:
+            parent = Path(d) / 'gost.service.d'
+            parent.mkdir()
+            gate = parent / DROPIN
+            gate.write_bytes(PROXY_DROPIN_DATA)
+            gate.chmod(0o644)
+            def status(*args):
+                return subprocess.CompletedProcess(args, 0, stdout=state)
+            state = 'loaded'
+            remove_uninstalled_unit_gates(Path(d), status)
+            self.assertTrue(gate.exists())
+            state = 'not-found'
+            foreign = parent / 'operator.conf'
+            foreign.touch()
+            gate.write_bytes(b'custom override')
+            with self.assertRaises(ValueError):
+                remove_uninstalled_unit_gates(Path(d), status)
+            self.assertTrue(gate.exists())
+            gate.write_bytes(PROXY_DROPIN_DATA)
+            remove_uninstalled_unit_gates(Path(d), status)
+            self.assertEqual(list(parent.iterdir()), [foreign])
+
     def test_uninstall_residue_is_reusable_only_with_safe_uncontended_lock(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

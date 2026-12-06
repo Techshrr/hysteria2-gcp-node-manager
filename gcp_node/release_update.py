@@ -368,6 +368,29 @@ def _must_run(run, *args):
     return result
 
 
+def remove_uninstalled_unit_gates(units_root=Path('/etc/systemd/system'), run=_systemctl):
+    """Remove our exact gate files only after systemd confirms the unit is gone."""
+    _directory(units_root)
+    for unit in (*UNITS, SELFHEAL_UNIT):
+        parent = units_root / (unit + '.d')
+        if not os.path.lexists(parent):
+            continue
+        _directory(parent)
+        status = run('show', '--property=LoadState', '--value', unit)
+        if status.stdout.strip() != 'not-found' or os.path.lexists(units_root / unit):
+            continue
+        for filename, recognized in ((DROPIN, (DROPIN_DATA, LEGACY_PROXY_DROPIN_DATA, PROXY_DROPIN_DATA)),
+                                     (GCP_START_DROPIN, (GCP_START_DATA, GCP_OPTIONAL_START_DATA))):
+            path = parent / filename
+            if os.path.lexists(path):
+                data, mode = _read(path, 4096)
+                if mode != 0o644 or data not in recognized:
+                    raise ValueError('unrecognized service override: ' + str(path))
+                path.unlink()
+        if not any(parent.iterdir()):
+            parent.rmdir()
+
+
 def offline_validate(root):
     """Check the exact on-disk Python bundle in an isolated process, no service start."""
     code = (
