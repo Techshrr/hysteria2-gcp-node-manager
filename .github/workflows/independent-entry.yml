@@ -29,11 +29,11 @@ jobs:
       - name: Checkout pinned development candidate for independent reference
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: 724961c3e8d1d6b0964376fc95facca632d754e2
+          ref: e6580f3fccce4b72e223e7f532a52a2e1a2bef4b
           path: candidate-reference
           fetch-depth: 1
           persist-credentials: false
-      - name: Verify homepage digest, offline staging and real online isolated installation
+      - name: Verify one-command menu, offline staging and real online isolated installation
         run: |
           set -euo pipefail
           bash -n install-gcp.sh

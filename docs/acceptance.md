@@ -32,3 +32,10 @@
 真实 GCP 主机、实际云计费结果、外部 WARP 公网出口、真实断电及双主机迁移仍未被上述测试覆盖。不能据此承诺免计费或全部生产场景可靠。无需为这些未授权环境创建资源；不将可选账单管理列为发布前置功能。
 
 当前整合提交保留前述已验证运行时与入口代码，合并默认分支文档与测试。整合提交本身需以新 CI 的实际结果为准。正式主分支合并及生产发行签名由所有者审批；不以 CI 通过替代发布授权。
+
+
+## 最新候选与快捷入口（2026-12-06）
+
+包含归属及面板文案修正的固定候选 `e6580f3fccce4b72e223e7f532a52a2e1a2bef4b` 已通过 [完整回归](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47662763446)、[GCP 专项](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47662763253) 与 [签名生命周期](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47662758281)。[实际构建产物](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47662763253/artifacts/15993132286) 已在独立环境核对 ZIP 摘要、manifest、全部 30 个文件。当前固定候选 manifest SHA-256 为 `450cc12dabcc44a9bf30e571f1859c6008999766b83edaabe6d07e80bc86e625`，bundle SHA-256 为 `5a89b6afb51901c23e7c715eaab6802fceeba8b06428269412250306232f1e2f`。
+
+默认分支 `d763fea52c06f9bb4f0614e5fc0b61192f322936` 将入口简化为交互式单行命令，内置固定候选校验与显式安装选择，未改变运行时安全门禁。新增入口真实安装测试尚待该提交 CI 结果；此前成功的入口验收使用旧的候选与显式安装参数。未来只有运行时候选经过实际验收后才更新固定提交；不因文档整合产生无限重建或重复切换入口。快捷命令依赖入口的 HTTPS/仓库信任，独立摘要核验仍可选。生产发行、真实 GCP 主机和实际计费仍未验收。
