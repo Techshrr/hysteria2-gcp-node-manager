@@ -1453,6 +1453,11 @@ def exercise_portal_http(root):
         (access['username'] + ':' + access['password']).encode('utf-8')).decode('ascii')
 
     def request(method, path, *, body=None, headers=None, timeout=8):
+        # The product limits ordinary web requests to 50 per rolling second.
+        # This sequential functional acceptance is not a load test; allow
+        # at most 20 requests per second, leaving headroom for other local
+        # probes. Do not retry HTTP 429 or weaken any status assertions.
+        time.sleep(0.05)
         connection = http.client.HTTPConnection('127.0.0.1', portal['port'], timeout=timeout)
         try:
             connection.request(method, path, body=body, headers=headers or {})
