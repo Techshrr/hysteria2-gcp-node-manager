@@ -1447,6 +1447,7 @@ def exercise_portal_http(root):
     access = read_json(root, 'portal-access.json')
     prefix = '/' + portal['token'] + '/'
     quota_path = prefix + 'gcp-traffic-quota'
+    local_quota_path = prefix + 'node-traffic-quota'
     proxy_path = prefix + 'proxy-services'
     credentials = base64.b64encode(
         (access['username'] + ':' + access['password']).encode('utf-8')).decode('ascii')
@@ -1462,7 +1463,7 @@ def exercise_portal_http(root):
         finally:
             connection.close()
 
-    for path in (quota_path, proxy_path):
+    for path in (quota_path, local_quota_path, proxy_path):
         code, _, _ = request('GET', path)
         require(code == 401, 'anonymous management read was not denied')
         code, _, _ = request('GET', path, headers={'Authorization': 'Basic invalid'})
@@ -1483,7 +1484,7 @@ def exercise_portal_http(root):
     for attr in ('HttpOnly', 'SameSite=Strict', 'Secure', 'Path=' + prefix):
         require(attr in cookie, 'session cookie attribute missing')
     session = {'Cookie': cookie.split(';', 1)[0]}
-    for path in (quota_path, proxy_path):
+    for path in (quota_path, local_quota_path, proxy_path):
         code, headers, payload = request('GET', path, headers=session)
         require(code == 200 and json.loads(payload)['ok'] is True,
                 'authenticated management read failed')
@@ -1502,6 +1503,24 @@ def exercise_portal_http(root):
     require(not os.path.lexists(root / 'gcp-node-manager.json') and
             not os.path.lexists(root / 'gcp-node-manager-state'),
             'invalid request unexpectedly created GCP policy')
+    # An unverified GCP instance cannot be enabled by bypassing the disabled UI.
+    code, _, _ = request('POST', quota_path,
+                         body=urlencode({'action': 'enable', 'interfaces': 'lo', 'limit_gib': '195'}),
+                         headers=dict(session, **{'Content-Type': 'application/x-www-form-urlencoded'}))
+    require(code == 409, 'unverified GCP activation was not refused')
+    require(not os.path.lexists(root / 'gcp-node-manager.json') and
+            not os.path.lexists(root / 'gcp-node-manager-state'),
+            'rejected GCP activation created policy or ledger')
+    # Verify actual signed update policy, including forced version dispatch.
+    # Read-only version checks may fetch official upstream core metadata;
+    # this assertion never requires a particular latest core version.
+    from gcp_node.release_update import MANAGED
+    code_before = {name: hashlib.sha256((root / name).read_bytes()).digest() for name in MANAGED}
+    code, _, _ = request('POST', prefix + 'do-upgrade', body='target=portal',
+                         headers=dict(session, **{'Content-Type': 'application/x-www-form-urlencoded'}))
+    require(code == 409, 'signed node accepted legacy online update')
+    require(code_before == {name: hashlib.sha256((root / name).read_bytes()).digest()
+                           for name in MANAGED}, 'rejected update changed signed files')
     # Exercise actual management mutations on the disposable current node.
     # Do not persist any fixture credentials in CI output, and do not mutate
     # the administrator or any production account.
@@ -1679,6 +1698,19 @@ def exercise_portal_browser(root):
     def exists(selector):
         return script('return document.querySelector(arguments[0]) !== null;', selector) is True
 
+    def visible(selector):
+        return script('const e=document.querySelector(arguments[0]); '
+                      'return !!e && e.getClientRects().length>0;', selector) is True
+
+    def select_value(selector, value):
+        # Set the actual select via its native option and change event, just
+        # as a keyboard selection would; verify the accepted option first.
+        require(script('const e=document.querySelector(arguments[0]); '
+                       'if(!e || !Array.from(e.options).some(o=>o.value===arguments[1])) return false; '
+                       'e.value=arguments[1]; e.dispatchEvent(new Event("change",{bubbles:true})); '
+                       'return e.value===arguments[1];', selector, value) is True,
+                'browser select option unavailable')
+
     def wait_element(selector, label):
         wait_for(lambda: exists(selector), label, timeout=30)
 
@@ -1731,6 +1763,18 @@ def exercise_portal_browser(root):
                 user['status'] == 'active' and user['limit_bytes'] == 1024**3,
                 'browser creation did not persist customer')
 
+        phase = 'desktop user search and status filtering'
+        row = 'tr:has(' + user_button + ')'
+        fill('#user-search', 'not-found-ci-fixture')
+        wait_for(lambda: not visible(row), 'search excludes fixture customer')
+        fill('#user-search', uid)
+        wait_for(lambda: visible(row), 'search locates fixture customer')
+        select_value('#user-filter', 'inactive')
+        wait_for(lambda: not visible(row), 'inactive filter excludes active fixture')
+        select_value('#user-filter', 'active')
+        wait_for(lambda: visible(row), 'active filter restores fixture')
+        select_value('#user-filter', 'all')
+        action('POST', element('#user-search') + '/clear', {})
         phase = 'desktop customer connection modal'
         click(user_button)
         wait_element('#user-modal.show #um-uri', 'real asynchronous connection modal')
@@ -1739,6 +1783,117 @@ def exercise_portal_browser(root):
         require(exists('#user-modal.show #um-body .qr-frame svg'), 'browser QR code missing')
         click('#um-close')
         wait_for(lambda: not exists('#user-modal.show'), 'modal closes')
+
+        phase = 'desktop node quota settings and actual service cutoff'
+        def local_policy():
+            return read_json(root, 'portal.json').get('node_traffic_quota', {})
+
+        def service_state():
+            return subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet',
+                                   'hysteria-server.service'], capture_output=True,
+                                  timeout=5).returncode == 0
+
+        def local_hold():
+            return 'local_quota' in read_json(root, 'portal.json').get('traffic_suspend', {}).get('reasons', [])
+
+        def quota_message(kind):
+            return exists('#nq-msg.' + kind) and script(
+                'return !document.querySelector("#btn-nq-save").disabled && '
+                '!document.querySelector("#btn-nq-reset").disabled;') is True
+
+        require(service_state() and not local_hold(), 'unexpected initial core suspension')
+        click('#btn-nq-refresh')
+        wait_for(lambda: quota_message('ok'), 'quota initial read')
+        click('#btn-nq-toggle-settings')
+        require(visible('#nq-settings-panel') and script(
+            'return document.querySelector("#btn-nq-toggle-settings").getAttribute("aria-expanded")==="true";')
+            is True, 'quota settings accessible expansion failed')
+        click('label[for="nq-enabled"] .nq-switch-track')
+        select_value('#nq-mode', 'users_total')
+        select_value('#nq-reset-mode', 'cumulative')
+        require(not visible('#nq-reset-day-wrap'), 'cumulative mode did not hide monthly fields')
+        fill('#nq-limit-gb', '0')
+        before_invalid = local_policy()
+        click('#btn-nq-save')
+        wait_for(lambda: quota_message('err'), 'zero quota UI rejection')
+        require(local_policy() == before_invalid, 'invalid UI quota persisted')
+        fill('#nq-limit-gb', '1')
+        fill('#nq-calibrate-gb', '0.25')
+        click('#btn-nq-save')
+        wait_for(lambda: quota_message('ok') and local_policy().get('enabled') is True,
+                 'valid quota settings persisted', timeout=45)
+        q = local_policy()
+        require(q.get('mode') == 'users_total' and q.get('reset_mode') == 'cumulative'
+                and q.get('limit_bytes') == 1024**3
+                and q.get('used_bytes', 0) >= 256 * 1024**2 and service_state(),
+                'quota baseline or live service incorrect')
+        fill('#nq-calibrate-gb', '1')
+        click('#btn-nq-save')
+        wait_for(lambda: quota_message('ok') and local_hold() and not service_state(),
+                 'real service stopped by browser-calibrated quota', timeout=60)
+        require(local_policy().get('tripped') is True, 'quota trip was not persisted')
+        wait_for(lambda: visible('#nq-trip-notice'), 'browser trip notice')
+        click('#btn-nq-reset')
+        wait_element('#custom-confirm-modal.show', 'quota reset confirmation')
+        require(script('return document.activeElement.id === "confirm-btn-cancel";') is True,
+                'quota reset must initially focus cancellation')
+        click('#confirm-btn-cancel')
+        wait_for(lambda: not exists('#custom-confirm-modal.show'), 'quota reset cancellation')
+        require(local_hold() and not service_state(), 'cancelled reset released quota hold')
+        click('#btn-nq-reset')
+        wait_element('#custom-confirm-modal.show', 'repeat quota reset confirmation')
+        click('#confirm-btn-ok')
+        wait_for(lambda: quota_message('ok') and not local_hold() and service_state(),
+                 'confirmed reset restores actual core', timeout=60)
+        require(local_policy().get('tripped') is False and
+                local_policy().get('used_bytes', 1024**3) < 1024**3,
+                'quota reset failed to restore headroom')
+        click('label[for="nq-enabled"] .nq-switch-track')
+        click('#btn-nq-save')
+        wait_for(lambda: quota_message('ok') and local_policy().get('enabled') is False,
+                 'quota disable after reset', timeout=45)
+        require(service_state() and not local_hold(), 'quota disable left unexpected service hold')
+        click('#btn-nq-collapse-settings')
+        require(not visible('#nq-settings-panel'), 'quota settings did not collapse')
+        print('PASS real browser quota validation, persisted calibration, real core cutoff, '
+              'cancelled reset, confirmed recovery and disable', flush=True)
+
+        phase = 'desktop GCP guard and all management tabs'
+        click('#btn-gcp-refresh')
+        wait_for(lambda: exists('#gcp-msg.ok') and script(
+            'return !document.querySelector("#btn-gcp-refresh").disabled;') is True,
+            'GCP status refresh')
+        require(script('return document.querySelector("#gcp-used").textContent==="—" && '
+                       'document.querySelector("#gcp-remaining").textContent==="—" && '
+                       'document.querySelector("#btn-gcp-enable").disabled && '
+                       'document.querySelector("#btn-gcp-disable").disabled && '
+                       'document.querySelector("#btn-gcp-reset").disabled;') is True,
+                'unverified GCP state exposed usable controls or invented usage')
+        require(not os.path.lexists(root / 'gcp-node-manager.json') and
+                not os.path.lexists(root / 'gcp-node-manager-state'),
+                'GCP read created protection state')
+        for tab in ('connect', 'proxies', 'reality', 'cores', 'cluster', 'configs'):
+            click('[data-tab="' + tab + '"]')
+            wait_element('#pane-' + tab + '.active', 'management tab ' + tab)
+            require(visible('#pane-' + tab) and script(
+                'return document.querySelectorAll(".tab-pane.active").length===1;') is True,
+                'incorrect active management pane')
+        phase = 'desktop signed update policy and forced refresh'
+        wait_for(lambda: script(
+            'return document.querySelector("#portal-ver-display").textContent.includes("完整签名发布包");') is True,
+            'signed version policy displayed', timeout=50)
+        require(not visible('#btn-update-portal'), 'signed node advertised blocked legacy update')
+        click('#btn-recheck-update')
+        wait_for(lambda: script(
+            'return !document.querySelector("#btn-recheck-update").disabled;') is True,
+            'forced version refresh completes', timeout=60)
+        require(script(
+            'return document.querySelector("#portal-ver-display").textContent.includes("完整签名发布包") && '
+            'document.querySelector("#update-status-msg").textContent.includes("检测完成");') is True
+            and not visible('#btn-update-portal'), 'forced refresh failed or lost signed update policy')
+        click('[data-tab="users"]')
+        wait_element('#pane-users.active', 'return to users tab')
+        print('PASS real browser GCP unavailable controls, all seven tabs and signed update policy', flush=True)
 
         phase = 'mobile width and deletion cancellation'
         action('POST', '/goog/cdp/execute', {'cmd': 'Emulation.setDeviceMetricsOverride',
@@ -1772,8 +1927,9 @@ def exercise_portal_browser(root):
                         item.get('source') in ('javascript', 'security') for item in logs),
                 'browser reported JavaScript or security console errors')
         require(credential_state(root) == original, 'browser flow changed node identity')
-        print('PASS real Chrome desktop login/create/connect-modal, narrow viewport, '
-              'delete cancel/confirm, logout and console', flush=True)
+        print('PASS real Chrome desktop login/create/search/filter/connect-modal, quota recovery, '
+              'all management tabs, signed policy, narrow viewport, delete cancel/confirm, logout and console',
+              flush=True)
     except Exception as exc:
         # WebDriver and browser diagnostics can contain the private portal URL
         # or input values. Report only a fixed stage and exception type.

@@ -597,6 +597,12 @@ class PortalVersionFetchIssue76Tests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(body['core_latest'], '2.14.0')
         self.assertTrue(body['core_has_update'])
+        # The repository fixture contains gcp_node, so version discovery must
+        # not advertise the legacy updater on this independent product.
+        self.assertIs(body['portal_signed_bundle_required'], True)
+        self.assertEqual(body['portal_update_status'], 'signed_bundle_required')
+        self.assertIs(body['portal_has_update'], False)
+        self.assertEqual(body['portal_latest'], '')
         self.assertEqual(calls, [
             ('https://api.github.com/repos/HyNetworks/hysteria/releases/latest', 'GET'),
             ('https://github.com/HyNetworks/hysteria/releases/latest', 'HEAD'),

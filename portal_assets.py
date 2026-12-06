@@ -3434,12 +3434,16 @@ async function checkVersions(force = false) {
     }
 
     // 面板展示
-    portalVerDisplay.textContent = json.portal_update_status === 'unknown'
-      ? json.portal_current + '（整包检测不完整，无法确认是否最新）'
-      : fmtVer(json.portal_current, json.portal_latest, json.portal_has_update, true);
+    const signedPortal = json.portal_signed_bundle_required === true ||
+      json.portal_update_status === 'signed_bundle_required';
+    portalVerDisplay.textContent = signedPortal
+      ? (json.portal_current || '未知') + '（完整签名发布包 · 禁止旧版在线更新）'
+      : (json.portal_update_status === 'unknown'
+        ? json.portal_current + '（整包检测不完整，无法确认是否最新）'
+        : fmtVer(json.portal_current, json.portal_latest, json.portal_has_update, true));
     if (btnUpdatePortal) {
-      btnUpdatePortal.style.display = json.portal_has_update ? 'inline-flex' : 'none';
-      btnUpdatePortal.onclick = () => doUpgrade('portal');
+      btnUpdatePortal.style.display = !signedPortal && json.portal_has_update ? 'inline-flex' : 'none';
+      btnUpdatePortal.onclick = signedPortal ? null : () => doUpgrade('portal');
     }
 
     // AmneziaWG 引擎展示

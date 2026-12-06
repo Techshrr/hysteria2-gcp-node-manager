@@ -4680,10 +4680,8 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
       <div id="update-status-msg" style="font-size:12px;color:var(--muted)"></div>
     </div>
 
-    <p style="font-size:11.5px;color:var(--muted);margin:10px 0 0;line-height:1.75">
-      面板按<b>六个文件的整包内容指纹</b>与仓库 main 分支比对，任何文件不同或缺失都会提示更新；远端检测不完整时会明确提示。核心与 AWG 分别检测版本与文件内容。
-      更新面板时会先留一份 <code>.bak</code> 备份再原子替换，并自动重启面板服务；更新 AWG 引擎不会影响已发放的客户端配置。
-      远端结果在服务端缓存 5 分钟，避免触发 GitHub 的接口限流。
+    <p id="portal-update-policy" style="font-size:11.5px;color:var(--muted);margin:10px 0 0;line-height:1.75">
+      面板更新须遵循当前节点的发布方式：独立签名节点使用完整签名发布包，旧版节点才允许六文件在线更新。核心与 AWG 分别检测版本与文件内容。远端结果在服务端缓存 5 分钟。
     </p>
   </section>
 
@@ -19793,7 +19791,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             if subpath == 'proxy-services':
                 return self._h_get_proxy_services(subpath)
 
-            if subpath == 'check-version':
+            if subpath.split('?', 1)[0] == 'check-version':
                 return self._h_get_check_version(subpath)
 
             if subpath == 'reality-status':
@@ -20957,7 +20955,17 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             # 导致 portal_has_update 恒为 False、「更新面板」按钮永远不显示。
             local_bundle = {name: _local_blob_sha(PORTAL_SELF.parent / name)
                             for name in PORTAL_BUNDLE_FILES}
-            bundle_version = portal_bundle_version(local_bundle, _remote_root_shas())
+            # A signed independent node cannot use the legacy six-file
+            # updater. Do not interpret main-branch blob differences as an
+            # authorized product release, or advertise that blocked action.
+            signed_bundle_required = any(os.path.lexists(PORTAL_SELF.parent / name)
+                                         for name in ('gcp_node', 'gcp-node-manager.json'))
+            if signed_bundle_required:
+                bundle_version = portal_bundle_version(local_bundle, {})
+                bundle_version.update(status='signed_bundle_required', has_update=False,
+                                      latest='', changed_files=[], unknown_files=[])
+            else:
+                bundle_version = portal_bundle_version(local_bundle, _remote_root_shas())
             portal_curr = bundle_version['current']
             portal_latest = bundle_version['latest']
             portal_has_update = bundle_version['has_update']
@@ -20974,6 +20982,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 'portal_latest': portal_latest,
                 'portal_has_update': portal_has_update,
                 'portal_update_status': bundle_version['status'],
+                'portal_signed_bundle_required': signed_bundle_required,
                 'portal_bundle': {
                     'files': local_bundle,
                     'status': bundle_version['status'],
