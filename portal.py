@@ -20481,8 +20481,11 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 if not 0 < config['tier_checked_at'] <= int(time.time()):
                     _gcp_apply_suspension(True)
                     return self.reply_json(409, {'ok': False, 'error': '本机网络等级记录无效，拒绝重置账本'})
+                # A reset establishes a new baseline, not proof that the next
+                # sample or identity is safe. Release only after a durable poll.
                 _gcp_reset_state(config, GCP_QUOTA_STATE_DIR, confirmed=True)
-                _gcp_apply_suspension(False)
+                _gcp_poll_once(GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR,
+                               _gcp_apply_suspension, identity_reader=_gcp_worker_identity)
                 return self.reply_json(200, {'ok': True, 'quota': _status_payload(),
                                               'message': '本机原始 TX 账本已显式重置；其他停用原因不受影响'})
             except PermissionError:
