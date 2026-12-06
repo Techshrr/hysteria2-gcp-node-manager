@@ -3,7 +3,7 @@
 > **独立研发状态：尚未发布。** 本项目基于 MIT 上游独立研发，目标是完整保留多协议、用户管理、证书、API 等能力并增加 GCP 专属流量与费用保护。GCP 本机原始 TX 保护已接入面板、认证 API 与后台熔断线程，但不等同于账单 SKU 分类或账单账户剩余额度；独立签名新机安装、静止态代码升级及回滚已通过隔离主机验收，仍未达到正式发布条件。AWG 二进制仍使用其独立上游发布源。禁止在生产节点安装、刷新或升级开发版本。
 
 [![GitHub License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu%20%7C%20CentOS-success.svg)](#)
+[![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu-success.svg)](#)
 [![Hysteria Version](https://img.shields.io/badge/Hysteria-v2.x-orange.svg)](https://v2.hysteria.network/)
 
 基于 **Hysteria 2** 官方服务端的独立节点管理项目，保留上游 Web 控制台、多用户管理与集群接入，针对高丢包与 UDP QoS 环境做了优化。
@@ -23,7 +23,7 @@ installer=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Techshrr/hys
 ### 固定源码与验收
 
 - 独立版本：[724961c3e8d1d6b0964376fc95facca632d754e2](https://github.com/Techshrr/hysteria2-gcp-node-manager/tree/724961c3e8d1d6b0964376fc95facca632d754e2)
-- [完整功能与技术说明](https://github.com/Techshrr/hysteria2-gcp-node-manager/blob/724961c3e8d1d6b0964376fc95facca632d754e2/README.md)
+- 当前 README 记录开发分支功能与限制；固定候选的原始源码见上方链接。
 - [独立签名安装与维护交接](https://github.com/Techshrr/hysteria2-gcp-node-manager/blob/724961c3e8d1d6b0964376fc95facca632d754e2/docs/operator-install.md)
 - [GCP 专项及候选构建](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47621030887)
 - [全量回归](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47621030900)
@@ -50,20 +50,21 @@ installer=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Techshrr/hys
 
 估算模式需要 Linux 5.16+ 的 netdev egress 支持及 nft 命令；不可用时新增区间全部计入限额。公开清单最多使用 24 小时，独立计数器为非持久化、仅计数的内核对象；关闭模式后不使用该计数器，也不再启动新的清单刷新，已有被动计数表可能留存至重启。新估算状态使用 schema 3，旧版只接受 schema 2；回滚到不支持此状态的版本时启动保护将拒绝不兼容账本，不自动清零。真实账单及实际 GCP 主机网络行为尚未验收。
 
-## ✨ 功能
+## 完整功能概览
 
-- **Hysteria 2 主协议**：官方二进制（amd64 / arm64 / armv7），默认开启端口跳跃（UDP 20000-40000）与 Salamander 混淆；证书支持自签、已有证书或域名自动申请 Let's Encrypt。
-- **备用通道（可选，网页一键启停）**：
-  - **VLESS-Reality**（TCP）：借用大厂证书握手，无需域名；
-  - **VMess-WS-TLS**、**VLESS Encryption**（后量子密钥交换）、**AnyTLS**：需要域名与可信证书；
-  - **TUIC v5**（QUIC / UDP，sing-box 承载）：需要域名与可信证书，端口自动从 41000-49999 选取（避开端口跳跃区间），云安全组需放行该 UDP 端口。
-  - 订阅里与 Hy2 一起下发，Clash / sing-box 用 url-test 自动择优，UDP 被限时自动走 TCP。
-  - ⚠️ **AnyTLS 的流量暂不计入用户已用流量，也不占用「同时在线 IP」名额**：它由独立的 sing-box 进程承载，而上游的 Clash API 不暴露按用户的用量。停用 / 到期 / 超额仍会同步收回它的登录凭据，但仅靠 AnyTLS 无法触发额度限制 —— 对计费敏感的用户请以 Hy2 或 Xray 协议为主。
-- **核心管理页**：集中查看 Hysteria 2 / Xray / sing-box / GOST / WARP / AmneziaWG 的安装状态、版本与服务状态，Xray 与 sing-box（AnyTLS / TUIC 共用）可在此安装 / 卸载。
-- **扩展服务**：GOST 入站代理（SOCKS5 / HTTP / HTTPS）、Cloudflare WARP 分流（AI 站点走干净出口）、AmneziaWG 抗 DPI VPN。
-- **多用户**：每个用户独立的到期时间、流量额度、同时在线 IP 限制，按真实流量计量；停用 / 到期 / 超额 / 删除即时在所有协议上收回并断开现有连接。
-- **集群节点**：内置 REST API，可接入 Teyir 控制台或发卡商城，支持整机流量超额停用 / 恢复。
-- **安全下载**：所有核心都从官方发布下载并校验 SHA256；面板与脚本更新先锁定到具体 commit 并逐文件核对，失败不会覆盖现有版本，更新后健康检查不过会自动回滚。
+| 模块 | 当前功能与限制 |
+| :--- | :--- |
+| 主协议及备用通道 | Hysteria 2（QUIC、Salamander、端口跳跃）、Xray VLESS-Reality / VMess-WS-TLS / VLESS Encryption、sing-box AnyTLS / TUIC v5；各协议支持情况以安装核心及配置为准。 |
+| 用户与订阅 | 多用户、到期时间、限额、在线 IP 管理、启停和专属分享；支持 URI、Clash/Mihomo 与 sing-box 配置。AnyTLS 不提供逐用户流量计量或在线 IP 名额统计，不能仅凭 AnyTLS 用户流量触发个人额度。整机物理出口计量仍可覆盖其出站流量。 |
+| 扩展入站 | GOST SOCKS5 / HTTP / HTTPS，AmneziaWG 2/3 用户态 VPN 与 peer 管理。 |
+| 出站路由 | WARP 可选域名分流；支持自定义 SOCKS5、HTTP/HTTPS、直连、全局出口或按域名分流、出口连通性探测与直连地址族选择。HTTP 出站不支持 UDP；探测结果不证明所有代理的实际路由，不保证平台解锁或账号安全。 |
+| 通用节点限额 | 支持物理出口 TX、双向网卡流量或用户流量合计，月度（可选时区及重置时刻）或累计周期，手动校准、超额熔断及恢复；与 GCP 限额及外部控制器停用原因独立。 |
+| GCP 专属保护 | 默认 195 GiB，本机实例身份识别、人工确认 Standard Tier、太平洋时间月份、原始 TX 计量、异常停服和可选 Google 服务网络估算扣减。无需 Google 账号或服务账号权限；估算并非已证实的逐产品免费用量。 |
+| 证书与网络 | 自签、指定证书、本地证书及域名 ACME 证书；支持证书状态、到期提醒、自愈机制和 BBR 管理。证书签发、网络调优与实际效果取决于主机及配置。 |
+| Web 与运维 | 核心安装状态/版本及服务管理、客户端配置、REST API、兼容外部管理控制台、健康检测；独立签名节点不支持旧版门户六文件在线更新。 |
+| 发布与恢复 | 固定提交、完整包校验、签名新机安装、受控维护升级/回退、业务数据私有快照、加密导出及受限配置恢复和客户迁移工具。不是完整主机备份或自动跨实例迁移。 |
+
+独立入口支持 Debian / Ubuntu systemd；Ubuntu 24.04 原生 AMD64 / ARM64 已通过签名生命周期测试，ARMv7 仅有部分依赖/命令的模拟验收，不能视为完整原生节点支持。实际 GCP、公网 WARP 及真实主机断电恢复仍未验证。
 
 ## 完整签名发行与维护（开发阶段）
 
@@ -75,7 +76,7 @@ installer=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Techshrr/hys
 
 ### AWG 二进制开发候选包
 
-AWG 构建工作流固定已审阅的上游提交；开发分支修改该工作流时或手动仅构建时，生成 Actions Artifact `UNSIGNED-awg-candidates-<commit>`（两条协议线 × 三种架构、SHA256SUMS，保留 7 天）。不会自动发布 Release。它仍是未签名开发候选包。AMD64 隔离环境已验证签名安装、服务生命周期及本地双向隧道和转发规则；非 AMD64 实机、正式签名及生产网络仍未验收。独立产品节点使用已验签的本地 AWG 候选包，拒绝回退到旧在线下载。公开仓库的 Actions Artifact 不应被当成私密存储，禁止将开发候选包直接用于生产安装。
+AWG 构建工作流固定已审阅的上游提交；开发分支修改该工作流时或手动仅构建时，生成 Actions Artifact `UNSIGNED-awg-candidates-<commit>`（两条协议线 × 三种架构、SHA256SUMS，保留 7 天）。不会自动发布 Release。它仍是未签名开发候选包。历史原生 AMD64/ARM64 AWG 候选已验证签名安装、本地双向隧道与转发规则；ARMv7 仅模拟命令验收，正式签名及生产网络仍未验收。独立产品节点使用已验签的本地 AWG 候选包，拒绝回退到旧在线下载。公开仓库的 Actions Artifact 不应被当成私密存储，禁止将开发候选包直接用于生产安装。
 
 ### 未签名候选包与独立交接
 
@@ -83,7 +84,7 @@ GCP foundation 工作流在同仓库开发分支 PR 测试通过后，单独检�
 
 发布人员应在**另行获取且已经审阅的可信源码副本**中执行 `python3 -m gcp_node.release_build --repo . --commit <已审阅的完整SHA> --version 0.1.0.dev0 --review-dir <仅含上述两个文件的私有目录>`。该命令从可信 Git 对象重新构建并逐字节比较两份文件；拒绝额外文件、不同版本、不同提交和篡改。不执行下载内容、不签名、不安装。候选包自身的清单摘要不是身份凭证。只有人工独立审核全部验收结果并获批准后，才能考虑离线签名与受控分发；本开发阶段禁止生产安装。
 
-开发者可使用 `python3 -m gcp_node.release_stage --help` 查看已实现的本地签名包暂存接口。该接口只验证及暂存，不启动安装、不修改系统服务。另有 `python3 -m gcp_node.release_install --help` 实验性全新节点入口：默认仅暂存，显式 `--apply-fresh` 才由独立监督器执行已验签的本地安装器并进行安装后检查，拒绝已有节点（包括已知核心二进制及 systemd 单元）并禁止门户/控制脚本缺失时回退网络源码。已安装 GCP 运行时的节点会拒绝旧版 Web / 终端六文件在线更新，防止跨版本混装；这是一项防止跨版本混装的安全门禁。官方核心更新路径保持独立。真实隔离主机签名安装已通过验收，但尚无正式签名密钥或正式安装包，禁止生产使用。详见 [架构说明](docs/architecture/gcp-accounting-foundation.md)。
+开发者可使用 `python3 -m gcp_node.release_stage --help` 查看已实现的本地签名包暂存接口。该接口只验证及暂存，不启动安装、不修改系统服务。另有 `python3 -m gcp_node.release_install --help` 实验性全新节点入口：默认仅暂存，显式 `--apply-fresh` 才由独立监督器执行已验签的本地安装器并进行安装后检查，拒绝已有节点（包括已知核心二进制及 systemd 单元）并禁止门户/控制脚本缺失时回退网络源码。已安装 GCP 运行时的节点会拒绝旧版 Web / 终端六文件在线更新，防止跨版本混装；这是防止跨版本混装的安全门禁。官方核心更新路径保持独立。真实隔离主机签名安装已通过验收，但尚无正式签名密钥或正式安装包，禁止生产使用。详见 [架构说明](docs/architecture/gcp-accounting-foundation.md)。
 
 另提供离线签名包版本目录 `python3 -m gcp_node.release_catalog --help`：支持显式版本选择、并发冲突拒绝与重新验签回退。此处的选择仅代表离线发布目录，**不等于运行节点已升级**，不会修改系统服务或业务数据。
 
@@ -93,11 +94,9 @@ GCP foundation 工作流在同仓库开发分支 PR 测试通过后，单独检�
 
 下方原版命令参数、菜单和 API 保留为兼容性研发参考，**不是当前开发版本的部署说明**。
 
-### 免交互安装
+### 安装参数（独立候选）
 
-```bash
-HY2_CERT_TYPE=3 HY2_DOMAIN=hy2.example.com HY2_EMAIL=me@example.com bash install.sh install
-```
+以下环境变量由独立安装监督器按允许列表传给本地安装器。若需指定域名证书，在已验证的独立入口前设置 `HY2_CERT_TYPE=3`、`HY2_DOMAIN` 和 `HY2_EMAIL`，不得直接以原版安装命令绕过签名入口。
 
 | 环境变量 | 说明 |
 | :--- | :--- |
@@ -127,7 +126,7 @@ HY2_CERT_TYPE=3 HY2_DOMAIN=hy2.example.com HY2_EMAIL=me@example.com bash install
 
 ## 📋 管理
 
-再次执行脚本即可打开管理菜单：
+在已验签的本地完整安装包中运行管理脚本可查看菜单。签名维护、覆盖安装及卸载须遵守相应授权与门禁：
 
 ```
   1. 重新安装 Hysteria 2          9. 启动服务
@@ -210,9 +209,11 @@ PANEL_ADMIN_TOKEN=<JWT> python3 panel-join.py --register --panel https://你的�
 | :--- | :--- |
 | `/etc/hysteria/config.yaml` | Hysteria 2 服务端配置 |
 | `/etc/hysteria/client_meta.json` | 域名、端口、密码、证书信任方式 |
-| `/etc/hysteria/portal*.py`、`usage-meter-*.py` | 门户程序（6 个文件，面板可自更新） |
+| `/etc/hysteria/portal*.py`、`usage-meter-*.py` | 门户程序（6 个兼容门户文件；独立版本需完整签名维护更新） |
 | `/etc/hysteria/portal.json` | 用户、协议配置、计量数据（0600） |
 | `/etc/hysteria/portal-access.json` | 门户地址、登录凭据、API Key |
+| `/etc/hysteria/gcp-node-manager.json` | 本机 GCP 保护配置（启用时） |
+| `/etc/hysteria/gcp-node-manager-state/` | 私有 GCP 计量账本及锁文件；禁止隐式清零 |
 | `/etc/hysteria/xray.json` | Reality / VMess / VLESS Encryption |
 | `/etc/hysteria/anytls.json` | AnyTLS（sing-box） |
 | `/etc/hysteria/tuic.json` | TUIC v5（sing-box） |
@@ -224,8 +225,8 @@ PANEL_ADMIN_TOKEN=<JWT> python3 panel-join.py --register --panel https://你的�
 
 - 门户只监听 `127.0.0.1`，由 Hysteria 在订阅端口上做 HTTPS 转发；门户同时是 Hysteria 的鉴权后端，门户停了用户就连不上。
 - 页面路径与登录密码都是 256-bit 随机值（凭据文件丢失后自动重建的密码也一样）；会话 cookie 为 `HttpOnly`、`SameSite=Strict`，经 HTTPS 访问时带 `Secure`（运维用 `ssh -L` 以 HTTP 直连门户时不带，否则浏览器会丢弃它、登录后反复跳回登录页）。
-- 网页、API、`/auth`、登录各自限流；代理用户无法访问节点本机、内网与云元数据地址。
-- 下载校验的摘要与产物来自同一上游发布，挡得住镜像和中间人篡改，挡不住上游账号本身被攻破。
+- 网页、API、`/auth`、登录使用独立的限流机制；受管代理配置具有回环、私有网络及云元数据访问防护，具体协议与边界以实际测试为准。
+- 独立包使用固定源码、摘要及独立签名；第三方核心或依赖按各自获取机制核验，固定摘要与签名不等同于独立源代码安全审计。
 - GitHub 匿名 API 每 IP 每小时 60 次；同一台机器上其它程序也在调用时，面板的版本检测与更新会失败。可把一个**无任何权限的** GitHub token 写入 `/etc/hysteria/github-token`（权限 0600），面板与安装脚本只在访问 `api.github.com` 时带上它，额度提高到每小时 5000 次。
 
 ## 🧰 辅助脚本
@@ -250,11 +251,11 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 
 ## 📄 许可证
 
-[MIT License](LICENSE)
+[MIT License](LICENSE) · [项目归属与第三方声明](NOTICE.md)
 
 ### 实验性升级恢复门禁
 
-`leave` 先持久化代理 hold 再解除门户维护；`resume-portal` 只恢复原先活跃的门户并检查本地 HTTP `/api/health`；失败停止门户并保留 hold，可重新进入维护。`release-proxies` 仅在明确无本地/GCP 配额或停用状态、门户健康且签名版本匹配时解除 hold，不启动代理。配额启用节点仍需独立策略感知恢复方案。尚未进行真实 systemd 验收，禁止生产使用。
+`leave` 先持久化代理 hold 再解除门户维护；`resume-portal` 只恢复原先活跃的门户并检查本地 HTTP `/api/health`；失败停止门户并保留 hold，可重新进入维护。`release-proxies` 仅在明确无本地/GCP 配额或停用状态、门户健康且签名版本匹配时解除 hold，不启动代理。GCP 单一配额的保护性放行已另有 `release-gcp-proxies`；多重停用原因的维护放行仍保守拒绝。隔离 systemd 已通过相关验收，生产环境尚未验证。
 
 ### 业务数据本机快照（实验性）
 
@@ -274,15 +275,15 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 
 `python3 -m gcp_node.reconcile --help` 提供独立离线账户用量核算。按账号、项目、SKU 与计价单位聚合正用量及负调整，支持项目为空的账号级用量；使用独立审阅的 SKU ID 清单、CSV/策略 SHA-256、Pacific 用量月份、覆盖范围、导出水位与新鲜度。默认保守合计 200 GiB / 账号 / 月，未知 SKU、负调整、不完整范围、过期报告或无 Standard 证据时不输出余量估计。输出明确是人工报告估计，不是 Google 已认证的账单或真实剩余额度。不会修改本机 195 GiB 保护、不自动创建导出或查询 BigQuery。参见架构说明中的输入格式。
 
-可显式增加 `--publish-directory /etc/hysteria`，以节点目录所有者权限将完整人工报告原子替换到私有文件 `gcp-account-report.json`。管理门户的 GCP 卡片只展示已报告 Standard / Google 服务用量、覆盖时间及保守余量估计，读取时重新核验时效与完整性，不显示账户或项目 ID；不改变旧 API 的本机保护字段。未导入、错误或过期不会停止本机保护。
+可显式增加 `--publish-directory /etc/hysteria`，以节点目录所有者权限将完整人工报告原子替换到私有文件 `gcp-account-report.json`。当前门户不再读取或展示该报告。此独立兼容工具不会改变本机保护配置、账本、熔断或恢复；无须为正常使用导入任何账单数据。
 
 ### GCP 配额启用节点的保护性放行（实验性）
 
-新 `release-gcp-proxies` 入口仅在门户健康、没有本地通用配额或其它停用原因、GCP 配额保持启用时执行。重新验证本机 GCP 实例身份及已记录的 Standard Tier，继续原账本计量，不建立新基线；为自有代理服务加载独立持久化启动检查，预读当前 TX、连续性及本机网络等级记录。任何失败保留代理 hold，成功仅解除 hold 并列出之前活动的代理，不自动启动服务。旧签名版本缺少启动检查时拒绝此操作；现有 guard 在回退到不支持版本时会阻止代理启动，须在隔离环境验证相应恢复流程。通用本地配额与多重停用原因的自动服务恢复、真实 GCP 验收仍未完成。
+新 `release-gcp-proxies` 入口仅在门户健康、没有本地通用配额或其它停用原因、GCP 配额保持启用时执行。重新验证本机 GCP 实例身份及已记录的 Standard Tier，继续原账本计量，不建立新基线；为自有代理服务加载独立持久化启动检查，预读当前 TX、连续性及本机网络等级记录。任何失败保留代理 hold，成功仅解除 hold 并列出之前活动的代理，不自动启动服务。旧签名版本缺少启动检查时拒绝此操作；现有 guard 在回退到不支持版本时会阻止代理启动，须在隔离环境验证相应恢复流程。日常本机配额的正常周期与提高限额恢复、多重停用原因隔离已有行为测试；维护状态下通用配额或多重停用仍保守拒绝自动放行，真实 GCP 验收尚未完成。
 
 ### 签名回退与 GCP 启动门禁兼容
 
-维护状态下选定签名版本不支持新启动检查时，仅在明确无停用原因、无启用的本地/GCP 配额、且不存在账本缺失配置的异常时，才移除确认为本项目所有的旧门禁。启用或不确定状态保留维护标志，拒绝放行。GCP 启动检查还要求持久化采样不超过 30 秒，避免只凭实时计数推定后台计量正常。CI 新增真实临时 systemd 服务的健康、超限、缺失配置门禁验证（待本提交执行），仍不等同于真实代理/GCP 验收。
+维护状态下选定签名版本不支持新启动检查时，仅在明确无停用原因、无启用的本地/GCP 配额、且不存在账本缺失配置的异常时，才移除确认为本项目所有的旧门禁。启用或不确定状态保留维护标志，拒绝放行。GCP 启动检查还要求持久化采样不超过 30 秒，避免只凭实时计数推定后台计量正常。隔离 systemd 的健康、超限、缺失配置门禁已通过相关 CI；仍不等同于真实 GCP 主机验收。
 
 ### 受限配置恢复事务（仅隔离测试节点）
 
@@ -298,7 +299,7 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 
 ### 实机签名安装、升级与回退验收
 
-新增 GitHub-hosted Ubuntu 24.04 临时机器端到端工作流 `Isolated signed node lifecycle`。以固定上一版源码及当前不可变提交构建两个真实发布包，使用一次性测试签名密钥，运行实际签名安装器和 systemd 服务，逐阶段验证真实 Hysteria QUIC 鉴权、无效/转发鉴权拒绝、代理访问测试节点回环地址拒绝、升级与回退后的配置及管理凭据一致。测试仅连接本机，安装前创建独立外部入站隔离规则，不上传含凭据的原始日志；允许正常第三方核心/依赖下载。无生产节点、无云 API、无正式签名或部署。该工作流的通过结果须以实际 Actions 日志为准；此处不宣称已经通过。真实 GCP 额度、多协议及迁移综合验收仍有独立要求。
+新增 GitHub-hosted Ubuntu 24.04 临时机器端到端工作流 `Isolated signed node lifecycle`。以固定上一版源码及当前不可变提交构建两个真实发布包，使用一次性测试签名密钥，运行实际签名安装器和 systemd 服务，逐阶段验证真实 Hysteria QUIC 鉴权、无效/转发鉴权拒绝、代理访问测试节点回环地址拒绝、升级与回退后的配置及管理凭据一致。测试仅连接本机，安装前创建独立外部入站隔离规则，不上传含凭据的原始日志；允许正常第三方核心/依赖下载。无生产节点、无云 API、无正式签名或部署。当前已验证 AMD64/ARM64 签名生命周期以及实际隔离协议流量；结果见 docs/acceptance.md。真实 GCP 额度与跨主机切换仍未验证。
 
 签名维护同时校验并阻止产品自有证书自愈服务运行，防止定时器或证书目录事件在代码/数据事务中触发写入；不改变 timer/path 启用状态，拒绝外来服务或 drop-in。
 
@@ -314,7 +315,7 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 
 安装只有在通过本机 SOCKS5、强制禁用 NO_PROXY 绕行的 HTTPS Cloudflare trace 明确返回唯一的 `warp=on` 或 `warp=plus` 后才继续。普通 HTTP 成功不算 WARP 出口验收。CI 使用两台本机隔离网络命名空间中的真实 wireproxy 对端测试双栈流量，不使用生产账号、不进行 Cloudflare 注册，因此不能代替真实 Cloudflare 出口实测。
 
-异常中断时不得直接删除恢复目录。可信独立源码中的 `python3 tools/recover_warp.py` 默认只检查待恢复操作类型；在明确授权的隔离主机中，停止其他维护操作、核对现场后，可显式运行 `sudo python3 tools/recover_warp.py --apply-rollback --isolated-host --reviewed-evidence`。执行器持有核心共享锁，按保留记录回滚未提交的依赖发布、凭据硬链接、运行时配置/单元或新格式旧出站迁移；已提交依赖只完成清理。恢复证据改名保存在私有目录，禁止外传或直接清除。不处理归属不明、旧格式无完整记录、多事务并存、原始失败状态或外部修改的文件；不会撤销远端 wgcf 注册。恢复工具在独立审阅的研发源码中提供，当前仍不随既有签名产品包分发；不启用无人值守开机恢复，不允许生产安装或运行恢复测试。正式交付前需通过新 CI 和获授权真实环境验收。
+异常中断时不得直接删除恢复目录。可信独立源码中的 `python3 tools/recover_warp.py` 默认只检查待恢复操作类型；在明确授权的隔离主机中，停止其他维护操作、核对现场后，可显式运行 `sudo python3 tools/recover_warp.py --apply-rollback --isolated-host --reviewed-evidence`。执行器持有核心共享锁，按保留记录回滚未提交的依赖发布、凭据硬链接、运行时配置/单元或新格式旧出站迁移；已提交依赖只完成清理。恢复证据改名保存在私有目录，禁止外传或直接清除。不处理归属不明、旧格式无完整记录、多事务并存、原始失败状态或外部修改的文件；不会撤销远端 wgcf 注册。恢复工具在独立审阅的研发源码中提供，当前仍不随既有签名产品包分发；不启用无人值守开机恢复，不允许生产安装或运行恢复测试。隔离系统的中断恢复与本地双栈传输已有验收；真实公网 WARP、断电和无人值守恢复仍未验证。
 
 
 ### 跨架构验收矩阵（开发阶段）
@@ -324,4 +325,4 @@ HY2_CORE_OPERATION_LOCK=/tmp/hy2-core.lock python3 -m unittest discover -s tests
 
 ### Web 管理与签名发布边界验收
 
-现有真实浏览器验收扩展至全部七个管理页签、客户搜索和状态筛选、节点额度设置与校准、真实核心熔断、清零取消及确认恢复，以及未验证 GCP 状态下的禁用操作。签名节点版本页明确要求完整签名发布包，不再将旧版六文件更新显示为可用更新；修复强制刷新版本请求的查询参数路由。真实 HTTP 另验证直接调用旧版门户更新和未验证 GCP 启用均被拒绝且不改变签名文件、GCP 配置或账本。所有新增验收仍以 CI 实际结果为准，不连接真实 GCP，不发布产品。
+现有真实浏览器验收扩展至全部七个管理页签、客户搜索和状态筛选、节点额度设置与校准、真实核心熔断、清零取消及确认恢复，以及未验证 GCP 状态下的禁用操作。签名节点版本页明确要求完整签名发布包，不再将旧版六文件更新显示为可用更新；修复强制刷新版本请求的查询参数路由。真实 HTTP 另验证直接调用旧版门户更新和未验证 GCP 启用均被拒绝且不改变签名文件、GCP 配置或账本。当前隔离浏览器及 HTTP 测试已通过，具体证据见 docs/acceptance.md；未连接真实 GCP，未正式发行产品。

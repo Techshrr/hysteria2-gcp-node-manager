@@ -3472,7 +3472,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
 
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>HY2 · 节点与集群中心</title><style>{STYLE}</style></head><body><main>
 <nav class="topbar" aria-label="页面标识"><div class="brand"><span class="logo">H₂</span> HYSTERIA <span> / 控制中心</span></div><span class="private">● 集群运行中</span></nav>
-<header class="hero"><div class="eyebrow">HYSTERIA 2 NODE DASHBOARD</div><h1>{html.escape(host)}</h1><p>官方核心驱动 · 极速 QUIC 代理 · 多用户开户与流量/IP限制{fake_sni_hint}</p>
+<header class="hero"><div class="eyebrow">HYSTERIA 2 NODE DASHBOARD</div><h1>{html.escape(host)}</h1><p>Hysteria 2 GCP Node Manager · 多协议节点管理 · 用户与流量限制{fake_sni_hint}</p>
 <form method="POST" action="/{token_attr}/logout" style="margin-top:10px"><button class="button" type="submit" style="padding:6px 14px;font-size:12px">退出登录</button></form></header>
 
 <!-- 节点总流量超额熔断顶部醒目横幅（实时状态由脚本自动同步） -->
@@ -3862,8 +3862,8 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <section class="card warp-section">
     <div class="user-header">
       <div>
-        <h2>⚡ Cloudflare WARP 智能分流出口 (AI 加速)</h2>
-        <p style="font-size:13px">智能分流主流 AI 大模型流量（ChatGPT、Claude、Gemini），普通网页直连保持原生高速</p>
+        <h2>⚡ Cloudflare WARP 域名分流出口</h2>
+        <p style="font-size:13px">按配置的域名规则选择 WARP 出口；未匹配流量按当前出站策略处理</p>
       </div>
       <div style="display:flex;gap:10px;align-items:center">
         <span class="status-pill" id="warp-badge" style="background:#eaf3de;color:#27500a">检测中...</span>
@@ -3873,9 +3873,9 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     </div>
 
     <div class="warp-switch-card">
-      <div class="warp-desc-title">🛡️ 出口路由与防封号保护机制</div>
+      <div class="warp-desc-title">🛡️ 出口路由与适用范围</div>
       <p class="warp-desc-text">
-        开启后，名单内的目标网站出站流量将由 Cloudflare WARP 干净网络出口分流，有效避开数据中心 IP 拦截与高频验证码挑战；其余全球网站维持原生网卡直连。
+        启用后，受该分流策略管理的匹配流量可经 WARP 出站；未匹配流量依照现有路由配置。服务可达性、IP 风险和平台验证由目标服务决定，不能保证解锁、免验证或账号安全。
       </p>
     </div>
 
@@ -4646,7 +4646,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
 <div class="tab-pane" id="pane-configs">
   <!-- 版本检测与一键更新卡片 -->
   <section class="card" style="margin-bottom:20px;border-left:4px solid var(--accent)">
-    <div class="card-head"><span class="step">UP</span><div><h2>系统版本与一键更新</h2><p>在线比对并升级 Hysteria 2 官方内核、控制面板自身与 AmneziaWG 引擎</p></div></div>
+    <div class="card-head"><span class="step">UP</span><div><h2>系统版本与维护</h2><p>检测核心与管理组件版本；独立节点面板升级使用完整签名发布包</p></div></div>
 
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;margin-bottom:16px">
       <!-- 核心版本 -->

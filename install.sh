@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Hysteria 2 全功能生产级一键部署与管理脚本
+# Hysteria 2 GCP Node Manager — 独立节点管理安装器（开发候选）
 # GitHub: https://github.com/Techshrr/hysteria2-gcp-node-manager
-# Author: Yanshan (yys9253462-gif)
+# 独立项目维护：Techshrr
+# 上游原作者：Yanshan (yys9253462-gif)，MIT；详见 LICENSE
 # ==============================================================================
 
 set -eo pipefail

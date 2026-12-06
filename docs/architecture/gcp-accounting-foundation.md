@@ -1,4 +1,6 @@
-# GCP accounting foundation (development only)
+# GCP accounting foundation — historical engineering record
+
+**阅读说明：** 本文件保留逐阶段设计与验收记录，历史方案不代表当前配置、功能或完成状态。当前行为以 README、docs/acceptance.md 和实际源码为准；以下明确标注为历史的 OAuth、账单及旧版本描述不应作为安装指导。
 
 > **本机估算补充（覆盖历史设计）：** 严格模式仍不扣除 Google 候选流量。新增显式可选的 Google 服务网络估算模式，仅使用公开 goog.json − cloud.json 和物理出口 nftables 计数；这不识别免费产品或 SKU，不代表 Google 账单。没有有效计数证据的区间不扣减。旧 candidate_tx 不进入扣减；新估算计数单独保存。此模式不是交付的强制条件。没有 Google 账号登录或云 API 权限要求。
 
@@ -8,7 +10,7 @@
 
 Related: #1, #2. Upstream baseline: `yys9253462-gif/hysteria2-installer` at `4215ab8984ea1705fdcfcfa66433e1b88ae0b1d4` (Portal 2.78).
 
-This is an independent product foundation, not an upstream portal patch. The upstream baseline files remain byte-for-byte unchanged. The GCP runtime is now wired into the authenticated portal UI, API and 5-second fail-closed quota worker; it is opt-in and protects only the selected instance-local physical TX counters. It does not classify billable SKUs, deduct Google-service candidate traffic or report billing-account remaining allowance. The signed fresh-host handoff is experimental; a production-grade product updater, migration path and rollback transaction are still incomplete. Do not deploy it to the existing production node.
+This is an independent product foundation, not an upstream portal patch. The initial foundation preserved upstream files; subsequent development intentionally modified installer, portal and supporting code. This paragraph records the initial architecture, not the current file inventory. The GCP runtime is now wired into the authenticated portal UI, API and 5-second fail-closed quota worker; it is opt-in and protects only the selected instance-local physical TX counters. It does not classify billable SKUs, deduct Google-service candidate traffic or report billing-account remaining allowance. The signed fresh-host handoff is experimental; a production-grade product updater, migration path and rollback transaction are still incomplete. Do not deploy it to the existing production node.
 
 ## Google Cloud billing facts that shape the design
 
@@ -40,10 +42,10 @@ The TX counter is intentionally not represented as exact billable bytes: it can 
 ### GCP discovery and billing reconciliation
 
 - `discovery.py` is opt-in and read-only. It verifies Compute Engine identity using a fixed allowlist of metadata paths, including the instance name needed for the resource API. It never requests service-account tokens and deliberately reports `network_tier=None`.
-- `compute_api.py` is a separate explicit opt-in read-only integration. It requests an in-memory OAuth token explicitly downscoped with `enforce_scopes=true` to `compute.readonly` (which must be among the VM's configured scopes), then calls only the fixed Compute Engine `instances.get` endpoint for the discovered project/zone/instance. It validates resource identity and reports only `accessConfigs[].networkTier` / `ipv6AccessConfigs[].networkTier`; absent or mixed values are not guessed. It does not change a VM, create credentials, persist tokens, infer free-tier eligibility or enable billing APIs. The attached service account must independently have only the required `compute.instances.get` permission and an appropriate `compute.readonly` scope; insufficient scope/IAM fails closed.
+- **Historical design (removed):** `compute_api.py` was a separate explicit opt-in read-only integration. It requests an in-memory OAuth token explicitly downscoped with `enforce_scopes=true` to `compute.readonly` (which must be among the VM's configured scopes), then calls only the fixed Compute Engine `instances.get` endpoint for the discovered project/zone/instance. It validates resource identity and reports only `accessConfigs[].networkTier` / `ipv6AccessConfigs[].networkTier`; absent or mixed values are not guessed. It does not change a VM, create credentials, persist tokens, infer free-tier eligibility or enable billing APIs. The attached service account must independently have only the required `compute.instances.get` permission and an appropriate `compute.readonly` scope; insufficient scope/IAM fails closed.
 - `reconcile.py` accepts a bounded, normalized three-column CSV grouped by exact SKU ID and unit. Unknown SKUs, negative adjustments, or missing Standard Tier rows prevent a remaining-allowance estimate. The caller must pass the allowance explicitly and confirm that the export covers the correct billing account, usage month, SKU set and required project/region scope. This is still a manual assertion, not authenticated billing integration. Results never alter the local ledger.
 
-The Compute Engine read-only instance API is called only when `read_network_tier()` is explicitly invoked. No Cloud Billing API is called, no billing data is fetched automatically, and no traffic is exempted.
+Historical description only: the current `read_network_tier()` records local operator confirmation without obtaining tokens or calling Compute Engine API. Current optional Google service-network estimates are described above; no automatic billing access exists.
 
 ### Release integrity
 

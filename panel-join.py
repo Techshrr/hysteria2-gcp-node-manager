@@ -27,13 +27,13 @@
 
     # 输出可直接粘贴的 curl 命令 / JSON
     python3 panel-join.py --format json
-    python3 panel-join.py --format curl --panel https://mb.teyir.com --admin-token <JWT>
+    python3 panel-join.py --format curl --panel https://panel.example.com --admin-token <JWT>
 
     # 直接上报，连面板都不用开：脚本自己 POST /api/nodes
-    python3 panel-join.py --register --panel https://mb.teyir.com --admin-token <JWT>
+    python3 panel-join.py --register --panel https://panel.example.com --admin-token <JWT>
 
     # 令牌不想出现在 ps / shell 历史里，就改用环境变量：
-    PANEL_ADMIN_TOKEN=<JWT> python3 panel-join.py --register --panel https://mb.teyir.com
+    PANEL_ADMIN_TOKEN=<JWT> python3 panel-join.py --register --panel https://panel.example.com
 
 ## 退出码
 
@@ -275,7 +275,7 @@ def main():
     ap.add_argument("--config", default=CONFIG)
     ap.add_argument("--portal", dest="portal_file", default=PORTAL)
     ap.add_argument("--meta", dest="meta_file", default=META)
-    ap.add_argument("--panel", help="面板地址，如 https://mb.teyir.com")
+    ap.add_argument("--panel", help="面板地址，如 https://panel.example.com")
     # 也可用环境变量 PANEL_ADMIN_TOKEN 传：命令行参数会出现在 ps / shell 历史里。
     ap.add_argument("--admin-token", default=os.environ.get("PANEL_ADMIN_TOKEN"),
                     help="面板管理员 JWT（用于 --register 或 --format curl；也可设环境变量 PANEL_ADMIN_TOKEN）")
@@ -326,7 +326,7 @@ def main():
         portal_port = None
     if not api_key:
         print("portal.json 里没有 api_key —— 这台节点的 portal 版本太旧，"
-              "请先升级 hysteria2-installer。", file=sys.stderr)
+              "请先检查节点的独立发布版本和外部控制台兼容性。", file=sys.stderr)
         return 2
 
     cfg = parse_simple_yaml(cfg_text)

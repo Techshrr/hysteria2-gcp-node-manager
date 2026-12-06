@@ -2,8 +2,9 @@
 # ==============================================================================
 # hy2-awgctl —— AmneziaWG (AWG) 服务端控制工具
 #
-# 隶属项目: hysteria2-installer
-# GitHub:   https://github.com/yys9253462-gif/hysteria2-installer
+# 隶属项目: Hysteria 2 GCP Node Manager
+# GitHub:   https://github.com/Techshrr/hysteria2-gcp-node-manager
+# 基于上游 MIT 代码；旧 AWG 二进制来源仅为兼容路径，不是产品安装入口。
 #
 # 为什么是独立脚本：
 #   install.sh 的菜单（命令行）和 portal.py（Web 门户）都要管理 AmneziaWG。
@@ -1974,7 +1975,7 @@ hy2-awgctl —— AmneziaWG (AWG) 服务端控制工具
   qr         <名称> [--endpoint HOST]    直接在终端显示二维码
 
 环境变量:
-  AWG_REPO          二进制来源仓库，默认 yys9253462-gif/hysteria2-installer
+  AWG_REPO          旧版兼容二进制来源（独立签名节点使用已验签本地候选包）
   AWG_RELEASE_TAG   二进制所在 Release 标签，默认 awg-binaries
 
 退出码:
