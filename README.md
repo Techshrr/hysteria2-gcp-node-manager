@@ -27,15 +27,27 @@ installer=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Techshrr/hys
 
 若已下载该次构建的候选 ZIP，将其中 manifest.json 与 bundle.zip 放入同一私有目录，并向已校验的 install-gcp.sh 传入 --candidate-dir /实际目录，可完全离线完成校验和暂存。
 
-## 功能
+## 完整功能概览
 
-保留 Hysteria 2、Xray、sing-box、GOST、WARP、AmneziaWG、多用户、证书、订阅、Web 管理与 API。GCP 保护按本机物理出口流量计量，支持周期额度、熔断及恢复；可选择 Google 服务网络估算扣减（不是账单级免费证明）。不需要 Google OAuth、服务账号、账单授权。
+| 模块 | 当前功能与限制 |
+| :--- | :--- |
+| 主协议及备用通道 | Hysteria 2（QUIC、Salamander、端口跳跃）、Xray VLESS-Reality / VMess-WS-TLS / VLESS Encryption、sing-box AnyTLS / TUIC v5；各协议支持情况以安装核心及配置为准。 |
+| 用户与订阅 | 多用户、到期时间、限额、在线 IP 管理、启停和专属分享；支持 URI、Clash/Mihomo 与 sing-box 配置。AnyTLS 不提供逐用户流量计量或在线 IP 名额统计，不能仅凭 AnyTLS 用户流量触发个人额度。整机物理出口计量仍可覆盖其出站流量。 |
+| 扩展入站 | GOST SOCKS5 / HTTP / HTTPS，AmneziaWG 2/3 用户态 VPN 与 peer 管理。 |
+| 出站路由 | WARP 可选域名分流；支持自定义 SOCKS5、HTTP/HTTPS、直连、全局出口或按域名分流、出口连通性探测与直连地址族选择。HTTP 出站不支持 UDP；探测结果不证明所有代理的实际路由，不保证平台解锁或账号安全。 |
+| 通用节点限额 | 支持物理出口 TX、双向网卡流量或用户流量合计，月度（可选时区及重置时刻）或累计周期，手动校准、超额熔断及恢复；与 GCP 限额及外部控制器停用原因独立。 |
+| GCP 专属保护 | 默认 195 GiB，本机实例身份识别、人工确认 Standard Tier、太平洋时间月份、原始 TX 计量、异常停服和可选 Google 服务网络估算扣减。无需 Google 账号或服务账号权限；估算并非已证实的逐产品免费用量。 |
+| 证书与网络 | 自签、指定证书、本地证书及域名 ACME 证书；支持证书状态、到期提醒、自愈机制和 BBR 管理。证书签发、网络调优与实际效果取决于主机及配置。 |
+| Web 与运维 | 核心安装状态/版本及服务管理、客户端配置、REST API、兼容外部管理控制台、健康检测；独立签名节点不支持旧版门户六文件在线更新。 |
+| 发布与恢复 | 固定提交、完整包校验、签名新机安装、受控维护升级/回退、业务数据私有快照、加密导出及受限配置恢复和客户迁移工具。不是完整主机备份或自动跨实例迁移。 |
+
+独立入口支持 Debian / Ubuntu systemd；Ubuntu 24.04 原生 AMD64 / ARM64 已通过签名生命周期测试，ARMv7 仅有部分依赖/命令的模拟验收，不能视为完整原生节点支持。实际 GCP、公网 WARP 及真实主机断电恢复仍未验证。
 
 ## 源码状态
 
 默认分支其余源码仍为历史基线，**不要直接运行本分支旧的 install.sh**。独立开发源码在 feat/gcp-accounting-foundation，安装入口只使用上方固定提交及摘要。未经明确批准不自动合并开发分支或发布生产版本。原始 MIT 许可证及上游署名保留，协议核心依赖使用各自独立来源。
 
-[MIT License](LICENSE)
+[MIT License](LICENSE) · [项目归属与第三方声明](NOTICE.md)
 
 ## 命令参数与管理参考
 
