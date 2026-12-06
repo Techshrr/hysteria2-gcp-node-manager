@@ -8,22 +8,28 @@
 
 支持 Debian / Ubuntu systemd 环境。需预装 Git、Python 3、OpenSSL、curl 与 sha256sum。若缺少，在测试机上通过系统包管理器安装。以下入口会从 **Techshrr/hysteria2-gcp-node-manager** 获取固定提交，验证候选包摘要及每个文件，并使用既有签名安装监督器。
 
-以 root 在明确授权的全新隔离测试机执行：
+以 root 登录明确授权的全新隔离测试机，在交互终端执行：
 
 ```bash
-installer=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Techshrr/hysteria2-gcp-node-manager/main/install-gcp.sh -o "$installer" && printf '%s  %s\n' 'f9c6b44f8baae59ef2ba5809a99621bff57918030e3022460190146079cf8270' "$installer" | sha256sum -c - && bash "$installer" --apply-fresh --isolated-host
+bash <(curl -fsSL https://raw.githubusercontent.com/Techshrr/hysteria2-gcp-node-manager/main/install-gcp.sh)
 ```
 
-若仅检查和暂存，去掉末尾的两个参数即可；默认不会修改系统服务。脚本使用本机临时测试签名，不是所有者的正式发行签名，不保留测试私钥。已存在的节点拒绝覆盖安装。不得用于生产节点。
+进入菜单后选择 1 安装、2 校验暂存、0 退出。没有交互终端时默认仅校验暂存，不自动安装。脚本内部固定候选提交和包摘要，核验所有文件后才交给安装监督器。已有节点拒绝覆盖安装；不得用于生产节点。临时本机测试签名不是正式发布签名。
+
+快捷命令依赖 HTTPS 和当前仓库入口的可信度，并不独立认证下载的入口脚本。需要核验入口本身时，请先下载并与独立可信渠道取得的 SHA-256 比较，再执行。当前入口 SHA-256：
+
+`0ef8ed9080bdc35cf937383df2704561e7f5096f80f56d3ba5628bedc50fba7c`
+
+自动化隔离安装需显式传入 `--apply-fresh --isolated-host`；只校验可传 `--stage-only`。无需 Google 账号授权。
 
 ### 固定源码与验收
 
-- 独立版本：[724961c3e8d1d6b0964376fc95facca632d754e2](https://github.com/Techshrr/hysteria2-gcp-node-manager/tree/724961c3e8d1d6b0964376fc95facca632d754e2)
-- [完整功能与技术说明](https://github.com/Techshrr/hysteria2-gcp-node-manager/blob/724961c3e8d1d6b0964376fc95facca632d754e2/README.md)
-- [独立签名安装与维护交接](https://github.com/Techshrr/hysteria2-gcp-node-manager/blob/724961c3e8d1d6b0964376fc95facca632d754e2/docs/operator-install.md)
-- [GCP 专项及候选构建](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47621030887)
-- [全量回归](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47621030900)
-- [隔离实机生命周期](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47621028234)
+- 独立版本：[e6580f3fccce4b72e223e7f532a52a2e1a2bef4b](https://github.com/Techshrr/hysteria2-gcp-node-manager/tree/e6580f3fccce4b72e223e7f532a52a2e1a2bef4b)
+- [完整功能与技术说明](https://github.com/Techshrr/hysteria2-gcp-node-manager/blob/e6580f3fccce4b72e223e7f532a52a2e1a2bef4b/README.md)
+- [独立签名安装与维护交接](https://github.com/Techshrr/hysteria2-gcp-node-manager/blob/e6580f3fccce4b72e223e7f532a52a2e1a2bef4b/docs/operator-install.md)
+- [GCP 专项及候选构建](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47662763253)
+- [全量回归](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47662763446)
+- [隔离实机生命周期](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47662758281)
 
 若已下载该次构建的候选 ZIP，将其中 manifest.json 与 bundle.zip 放入同一私有目录，并向已校验的 install-gcp.sh 传入 --candidate-dir /实际目录，可完全离线完成校验和暂存。
 

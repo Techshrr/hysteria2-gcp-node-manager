@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import pty
 from pathlib import Path
 import re
 import secrets
@@ -13,9 +14,9 @@ import sys
 import tempfile
 
 
-PIN = '724961c3e8d1d6b0964376fc95facca632d754e2'
-MANIFEST = '88edaa5d714a4ff37a9671b12d0b86b3621d3343b7a8d69cc8f0bcf07bf4715b'
-BUNDLE = '9bfd353695aa3601b93565f0eb88c6588e06666d3385a2ee612f2130c90b98a0'
+PIN = 'e6580f3fccce4b72e223e7f532a52a2e1a2bef4b'
+MANIFEST = '450cc12dabcc44a9bf30e571f1859c6008999766b83edaabe6d07e80bc86e625'
+BUNDLE = '5a89b6afb51901c23e7c715eaab6802fceeba8b06428269412250306232f1e2f'
 
 
 def require(value, message):
@@ -64,9 +65,23 @@ def main():
            'HY2_PASSWORD': secrets.token_hex(24)}
     created = set()
 
-    def invoke(*args, expected=0, timeout=240):
-        result = subprocess.run(['/bin/bash', str(entry), *args], env=env,
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    def invoke(*args, expected=0, timeout=240, choice=None):
+        if choice is None:
+            result = subprocess.run(['/bin/bash', str(entry), *args], env=env,
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        else:
+            require(not args and choice in ('0', '1', '2', 'invalid'), 'invalid menu fixture')
+            master, slave = pty.openpty()
+            try:
+                os.write(master, (choice + '\n').encode('ascii'))
+                # Exercise the same process-substitution invocation as the README.
+                # Use the checked-out bytes, independent of raw CDN propagation.
+                result = subprocess.run(['/bin/bash', '-c', 'bash <(cat "$1")', 'entry', str(entry)],
+                                        env=env, stdin=slave, capture_output=True, timeout=timeout)
+            finally:
+                os.close(slave)
+                os.close(master)
+            require(b'Select [0/1/2]:' in result.stdout, 'interactive menu did not appear')
         # Installer stdout can contain credentials; do not publish it.
         match = re.search(rb'^Private work directory: (/tmp/hy2-gcp-candidate\.[A-Za-z0-9]+)$',
                           result.stdout, re.M)
@@ -99,6 +114,9 @@ def main():
             invoke('--apply-fresh', expected=2)
             invoke('--isolated-host', expected=2)
             invoke('--unknown', expected=2)
+            invoke('--stage-only', '--apply-fresh', '--isolated-host', expected=2)
+            require(invoke(choice='0') is None, 'exit staged or installed files')
+            require(invoke(choice='invalid', expected=2) is None, 'invalid menu selection modified files')
             offline = invoke('--candidate-dir', str(candidate))
             verified = stage(offline)
             for name in MANAGED:
@@ -119,7 +137,7 @@ def main():
                 'add rule inet ' + fence + ' inbound iifname != "lo" meta l4proto { tcp, udp } ct state != { established, related } drop\n'
             ).encode('ascii'))
             fenced = True
-            online = invoke('--apply-fresh', '--isolated-host', timeout=900)
+            online = invoke(choice='1', timeout=900)
             installed_stage = stage(online)
             receipt = json.loads((installed_stage / RECEIPT).read_bytes())
             require(receipt['commit'] == PIN and receipt['manifest_sha256'] == MANIFEST and
@@ -135,7 +153,7 @@ def main():
             before = helper.credential_state(node)
             invoke('--apply-fresh', '--isolated-host', timeout=240, expected=1)
             require(helper.credential_state(node) == before, 'repeat install modified credentials')
-            print('PASS real online entry, verified installed source and repeat-install refusal', flush=True)
+            print('PASS interactive one-command entry, verified installed source and repeat-install refusal', flush=True)
     finally:
         if fenced:
             result = subprocess.run(['/usr/bin/systemctl', 'stop',

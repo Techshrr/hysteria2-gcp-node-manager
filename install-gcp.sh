@@ -4,22 +4,44 @@ set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 readonly REPO=https://github.com/Techshrr/hysteria2-gcp-node-manager.git
-readonly COMMIT=724961c3e8d1d6b0964376fc95facca632d754e2
+readonly COMMIT=e6580f3fccce4b72e223e7f532a52a2e1a2bef4b
 readonly VERSION=0.1.0.dev0
-readonly MANIFEST_SHA=88edaa5d714a4ff37a9671b12d0b86b3621d3343b7a8d69cc8f0bcf07bf4715b
-readonly BUNDLE_SHA=9bfd353695aa3601b93565f0eb88c6588e06666d3385a2ee612f2130c90b98a0
+readonly MANIFEST_SHA=450cc12dabcc44a9bf30e571f1859c6008999766b83edaabe6d07e80bc86e625
+readonly BUNDLE_SHA=5a89b6afb51901c23e7c715eaab6802fceeba8b06428269412250306232f1e2f
 apply=0
 isolated=0
 candidate=''
+stage_only=0
+interactive=0
+if (( $# == 0 )) && [[ -t 0 ]]; then
+    interactive=1
+fi
 while (($#)); do
     case "$1" in
         --apply-fresh) apply=1; shift ;;
+        --stage-only) stage_only=1; shift ;;
         --isolated-host) isolated=1; shift ;;
         --candidate-dir) [[ $# -ge 2 && -n "$2" ]] || exit 2; candidate=$2; shift 2 ;;
-        --help) printf '%s\n' 'Usage: bash install-gcp.sh [--candidate-dir DIR] [--apply-fresh --isolated-host]' 'Default: verify and stage only. Apply requires an authorized disposable Debian/Ubuntu host, root and an explicit acknowledgement.'; exit 0 ;;
+        --help) printf '%s\n' 'Usage: bash install-gcp.sh [--candidate-dir DIR] [--stage-only | --apply-fresh --isolated-host]' 'Interactive terminal: choose install, verify or exit. Noninteractive default: verify and stage. Apply requires a fresh disposable host and explicit consent.'; exit 0 ;;
         *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
+if (( stage_only && (apply || isolated) )); then
+    echo 'Stage-only and install options are mutually exclusive.' >&2; exit 2
+fi
+if (( interactive )); then
+    printf '%s\n' 'Hysteria 2 GCP Node Manager' 'Development candidate - authorized fresh test hosts only.' \
+        '1. Install on this disposable test host' '2. Verify and stage only' '0. Exit'
+    printf 'Select [0/1/2]: '
+    IFS= read -r choice || exit 2
+    printf '\n'
+    case "$choice" in
+        1) apply=1; isolated=1 ;;
+        2) stage_only=1 ;;
+        0) exit 0 ;;
+        *) echo 'Invalid selection; no changes made.' >&2; exit 2 ;;
+    esac
+fi
 if (( apply != isolated )); then
     echo 'Both --apply-fresh and --isolated-host are required for installation.' >&2
     exit 2
