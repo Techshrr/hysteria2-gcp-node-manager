@@ -118,7 +118,7 @@ def validate_config(config):
     if config['enabled'] and (
             not interfaces or config['identity'] is None
             or config['network_tier'] != 'STANDARD' or checked <= 0):
-        raise ValueError('GCP protection requires interfaces and a verified STANDARD network tier')
+        raise ValueError('GCP protection requires interfaces and a recorded STANDARD network tier')
     return config
 
 
@@ -137,7 +137,7 @@ def build_config(identity, tier_status, interfaces, *, limit_bytes=DEFAULT_LIMIT
             or tier_status.instance_name != identity.instance_name
             or tier_status.instance_id != identity.instance_id):
         raise ValueError('network-tier result does not match the discovered instance')
-    if tier_status.status == 'verified' and len(tier_status.tiers) == 1:
+    if tier_status.status in ('verified', 'operator_confirmed') and len(tier_status.tiers) == 1:
         tier = tier_status.tiers[0]
     elif tier_status.status == 'mixed':
         tier = 'MIXED'
@@ -242,7 +242,7 @@ def startup_check(config_path, state_directory, *, sample_reader=read_guard_samp
 
     No network or cloud credential lookup from a proxy's systemd pre-start
     context. Boot/interface continuity, current counters and cached tier
-    freshness must be valid. The live portal owns ongoing accounting.
+    record must be valid. The live portal owns ongoing accounting.
     A caller must not interpret a pass as account-wide free usage.
     """
     config = load_config(config_path)
@@ -250,8 +250,8 @@ def startup_check(config_path, state_directory, *, sample_reader=read_guard_samp
         return {'enabled': False, 'prospective_used_bytes': None}
     now = int(clock())
     checked = config['tier_checked_at']
-    if not 0 <= now - checked < 21600:
-        raise RuntimeError('GCP network-tier evidence is stale or invalid')
+    if not 0 < checked <= now:
+        raise RuntimeError('GCP local network-tier record is invalid')
     store = StateStore(state_directory)
     with store.locked():
         prior = store.load()
@@ -344,7 +344,7 @@ def poll_once(config_path, state_directory, suspend_callback, *,
         if not config['enabled']:
             return None
         if config['network_tier'] != 'STANDARD' or config['identity'] is None:
-            raise RuntimeError('GCP Standard Tier is not verified')
+            raise RuntimeError('GCP Standard Tier is not recorded')
 
         def collect():
             if identity_reader is not None:
@@ -423,7 +423,7 @@ def read_status(config_path, state_directory, *, clock=time.time, boot_reader=_r
     try:
         now = int(clock())
         fresh = (0 <= now - state.sample.timestamp <= 30
-                 and 0 <= now - config['tier_checked_at'] < 21600
+                 and 0 < config['tier_checked_at'] <= now
                  and state.sample.boot_id == boot_reader()
                  and [row[0] for row in state.sample.interfaces] == config['interfaces'])
     except Exception:

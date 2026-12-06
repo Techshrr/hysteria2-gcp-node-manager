@@ -74,7 +74,6 @@ except ImportError as _e:      # pragma: no cover - 只在部署缺文件时触�
 # Optional GCP runtime: legacy portal bundles remain usable without it;
 # an existing GCP configuration is handled fail-closed by the quota worker.
 try:
-    from gcp_node.reconcile import read_account_summary as _gcp_read_account_summary
     from gcp_node.accounting import GIB as _GCP_GIB
     from gcp_node.compute_api import read_network_tier as _gcp_read_network_tier
     from gcp_node.discovery import discover as _gcp_discover
@@ -3700,8 +3699,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         <div class="gcp-stat"><span>网络等级</span><strong id="gcp-tier">未检查</strong></div>
       </div>
       <div class="gcp-progress-track"><div class="gcp-progress-fill" id="gcp-progress-bar" style="width:0%"></div></div>
-      <div class="gcp-meta" id="gcp-meta">尚未检查 Compute Engine 身份与网络等级。</div>
-      <div class="gcp-meta" id="gcp-account-report" role="status">账单账户离线报告：尚未导入（独立于本机保护）</div>
+      <div class="gcp-meta" id="gcp-meta">尚未识别实例或由管理员确认网络等级。</div>
       <details class="gcp-settings">
         <summary>配置与操作</summary>
         <div class="gcp-form-grid">
@@ -3716,10 +3714,10 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
             <small>默认 195 GiB，留出安全余量；达到上限会停用全部对外代理服务。</small>
           </div>
         </div>
-        <p class="gcp-warning">重要：这是单台实例的原始出站 TX 保护，不是 GCP 账单账户剩余额度。它不会自动扣除 Google 服务的候选免费流量，也不能代替账单 SKU 对账；账单账户额度可能由多个项目共同消耗。</p>
+        <p class="gcp-warning">重要：这是单台实例的原始出站 TX 保护，不是 GCP 账单账户剩余额度。不会扣除候选免费流量；不需要 Google 登录、服务账号权限或账单授权。网络等级由管理员在云控制台自行核实。</p>
         <div class="gcp-actions">
-          <button class="button" type="button" id="btn-gcp-check">检查 GCP 身份与网络等级</button>
-          <button class="button primary" type="button" id="btn-gcp-enable">启用本机保护</button>
+          <button class="button" type="button" id="btn-gcp-check">识别实例并确认 Standard Tier</button>
+          <button class="button primary" type="button" id="btn-gcp-enable">保存额度并启用保护</button>
           <button class="nq-ghost-btn" type="button" id="btn-gcp-disable">关闭保护</button>
           <button class="button danger" type="button" id="btn-gcp-reset">显式重置账本</button>
         </div>
@@ -11451,15 +11449,10 @@ def serve(path):
         config = _gcp_load_config(GCP_QUOTA_CONFIG_PATH)
         if not _gcp_identity_matches(identity, config['identity']):
             raise RuntimeError('Compute Engine identity changed')
-        checked = config['tier_checked_at']
-        wall = int(time.time())
-        if checked <= 0 or wall < checked or wall - checked >= 21600:
-            tier = _gcp_read_network_tier(identity)
-            if tier.status != 'verified' or tier.tiers != ('STANDARD',):
-                raise RuntimeError('Compute Engine Standard Tier verification failed')
-            refreshed = dict(config)
-            refreshed['tier_checked_at'] = tier.checked_at
-            _gcp_save_config(GCP_QUOTA_CONFIG_PATH, refreshed)
+        # The tier is an operator's local record, not a live cloud assertion.
+        # Keep identity/counter continuity checks; never fetch service-account credentials.
+        if config['network_tier'] != 'STANDARD' or not 0 < config['tier_checked_at'] <= int(time.time()):
+            raise RuntimeError('local Standard Tier declaration is invalid')
         return identity
 
     def _gcp_apply_suspension(tripped):
@@ -20288,7 +20281,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 status['billing_account_remaining_bytes'] = None
                 status['candidate_exempt_bytes'] = None
                 status['verified_billing_bytes'] = None
-                status['offline_account_report'] = _gcp_read_account_summary(portal_path.parent)
+                status['network_tier_source'] = 'local_record_not_live_verified'
                 status['warning'] = '本机原始 TX 保护，不代表 GCP 账单账户剩余额度；未扣除任何候选免费流量。'
                 return self.reply_json(200, {'ok': True, 'quota': status})
             except Exception as exc:
@@ -20355,7 +20348,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 status['billing_account_remaining_bytes'] = None
                 status['candidate_exempt_bytes'] = None
                 status['verified_billing_bytes'] = None
-                status['offline_account_report'] = _gcp_read_account_summary(portal_path.parent)
+                status['network_tier_source'] = 'local_record_not_live_verified'
                 status['warning'] = '本机原始 TX 保护，不代表 GCP 账单账户剩余额度；未扣除任何候选免费流量。'
                 return status
 
@@ -20366,7 +20359,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 return self.reply_json(409, {'ok': False, 'error': 'GCP 保护操作正在进行，请稍后重试'})
             except PermissionError:
                 return self.reply_json(403, {'ok': False,
-                    'error': 'Compute Engine 只读 API 权限不足；需要 compute.readonly OAuth scope 与 compute.instances.get IAM 权限'})
+                    'error': '本机保护操作权限不足；请检查节点配置文件权限'})
             except Exception as exc:
                 return self.reply_json(500, {'ok': False, 'error': 'GCP guard operation failed: ' + type(exc).__name__})
 
@@ -20384,25 +20377,28 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     identity = _gcp_discover()
                     if identity is None:
                         return self.reply_json(400, {'ok': False, 'error': '当前主机不是已识别的 Compute Engine 实例'})
-                    tier = _gcp_read_network_tier(identity)
-                    candidate = _gcp_build_config(
-                        identity, tier, config['interfaces'],
-                        limit_bytes=config['limit_bytes'], enabled=False)
-                    if config['enabled']:
-                        if (not _gcp_identity_matches(identity, config['identity'])
-                                or candidate['network_tier'] != 'STANDARD'):
+                    same_identity = _gcp_identity_matches(identity, config['identity'])
+                    if (config['enabled'] or os.path.lexists(GCP_QUOTA_STATE_DIR)) and not same_identity:
+                        if config['enabled']:
                             _gcp_apply_suspension(True)
-                            return self.reply_json(409, {'ok': False,
-                                'error': '实例身份或 Standard Tier 验证发生变化；保护已熔断，请检查配置'})
-                        candidate['enabled'] = True
-                        _gcp_validate_config(candidate)
-                    _gcp_save_config(GCP_QUOTA_CONFIG_PATH, candidate)
+                        return self.reply_json(409, {'ok': False,
+                            'error': '实例身份与历史配置或账本不一致；拒绝覆盖'})
+                    confirmation = params.get('confirm_standard')
+                    confirmed = confirmation is True or confirmation == 'true'
+                    if confirmation is not None and not confirmed:
+                        return self.reply_json(400, {'ok': False, 'error': '缺少明确的 Standard Tier 确认'})
+                    if confirmed or not same_identity:
+                        tier = _gcp_read_network_tier(identity, confirmed_standard=confirmed)
+                        candidate = _gcp_build_config(
+                            identity, tier, config['interfaces'],
+                            limit_bytes=config['limit_bytes'], enabled=config['enabled'])
+                        _gcp_save_config(GCP_QUOTA_CONFIG_PATH, candidate)
                     return self.reply_json(200, {'ok': True, 'quota': _status_payload(),
-                                                  'message': 'GCP 实例身份与网络等级检查完成'})
+                                                  'message': 'GCP 实例已识别；网络等级仅为本机管理员记录，不调用云 API'})
 
                 if action == 'enable':
                     if config['network_tier'] != 'STANDARD' or config['identity'] is None:
-                        return self.reply_json(409, {'ok': False, 'error': '请先检查并确认 STANDARD 网络等级'})
+                        return self.reply_json(409, {'ok': False, 'error': '请先在云控制台核实并在本机确认 STANDARD 网络等级'})
                     identity = _gcp_discover()
                     if not _gcp_identity_matches(identity, config['identity']):
                         _gcp_apply_suspension(True)
@@ -20474,7 +20470,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     return self.reply_json(200, {'ok': True, 'quota': _status_payload(), 'message': 'GCP 保护已关闭'})
 
                 if not config['enabled'] or config['network_tier'] != 'STANDARD':
-                    return self.reply_json(409, {'ok': False, 'error': '只有已启用且 Standard Tier 已验证的配置可以重置'})
+                    return self.reply_json(409, {'ok': False, 'error': '只有已启用且已记录 Standard Tier 的配置可以重置'})
                 confirmed = params.get('confirm_reset')
                 if confirmed is not True and confirmed not in ('true', 'yes', 'RESET_GCP_USAGE'):
                     return self.reply_json(400, {'ok': False, 'error': '缺少明确的流量账本重置确认'})
@@ -20482,20 +20478,16 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 if not _gcp_identity_matches(identity, config['identity']):
                     _gcp_apply_suspension(True)
                     return self.reply_json(409, {'ok': False, 'error': '实例身份不一致，拒绝重置账本'})
-                tier = _gcp_read_network_tier(identity)
-                if tier.status != 'verified' or tier.tiers != ('STANDARD',):
+                if not 0 < config['tier_checked_at'] <= int(time.time()):
                     _gcp_apply_suspension(True)
-                    return self.reply_json(409, {'ok': False, 'error': 'Standard Tier 复核失败，拒绝重置账本'})
-                refreshed = dict(config)
-                refreshed['tier_checked_at'] = tier.checked_at
-                _gcp_save_config(GCP_QUOTA_CONFIG_PATH, refreshed)
-                _gcp_reset_state(refreshed, GCP_QUOTA_STATE_DIR, confirmed=True)
+                    return self.reply_json(409, {'ok': False, 'error': '本机网络等级记录无效，拒绝重置账本'})
+                _gcp_reset_state(config, GCP_QUOTA_STATE_DIR, confirmed=True)
                 _gcp_apply_suspension(False)
                 return self.reply_json(200, {'ok': True, 'quota': _status_payload(),
                                               'message': '本机原始 TX 账本已显式重置；其他停用原因不受影响'})
             except PermissionError:
                 return self.reply_json(403, {'ok': False,
-                    'error': 'Compute Engine 只读 API 权限不足；需要 compute.readonly OAuth scope 与 compute.instances.get IAM 权限'})
+                    'error': '本机保护操作权限不足；请检查节点配置文件权限'})
             except Exception as exc:
                 return self.reply_json(500, {'ok': False, 'error': 'GCP guard operation failed: ' + type(exc).__name__})
 

@@ -864,10 +864,9 @@ class SystemdMaintenance:
         This does not start any proxy, verify protocol handshakes or bypass
         the portal's normal quota worker. Use only on isolated test hosts.
         """
-        from .runtime import (policy_transaction, load_config, save_config,
+        from .runtime import (policy_transaction, load_config,
                               identity_matches, startup_check, poll_once)
         from .discovery import discover
-        from .compute_api import read_network_tier
 
         identifier, files = _verify(package, self.updater.public_key,
                                     self.updater.pin, version, previous=True)
@@ -897,13 +896,10 @@ class SystemdMaintenance:
             identity = discover()
             if not identity_matches(identity, config['identity']):
                 raise RuntimeError('GCP identity changed; proxy hold retained')
-            tier = read_network_tier(identity)
-            if (tier.status != 'verified' or tier.tiers != ('STANDARD',)
-                    or (tier.project_id, tier.zone, tier.instance_name, tier.instance_id) !=
-                    (identity.project_id, identity.zone, identity.instance_name, identity.instance_id)):
-                raise RuntimeError('GCP network tier verification failed; proxy hold retained')
-            refreshed = dict(config, tier_checked_at=tier.checked_at)
-            save_config(config_path, refreshed)
+            # Preserve the operator's existing tier record and original ledger.
+            # No cloud credential or cloud API is required for maintenance.
+            if config['network_tier'] != 'STANDARD' or config['tier_checked_at'] <= 0:
+                raise RuntimeError('GCP local tier record invalid; proxy hold retained')
             trips = []
             # Advance the original ledger with real counters, not a new baseline.
             state = poll_once(config_path, state_path, trips.append,
@@ -931,7 +927,7 @@ class SystemdMaintenance:
             if (units[PORTAL_UNIT]['ActiveState'] != 'active' or units[PORTAL_UNIT]['Job']
                     or probe(portal_port(self.root)) is not True
                     or proxy_release_policy(self.root, allow_gcp_enabled=True) is not None
-                    or load_config(config_path) != refreshed):
+                    or load_config(config_path) != config):
                 raise RuntimeError('policy or portal changed; proxy hold retained')
             evidence = startup_check(config_path, state_path)
             (self.root / PROXY_HOLD).unlink()

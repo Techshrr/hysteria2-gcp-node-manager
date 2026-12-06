@@ -5067,7 +5067,6 @@ const gcpEls = {
   remaining: document.getElementById('gcp-remaining'),
   tier: document.getElementById('gcp-tier'),
   meta: document.getElementById('gcp-meta'),
-  accountReport: document.getElementById('gcp-account-report'),
   progress: document.getElementById('gcp-progress-bar'),
   interfaces: document.getElementById('gcp-interfaces'),
   limitGiB: document.getElementById('gcp-limit-gib'),
@@ -5078,6 +5077,10 @@ const gcpEls = {
   disable: document.getElementById('btn-gcp-disable'),
   reset: document.getElementById('btn-gcp-reset'),
 };
+
+let gcpLimitDirty = false;
+let gcpCanEnable = false;
+if (gcpEls.limitGiB) gcpEls.limitGiB.addEventListener('input', () => { gcpLimitDirty = true; });
 
 function gcpFmtBytes(value) {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—';
@@ -5106,7 +5109,7 @@ function renderGcpQuota(q) {
   if (gcpEls.used) gcpEls.used.textContent = gcpFmtBytes(used);
   if (gcpEls.limit) gcpEls.limit.textContent = gcpFmtBytes(limit);
   if (gcpEls.remaining) gcpEls.remaining.textContent = gcpFmtBytes(remaining);
-  if (gcpEls.tier) gcpEls.tier.textContent = q.network_tier || '未检查';
+  if (gcpEls.tier) gcpEls.tier.textContent = q.network_tier === 'STANDARD' ? 'STANDARD（本机记录）' : (q.network_tier || '未确认');
   if (gcpEls.progress) {
     gcpEls.progress.style.width = (enabled && used !== null ? pct : 0) + '%';
     gcpEls.progress.className = 'gcp-progress-fill' + (tripped ? ' danger' : (pct >= 80 ? ' warn' : ''));
@@ -5122,7 +5125,7 @@ function renderGcpQuota(q) {
       gcpEls.pill.textContent = '实时保护中';
       gcpEls.pill.className = 'gcp-pill ok';
     } else if (q.network_tier === 'STANDARD') {
-      gcpEls.pill.textContent = '已验证 · 未启用';
+      gcpEls.pill.textContent = '已记录 · 未启用';
       gcpEls.pill.className = 'gcp-pill';
     } else {
       gcpEls.pill.textContent = '未配置';
@@ -5133,37 +5136,27 @@ function renderGcpQuota(q) {
   let meta = identity
     ? '项目 ' + (identity.project_id || '—') + ' · 区域 ' + (identity.region || '—')
       + ' · 可用区 ' + (identity.zone || '—') + ' · 实例 ' + (identity.instance_name || '—')
-    : '尚未检查 Compute Engine 身份与网络等级。';
+    : '尚未识别 Compute Engine 实例或确认网络等级。';
   if (q.tier_checked_at) {
-    try { meta += ' · 网络等级检查于 ' + new Date(Number(q.tier_checked_at) * 1000).toLocaleString(); } catch (_) {}
+    try { meta += ' · 本机网络等级记录于 ' + new Date(Number(q.tier_checked_at) * 1000).toLocaleString(); } catch (_) {}
   }
   const ifaces = Array.isArray(q.interfaces) ? q.interfaces.join(', ') : '';
   if (ifaces) meta += ' · 网卡 ' + ifaces;
-  if (q.status === 'evidence_stale') meta += ' · 计量或网络等级证据已过期，或主机已重启；可用余量未知';
-  if (q.suspended === true) meta += ' · 当前仍有 GCP 本机熔断原因，需显式重置后恢复';
+  if (q.status === 'evidence_stale') meta += ' · 本机计量证据过期或主机已重启；可用余量未知';
+  if (q.suspended === true) meta += ' · 当前存在 GCP 熔断原因；正常周期、提高额度或明确重置后按本机策略恢复';
   if (gcpEls.meta) gcpEls.meta.textContent = meta;
-  if (gcpEls.accountReport) {
-    const report = q.offline_account_report;
-    let detail = '账单账户离线报告：尚未导入（独立于本机保护）';
-    if (report && report.status === 'invalid') detail = '账单账户离线报告：校验失败，余量未知';
-    else if (report && report.status === 'reported') {
-      detail = '人工账单报告（' + String(report.usage_month || '—') + '） · Standard 已报告 ' + gcpFmtBytes(report.reported_standard_bytes)
-        + ' · Google 服务已报告 ' + gcpFmtBytes(report.reported_google_service_bytes)
-        + ' · 保守余量估计 ' + gcpFmtBytes(report.reported_remaining_bytes);
-      if (report.coverage_end) detail += ' · 覆盖至 ' + new Date(Number(report.coverage_end) * 1000).toLocaleString();
-      if (report.reported_remaining_bytes == null) detail += ' · 范围、时效或 SKU/调整证据不足';
-      detail += '（非实时账单，不影响本机熔断）';
-    }
-    gcpEls.accountReport.textContent = detail;
-  }
   if (gcpEls.interfaces && !gcpEls.interfaces.value) {
     const available = Array.isArray(q.available_interfaces) ? q.available_interfaces : [];
     gcpEls.interfaces.value = ifaces || available.join(',');
   }
-  if (gcpEls.limitGiB && q.limit_bytes && Number(q.limit_bytes) > 0) {
+  if (gcpEls.limitGiB && !gcpLimitDirty && document.activeElement !== gcpEls.limitGiB && q.limit_bytes && Number(q.limit_bytes) > 0) {
     gcpEls.limitGiB.value = String(Math.round(Number(q.limit_bytes) / (1024 ** 3)));
   }
-  if (gcpEls.enable) gcpEls.enable.disabled = enabled || q.network_tier !== 'STANDARD' || !identity;
+  gcpCanEnable = q.network_tier === 'STANDARD' && !!identity;
+  if (gcpEls.enable) {
+    gcpEls.enable.disabled = !gcpCanEnable;
+    gcpEls.enable.textContent = enabled ? '保存本机额度' : '保存额度并启用保护';
+  }
   if (gcpEls.disable) gcpEls.disable.disabled = !enabled || tripped || uncertain;
   if (gcpEls.reset) gcpEls.reset.disabled = !enabled;
 }
@@ -5223,11 +5216,22 @@ if (gcpEls.refresh) {
 }
 if (gcpEls.check) {
   gcpEls.check.addEventListener('click', async () => {
-    gcpEls.check.disabled = true;
-    gcpSetMsg('正在通过 GCP metadata 与只读 Compute API 检查实例…', '');
+    let confirmed = false;
     try {
-      const result = await gcpPost('check');
-      gcpSetMsg(result.message || 'GCP 身份与网络等级检查完成', 'ok');
+      confirmed = typeof showConfirm === 'function'
+        ? await showConfirm({
+            title: '确认本机网络等级',
+            text: '请先自行在 Google Cloud 控制台核实此实例的外部网络等级为 Standard。系统只记录你的确认，不登录 Google、不读取账号令牌、不调用云 API。',
+            confirmText: '已核实 Standard', isWarn: true
+          })
+        : window.confirm('是否已自行核实此实例使用 Standard Tier？系统不读取 Google 账号凭据。');
+    } catch (_) { confirmed = false; }
+    if (!confirmed) return;
+    gcpEls.check.disabled = true;
+    gcpSetMsg('正在识别本机实例并保存网络等级记录…', '');
+    try {
+      const result = await gcpPost('check', { confirm_standard: 'true' });
+      gcpSetMsg(result.message || 'GCP 实例已识别，Standard 已记录', 'ok');
       await loadGcpQuota(false);
     } catch (err) { gcpSetMsg(err.message || String(err), 'err'); }
     finally { gcpEls.check.disabled = false; }
@@ -5240,24 +5244,25 @@ if (gcpEls.enable) {
     try {
       confirmed = typeof showConfirm === 'function'
         ? await showConfirm({
-            title: '启用 GCP 本机出站保护',
-            text: '启用后按所选物理网卡原始 TX 计量。达到上限或计量不确定时，会自动停止全部对外代理服务；控制中心仍保持可用。此功能不等于账单账户余额。',
+            title: '保存 GCP 本机出站保护额度',
+            text: '按所选物理网卡原始 TX 计量。修改额度保留已有账本，不清零；达到上限或计量不确定时自动停服，控制中心仍可用。其他停用原因不会解除。',
             icon: '⚠️', confirmText: '启用本机保护', isWarn: true
           })
         : window.confirm('启用后达到上限或计量不确定时将自动停止全部对外代理服务，是否继续？');
     } catch (_) { confirmed = false; }
     if (!confirmed) return;
     gcpEls.enable.disabled = true;
-    gcpSetMsg('正在建立本机计量基线并启用保护…', '');
+    gcpSetMsg('正在保存本机额度，已有账本将保留…', '');
     try {
       const result = await gcpPost('enable', {
         interfaces: gcpEls.interfaces ? gcpEls.interfaces.value.trim() : '',
         limit_gib: gcpEls.limitGiB ? gcpEls.limitGiB.value.trim() : '195'
       });
+      gcpLimitDirty = false;
       gcpSetMsg(result.message || 'GCP 本机保护已启用', 'ok');
       await loadGcpQuota(false);
     } catch (err) { gcpSetMsg(err.message || String(err), 'err'); }
-    finally { gcpEls.enable.disabled = false; }
+    finally { gcpEls.enable.disabled = !gcpCanEnable; }
   });
 }
 if (gcpEls.disable) {
@@ -5298,7 +5303,7 @@ if (gcpEls.reset) {
     } catch (_) { confirmed = false; }
     if (!confirmed) return;
     gcpEls.reset.disabled = true;
-    gcpSetMsg('正在重新验证身份、网络等级并重置账本…', '');
+    gcpSetMsg('正在核对本机身份并重置账本…', '');
     try {
       const result = await gcpPost('reset', { confirm_reset: 'true' });
       gcpSetMsg(result.message || 'GCP 本机账本已重置', 'ok');

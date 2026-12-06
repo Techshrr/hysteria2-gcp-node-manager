@@ -253,7 +253,7 @@ class SystemdMaintenanceTests(unittest.TestCase):
             return real_poll(path, directory, callback,
                              sample_reader=lambda _: sample(120, 1001), **kwargs)
         with patch('gcp_node.discovery.discover', return_value=IDENTITY), \
-             patch('gcp_node.compute_api.read_network_tier', return_value=TIER), \
+             patch('gcp_node.compute_api.read_network_tier', side_effect=AssertionError('cloud lookup forbidden')), \
              patch('gcp_node.runtime.poll_once', side_effect=advance), \
              patch('gcp_node.runtime.startup_check', side_effect=RuntimeError('unsafe')):
             with self.assertRaisesRegex(RuntimeError, 'unsafe'):
@@ -261,7 +261,7 @@ class SystemdMaintenanceTests(unittest.TestCase):
         self.assertTrue((self.node / PROXY_HOLD).exists())
         self.assertEqual(read_status(self.ledger, state_dir)['used_bytes'], 20)
         with patch('gcp_node.discovery.discover', return_value=IDENTITY), \
-             patch('gcp_node.compute_api.read_network_tier', return_value=TIER), \
+             patch('gcp_node.compute_api.read_network_tier', side_effect=AssertionError('cloud lookup forbidden')), \
              patch('gcp_node.runtime.poll_once', side_effect=advance), \
              patch('gcp_node.runtime.startup_check', return_value=evidence):
             result = self.maintenance.release_gcp_proxies(self.old, version=VERSION, probe=lambda _: True)

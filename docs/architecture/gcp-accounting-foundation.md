@@ -1,5 +1,8 @@
 # GCP accounting foundation (development only)
 
+> **当前范围（覆盖下文历史方案）：** GCP 保护完全在本机运行；旧 Compute API / service-account token 路径已移除，`compute_api.py` 仅保留本机网络等级声明和兼容类型。管理员在自己的控制台独立核实 Standard，门户记录确认，不获取凭据、不调用云 API。旧配置中的 `tier_checked_at` 表示本机记录时间，不按六小时自动过期；计量样本的新鲜度、启动保护、身份与网卡连续性要求继续生效。账单对账不进入门户、不影响保护、不作为项目交付条件；旧离线命令仅兼容保留。维护释放不会刷新云网络等级，也不会重置账本。以下旧版 API、账单报告及验收计划描述仅供历史追踪，以此段及实际代码为准。
+
+
 Related: #1, #2. Upstream baseline: `yys9253462-gif/hysteria2-installer` at `4215ab8984ea1705fdcfcfa66433e1b88ae0b1d4` (Portal 2.78).
 
 This is an independent product foundation, not an upstream portal patch. The upstream baseline files remain byte-for-byte unchanged. The GCP runtime is now wired into the authenticated portal UI, API and 5-second fail-closed quota worker; it is opt-in and protects only the selected instance-local physical TX counters. It does not classify billable SKUs, deduct Google-service candidate traffic or report billing-account remaining allowance. The signed fresh-host handoff is experimental; a production-grade product updater, migration path and rollback transaction are still incomplete. Do not deploy it to the existing production node.

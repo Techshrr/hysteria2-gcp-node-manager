@@ -176,7 +176,7 @@ class GcpRuntimeTests(unittest.TestCase):
                           sample_reader=lambda _: sample(200, 1001), clock=lambda: 1001)
         self.assertEqual(ledger.read_bytes(), before)
 
-    def test_startup_check_rejects_stale_tier_counter_reset_reboot_and_duplicate(self):
+    def test_startup_check_rejects_stale_sample_counter_reset_reboot_and_duplicate(self):
         config = make_config()
         save_config(self.config_path, config)
         initialize_state(config, self.state_dir, sample_reader=lambda _: sample(100))
@@ -192,6 +192,21 @@ class GcpRuntimeTests(unittest.TestCase):
                 startup_check(self.config_path, self.state_dir,
                               sample_reader=lambda _: current, clock=lambda: now)
         self.assertEqual(read_status(self.config_path, self.state_dir)['used_bytes'], 0)
+
+    def test_local_tier_record_does_not_expire_or_require_cloud_authorization(self):
+        config = make_config(limit=100)
+        save_config(self.config_path, config)
+        now = 1000 + 30 * 86400
+        initialize_state(config, self.state_dir, sample_reader=lambda _: sample(100, now))
+        result = startup_check(self.config_path, self.state_dir,
+                               sample_reader=lambda _: sample(101, now + 1), clock=lambda: now + 1)
+        self.assertEqual(result['prospective_used_bytes'], 1)
+        self.assertEqual(read_status(self.config_path, self.state_dir, clock=lambda: now,
+                                     boot_reader=lambda: BOOT)['status'], 'monitoring')
+        save_config(self.config_path, dict(config, tier_checked_at=now + 100))
+        with self.assertRaisesRegex(RuntimeError, 'local network-tier record'):
+            startup_check(self.config_path, self.state_dir,
+                          sample_reader=lambda _: sample(101, now + 1), clock=lambda: now + 1)
 
     def test_startup_check_refuses_stale_durable_collector_even_with_fresh_counters(self):
         config = make_config(limit=100)

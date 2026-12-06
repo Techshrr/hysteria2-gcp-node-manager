@@ -143,6 +143,47 @@ class GcpPortalIntegrationTests(unittest.TestCase):
             self.assertEqual(trips, [True, True])
             self.assertFalse((state / 'ledger.json').exists())
 
+    def test_local_tier_confirmation_and_existing_ledger_are_independent_of_cloud_api(self):
+        from gcp_node.compute_api import read_network_tier
+        from gcp_node.runtime import default_config, build_config, identity_matches, save_config, load_config
+        from test_gcp_runtime import IDENTITY
+        tree = ast.parse(PORTAL.read_text(encoding='utf-8'))
+        node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                    and n.name == '_apply_gcp_quota_action')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / 'config'
+            state = root / 'state'
+            trips = []
+            ns = dict(os=os, GCP_QUOTA_CONFIG_PATH=path, GCP_QUOTA_STATE_DIR=state,
+                      _gcp_default_config=default_config, _gcp_load_config=load_config,
+                      _gcp_save_config=save_config, _gcp_discover=lambda: IDENTITY,
+                      _gcp_identity_matches=identity_matches,
+                      _gcp_read_network_tier=read_network_tier, _gcp_build_config=build_config,
+                      _gcp_apply_suspension=trips.append)
+            exec(compile(ast.Module(body=[node], type_ignores=[]), str(PORTAL), 'exec'), ns)
+            handler = SimpleNamespace(reply_json=lambda code, body: (code, body))
+            call = lambda action, params: ns['_apply_gcp_quota_action'](
+                handler, action, params, lambda: load_config(path))
+            self.assertEqual(call('check', {})[0], 200)
+            self.assertEqual(load_config(path)['network_tier'], 'UNKNOWN')
+            self.assertEqual(call('enable', {})[0], 409)
+            self.assertEqual(call('check', {'confirm_standard': 'false'})[0], 400)
+            self.assertEqual(call('check', {'confirm_standard': 'true'})[0], 200)
+            config = load_config(path)
+            self.assertEqual(config['network_tier'], 'STANDARD')
+            config.update(enabled=True, interfaces=['ens4'])
+            save_config(path, config)
+            state.mkdir()
+            ledger = state / 'ledger.json'
+            ledger.write_bytes(b'original ledger')
+            self.assertEqual(call('check', {})[0], 200)
+            self.assertEqual(load_config(path), config)
+            self.assertEqual(call('check', {'confirm_standard': True})[0], 200)
+            self.assertTrue(load_config(path)['enabled'])
+            self.assertEqual(ledger.read_bytes(), b'original ledger')
+            self.assertEqual(trips, [])
+
     def test_proxy_release_refuses_orphaned_gcp_state(self):
         from gcp_node.release_update import proxy_release_policy
         with tempfile.TemporaryDirectory() as folder:
@@ -218,9 +259,12 @@ class GcpPortalIntegrationTests(unittest.TestCase):
         self.assertIn("location.pathname + 'gcp-traffic-quota'", assets)
         self.assertIn("confirm_reset: 'true'", assets)
         self.assertIn('GCP 账单账户剩余额度', portal)
-        self.assertIn('id="gcp-account-report"', portal)
-        self.assertIn("status['offline_account_report'] = _gcp_read_account_summary(portal_path.parent)", portal)
-        self.assertIn('gcpEls.accountReport.textContent = detail', assets)
+        self.assertNotIn('id="gcp-account-report"', portal)
+        self.assertNotIn('_gcp_read_account_summary', portal)
+        self.assertIn("confirm_standard: 'true'", assets)
+        self.assertIn("status['network_tier_source'] = 'local_record_not_live_verified'", portal)
+        self.assertNotIn('compute.readonly', portal)
+        self.assertNotIn("gcpEls.enable.disabled = enabled ||", assets)
 
 
 if __name__ == '__main__':
