@@ -576,7 +576,7 @@ class MeterAccountingTest(unittest.TestCase):
                '_local_blob_sha': blob, '_version_triple': lambda path, name: ('current', 'latest', True),
                '_usage_runtime': runtime, 'usage_meter': self.meter,
                'usage_summary': self.meter.summary, 'MASTER_USER_ID': 'admin_master',
-               'subprocess': subprocess, 'urllib': urllib, 'json': json,
+               'subprocess': subprocess, 'urllib': urllib, 'json': json, 'os': __import__('os'),
                'parse_qs': urllib.parse.parse_qs, 'time': __import__('time'),
                '_ver_cache': {'t':0}, '_core_ver_cache': {'t':0, 'tag':''}, 'core_version_key': lambda value: (), '_log_ignored': lambda where, exc: None}
         exec(compile(ast.Module(body=[fn], type_ignores=[]), 'version-bundle', 'exec'), env)
@@ -588,6 +588,9 @@ class MeterAccountingTest(unittest.TestCase):
              patch.object(urllib.request, 'urlopen', side_effect=OSError('offline')):
             result = env['_h_get_check_version'](Handler(), '')
         bundle = result['portal_bundle']
+        self.assertEqual(result['portal_update_status'], 'signed_bundle_required')
+        self.assertIs(result['portal_signed_bundle_required'], True)
+        self.assertIs(result['portal_has_update'], False)
         self.assertEqual(len(bundle['files']), 6)
         self.assertEqual(bundle['files']['portal.py'], blob(ROOT / 'portal.py'))
         self.assertEqual(bundle['runtime_revision'], runtime.ACCOUNTING_REVISION)

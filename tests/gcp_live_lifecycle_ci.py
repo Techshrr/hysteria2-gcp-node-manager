@@ -1452,8 +1452,8 @@ def exercise_portal_http(root):
     credentials = base64.b64encode(
         (access['username'] + ':' + access['password']).encode('utf-8')).decode('ascii')
 
-    def request(method, path, *, body=None, headers=None):
-        connection = http.client.HTTPConnection('127.0.0.1', portal['port'], timeout=8)
+    def request(method, path, *, body=None, headers=None, timeout=8):
+        connection = http.client.HTTPConnection('127.0.0.1', portal['port'], timeout=timeout)
         try:
             connection.request(method, path, body=body, headers=headers or {})
             response = connection.getresponse()
@@ -1521,6 +1521,34 @@ def exercise_portal_http(root):
     require(code == 409, 'signed node accepted legacy online update')
     require(code_before == {name: hashlib.sha256((root / name).read_bytes()).digest()
                            for name in MANAGED}, 'rejected update changed signed files')
+    protocol_reads = ('warp-status', 'reality-status', 'vmess-status', 'vlessenc-status',
+                      'anytls-status', 'tuic-status', 'cores-status', 'outbounds/list')
+    for name in protocol_reads:
+        code, _, _ = request('GET', prefix + name)
+        require(code == 401, 'anonymous protocol status read accepted: ' + name)
+        code, _, payload = request('GET', prefix + name, headers=session)
+        require(code == 200, 'authenticated protocol status read failed: ' + name)
+        value = json.loads(payload)
+        require(isinstance(value, dict) and value.get('ok') is True,
+                'invalid protocol status payload: ' + name)
+        if name in ('reality-status', 'vmess-status', 'vlessenc-status', 'anytls-status', 'tuic-status'):
+            require(value.get('active') is False and isinstance(value.get('config'), dict),
+                    'fresh node advertises an active auxiliary protocol: ' + name)
+        if name == 'warp-status':
+            require(value.get('installed') is False and value.get('enabled') is False,
+                    'fresh node advertises active WARP')
+        if name == 'cores-status':
+            core = next((item for item in value.get('cores', []) if item.get('id') == 'hysteria'), None)
+            require(isinstance(core, dict) and core.get('installed') is True and core.get('state') == 'active',
+                    'core status does not match actual running service')
+    for name in ('manage-proxy', 'manage-warp', 'manage-amneziawg', 'manage-reality',
+                 'manage-vmess', 'manage-vlessenc', 'manage-anytls', 'manage-tuic',
+                 'manage-outbounds', 'install-core', 'uninstall-core'):
+        code, _, _ = request('POST', prefix + name, body='action=invalid-ci-fixture',
+                             headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        require(code == 401, 'anonymous protocol mutation accepted: ' + name)
+    print('PASS real HTTP protocol status and anonymous mutation rejection', flush=True)
+
     # Exercise actual management mutations on the disposable current node.
     # Do not persist any fixture credentials in CI output, and do not mutate
     # the administrator or any production account.
@@ -1621,6 +1649,45 @@ def exercise_portal_http(root):
     print('PASS real web customer create/conflict/delete, API disable/renew/enable, '
           'persistent state, master protection and authentication', flush=True)
 
+    # Independent HTTP quota round trip on the fresh-current job only:
+    # do not alter the historical upgrade/rollback test's planned start budget.
+    if os.environ.get('HY2_CI_EXPECTED_ARCH', 'amd64') == 'amd64':
+        def quota_post(fields, expected=200):
+            code, _, payload = request('POST', local_quota_path, body=urlencode(fields),
+                headers=dict(session, **{'Content-Type': 'application/x-www-form-urlencoded'}), timeout=50)
+            require(code == expected, 'unexpected local quota HTTP status: ' + str(code))
+            result = json.loads(payload)
+            require(result.get('ok') is (expected == 200), 'local quota API outcome mismatch')
+            return result
+
+        def core_active():
+            return subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet',
+                                   'hysteria-server.service'], capture_output=True, timeout=5).returncode == 0
+
+        def local_suspended():
+            return 'local_quota' in read_json(root, 'portal.json').get('traffic_suspend', {}).get('reasons', [])
+
+        settings = {'action': 'save', 'enabled': 'true', 'mode': 'users_total',
+                    'reset_mode': 'cumulative', 'limit_gb': '1', 'calibrate_used_gb': '0.25'}
+        prior = read_json(root, 'portal.json').get('node_traffic_quota')
+        quota_post(dict(settings, limit_gb='0'), expected=400)
+        require(read_json(root, 'portal.json').get('node_traffic_quota') == prior,
+                'invalid HTTP quota changed policy')
+        q = quota_post(settings)['quota']
+        require(q['enabled'] is True and q['limit_bytes'] == 1024**3
+                and q['used_bytes'] >= 256 * 1024**2 and core_active(),
+                'valid HTTP quota calibration not reflected')
+        q = quota_post(dict(settings, calibrate_used_gb='1'))['quota']
+        require(q['tripped'] is True, 'HTTP quota did not trip')
+        wait_for(lambda: local_suspended() and not core_active(), 'HTTP quota core stop', timeout=45)
+        q = quota_post({'action': 'reset'})['quota']
+        require(q['tripped'] is False, 'HTTP quota reset did not clear trip')
+        wait_for(lambda: not local_suspended() and core_active(), 'HTTP quota real core recovery', timeout=45)
+        quota_post(dict(settings, enabled='false', calibrate_used_gb=''))
+        require(read_json(root, 'portal.json')['node_traffic_quota']['enabled'] is False
+                and core_active() and not local_suspended(), 'HTTP quota disable left a hold')
+        print('PASS real HTTP quota validation, calibration, core stop, reset and recovery', flush=True)
+
     code, _, _ = request('POST', prefix + 'logout', body=b'', headers=session)
     require(code == 302, 'portal logout failed')
     code, _, _ = request('GET', quota_path, headers=session)
@@ -1688,6 +1755,18 @@ def exercise_portal_browser(root):
         return '/element/' + identifier
 
     def click(selector):
+        # Native WebDriver click still performs the interaction. Center the
+        # element first and require its center to be hit-testable, so transient
+        # toasts, scroll position and CSS expansion do not intercept it.
+        script('const e=document.querySelector(arguments[0]); '
+               'if(e) e.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});', selector)
+        wait_for(lambda: script(
+            'const e=document.querySelector(arguments[0]); if(!e || e.disabled) return false; '
+            'const r=e.getBoundingClientRect(); if(r.width<=0 || r.height<=0) return false; '
+            'const x=Math.max(0,r.left)+(Math.min(innerWidth,r.right)-Math.max(0,r.left))/2; '
+            'const y=Math.max(0,r.top)+(Math.min(innerHeight,r.bottom)-Math.max(0,r.top))/2; '
+            'const hit=document.elementFromPoint(x,y); return !!hit && (hit===e || e.contains(hit));',
+            selector) is True, 'browser target hit test', timeout=12)
         action('POST', element(selector) + '/click', {})
 
     def fill(selector, value):
@@ -1804,19 +1883,27 @@ def exercise_portal_browser(root):
         require(service_state() and not local_hold(), 'unexpected initial core suspension')
         click('#btn-nq-refresh')
         wait_for(lambda: quota_message('ok'), 'quota initial read')
+        phase = 'quota settings expansion'
         click('#btn-nq-toggle-settings')
-        require(visible('#nq-settings-panel') and script(
+        wait_for(lambda: visible('#nq-settings-panel') and script(
             'return document.querySelector("#btn-nq-toggle-settings").getAttribute("aria-expanded")==="true";')
-            is True, 'quota settings accessible expansion failed')
+            is True, 'quota settings accessible expansion')
+        phase = 'quota enable switch'
+        require(script('return document.querySelector("#nq-enabled").checked===false;') is True,
+                'fixture quota must initially be disabled')
         click('label[for="nq-enabled"] .nq-switch-track')
+        require(script('return document.querySelector("#nq-enabled").checked===true;') is True,
+                'quota enable label did not toggle native checkbox')
         select_value('#nq-mode', 'users_total')
         select_value('#nq-reset-mode', 'cumulative')
         require(not visible('#nq-reset-day-wrap'), 'cumulative mode did not hide monthly fields')
+        phase = 'quota invalid limit rejection'
         fill('#nq-limit-gb', '0')
         before_invalid = local_policy()
         click('#btn-nq-save')
         wait_for(lambda: quota_message('err'), 'zero quota UI rejection')
         require(local_policy() == before_invalid, 'invalid UI quota persisted')
+        phase = 'quota valid calibration persistence'
         fill('#nq-limit-gb', '1')
         fill('#nq-calibrate-gb', '0.25')
         click('#btn-nq-save')
@@ -1827,12 +1914,14 @@ def exercise_portal_browser(root):
                 and q.get('limit_bytes') == 1024**3
                 and q.get('used_bytes', 0) >= 256 * 1024**2 and service_state(),
                 'quota baseline or live service incorrect')
+        phase = 'quota calibrated real core cutoff'
         fill('#nq-calibrate-gb', '1')
         click('#btn-nq-save')
         wait_for(lambda: quota_message('ok') and local_hold() and not service_state(),
                  'real service stopped by browser-calibrated quota', timeout=60)
         require(local_policy().get('tripped') is True, 'quota trip was not persisted')
         wait_for(lambda: visible('#nq-trip-notice'), 'browser trip notice')
+        phase = 'quota reset cancellation'
         click('#btn-nq-reset')
         wait_element('#custom-confirm-modal.show', 'quota reset confirmation')
         require(script('return document.activeElement.id === "confirm-btn-cancel";') is True,
@@ -1840,6 +1929,7 @@ def exercise_portal_browser(root):
         click('#confirm-btn-cancel')
         wait_for(lambda: not exists('#custom-confirm-modal.show'), 'quota reset cancellation')
         require(local_hold() and not service_state(), 'cancelled reset released quota hold')
+        phase = 'quota confirmed reset and service recovery'
         click('#btn-nq-reset')
         wait_element('#custom-confirm-modal.show', 'repeat quota reset confirmation')
         click('#confirm-btn-ok')
@@ -1848,13 +1938,16 @@ def exercise_portal_browser(root):
         require(local_policy().get('tripped') is False and
                 local_policy().get('used_bytes', 1024**3) < 1024**3,
                 'quota reset failed to restore headroom')
+        phase = 'quota disable and collapse'
         click('label[for="nq-enabled"] .nq-switch-track')
+        require(script('return document.querySelector("#nq-enabled").checked===false;') is True,
+                'quota disable label did not toggle native checkbox')
         click('#btn-nq-save')
         wait_for(lambda: quota_message('ok') and local_policy().get('enabled') is False,
                  'quota disable after reset', timeout=45)
         require(service_state() and not local_hold(), 'quota disable left unexpected service hold')
         click('#btn-nq-collapse-settings')
-        require(not visible('#nq-settings-panel'), 'quota settings did not collapse')
+        wait_for(lambda: not visible('#nq-settings-panel'), 'quota settings collapse')
         print('PASS real browser quota validation, persisted calibration, real core cutoff, '
               'cancelled reset, confirmed recovery and disable', flush=True)
 
@@ -1933,8 +2026,30 @@ def exercise_portal_browser(root):
     except Exception as exc:
         # WebDriver and browser diagnostics can contain the private portal URL
         # or input values. Report only a fixed stage and exception type.
+        safe_detail = ''
+        # Allowlist only fixed assertion labels generated by this fixture.
+        # Never emit raw WebDriver errors, page text, cookies or credentials.
+        fixed = {
+            'browser target hit test', 'quota initial read', 'quota settings accessible expansion',
+            'zero quota UI rejection', 'valid quota settings persisted',
+            'real service stopped by browser-calibrated quota', 'browser trip notice',
+            'quota reset confirmation', 'quota reset cancellation', 'repeat quota reset confirmation',
+            'confirmed reset restores actual core', 'quota disable after reset', 'quota settings collapse',
+            'GCP status refresh', 'signed version policy displayed', 'forced version refresh completes',
+            'unexpected initial core suspension', 'fixture quota must initially be disabled',
+            'quota enable label did not toggle native checkbox', 'cumulative mode did not hide monthly fields',
+            'invalid UI quota persisted', 'quota baseline or live service incorrect',
+            'quota trip was not persisted', 'quota reset must initially focus cancellation',
+            'cancelled reset released quota hold', 'quota reset failed to restore headroom',
+            'quota disable label did not toggle native checkbox', 'quota disable left unexpected service hold',
+            'browser select option unavailable',
+        }
+        if type(exc) is RuntimeError:
+            label = str(exc).removeprefix('timed out: ')
+            if label in fixed:
+                safe_detail = ': ' + label
         raise RuntimeError('browser acceptance failed at ' + phase + ': ' +
-                           type(exc).__name__) from None
+                           type(exc).__name__ + safe_detail) from None
     finally:
         if session is not None:
             try:
