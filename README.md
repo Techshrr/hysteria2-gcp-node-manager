@@ -1,6 +1,6 @@
 # Hysteria 2 GCP Node Manager
 
-> **独立研发状态：尚未发布。** 本项目基于 MIT 上游独立研发，目标是完整保留多协议、用户管理、证书、API 等能力并增加 GCP 专属流量与费用保护。GCP 本机原始 TX 保护已接入面板、认证 API 与后台熔断线程，但不等同于账单 SKU 分类或账单账户剩余额度；独立签名新机安装、静止态代码升级及回滚已通过隔离主机验收，仍未达到正式发布条件。AWG 二进制仍使用其独立上游发布源。禁止在生产节点安装、刷新或升级开发版本。
+> **独立研发状态：尚未发布。** 本项目基于 MIT 上游独立研发，目标是完整保留多协议、用户管理、证书、API 等能力并增加 GCP 专属流量与费用保护。GCP 本机原始 TX 保护已接入面板、认证 API 与后台熔断线程，但不等同于账单 SKU 分类或账单账户剩余额度；独立签名新机安装、静止态代码升级及回滚已通过隔离主机验收，仍未达到正式发布条件。独立节点从本地已验签的 AWG 候选包安装二进制。禁止在生产节点安装、刷新或升级开发版本。
 
 [![GitHub License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu-success.svg)](#)
@@ -111,18 +111,15 @@ GCP foundation 工作流在同仓库开发分支 PR 测试通过后，单独检�
 | `HY2_CERT_TYPE` | `1` 自签 / `2` 指定证书文件（交互选择；免交互用下面的 `HY2_CUSTOM_CERT_FILE`）/ `3` 域名申请 Let's Encrypt / `4` 扫描本机已有证书 |
 | `HY2_DOMAIN` | 域名（SNI），`HY2_CERT_TYPE=3` 时必填 |
 | `HY2_EMAIL` | Let's Encrypt 通知邮箱 |
-| `HY2_PRESERVE_PORTAL` | 已装过时是否沿用门户（凭据、API Key、用户）：`1` 默认保留，`0` 重建 |
 | `HY2_CUSTOM_CERT_FILE` + `HY2_CUSTOM_KEY_FILE` | 免交互使用已有证书：两个文件都要可读、未过期且互相配对；域名取 `HY2_DOMAIN`，缺省用公网 IP |
 | `HY2_CUSTOM_INSECURE` | 配合上一项：证书不被客户端信任（如自签）时设 `1`，订阅里会带上跳过校验 |
 | `HY2_CF_TOKEN` | 80 / 443 被占时改用 DNS API 签发：Cloudflare API Token（推荐，需该域名的 DNS 编辑权限） |
 | `HY2_CF_KEY` + `HY2_CF_EMAIL` | 同上，Cloudflare Global API Key 写法 |
 | `HY2_ALICLOUD_KEY` + `HY2_ALICLOUD_SECRET` | 同上，阿里云 AccessKey（两项都要） |
 | `HY2_DP_TOKEN` | 同上，DuckDNS Token |
-| `HY2_REGEN_SELF_SIGNED` | `1` 强制重新生成自签证书（默认沿用现有证书，pin 不变，已发放的链接不失效） |
 | `HY2_LOG_LEVEL` | Hysteria 日志级别：`debug` / `info`（默认）/ `warn` / `error` |
-| `HY2_ALLOW_CUSTOM_CORE_REPLACE` | `1` 允许用官方核心覆盖当前的定制核心（默认拒绝，避免丢掉定制补丁） |
-| `HY2_NODE_MODE` | 只接受留空或 `2`（商城版）；单机私密模式已移除 |
-| `HY2_PRODUCT_BUNDLE_ONLY` | 内部安全开关，由独立签名发布器自动设置为 `1`；用户不得手工设置。启用后门户或 AWG 控制脚本缺失会直接失败，不回退到网络源码 |
+
+监督器固定启用完整本地包模式和多用户门户。已有节点会在安装前检查中被拒绝覆盖。
 
 ### 用域名申请证书
 

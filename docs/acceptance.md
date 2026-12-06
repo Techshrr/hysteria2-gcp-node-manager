@@ -2,7 +2,7 @@
 
 本页记录实际验收结果，区别于计划。安装入口只适用于经授权的全新隔离测试主机。没有自动发布、合并或生产部署。
 
-## 已通过的版本
+## 历史验收版本
 
 固定独立候选提交：`724961c3e8d1d6b0964376fc95facca632d754e2`，版本 `0.1.0.dev0`。
 入口与主页修复提交：`f50e8522f510f83e692b9197568b7f71122b62c3`。
@@ -15,9 +15,9 @@
 | [默认分支回归](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47651953602) | 通过 |
 | [独立安装入口](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47651953555) | 首页摘要、离线暂存、篡改拒绝、实际在线安装、安装源码核对、真实 QUIC 双向传输、错误鉴权、回环 ACL、重复安装拒绝均通过 |
 
-## 交付入口
+## 历史候选的入口与摘要
 
-主页的 install-gcp.sh 从本仓库下载固定候选提交，校验 manifest 和 bundle，并调用既有独立安装监督器。默认仅暂存；实际安装必须同时传入 --apply-fresh --isolated-host。入口的短期测试签名不是正式发行信任链。生产发行使用另行保管的所有者签名密钥及独立公钥指纹，参见 operator-install.md。
+该历史版本的 install-gcp.sh 从本仓库下载固定候选提交，校验 manifest 和 bundle，并调用既有独立安装监督器。默认仅暂存；实际安装必须同时传入 --apply-fresh --isolated-host。入口的短期测试签名不是正式发行信任链。生产发行使用另行保管的所有者签名密钥及独立公钥指纹，参见 operator-install.md。
 
 候选包由 [构建产物](https://github.com/Techshrr/hysteria2-gcp-node-manager/actions/runs/47621030887/artifacts/15975063568) 提供（GitHub Actions 有保留期限）；固定源码仍可重建，安装入口不依赖该临时产物。
 

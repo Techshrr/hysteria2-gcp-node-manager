@@ -68,12 +68,38 @@ _ALLOWED = frozenset({
 })
 
 
-def check_fresh_host(*, root=Path('/'), uid=None):
+def _uninstalled_directory(directory, inherited_lock):
+    """Recognize only the private, otherwise empty directory retained by uninstall."""
+    try:
+        _directory(directory, private=True)
+        lock = directory / '.core-operation.lock'
+        if set(directory.iterdir()) != {lock}:
+            return False
+        fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_size != 0):
+                return False
+            if inherited_lock is not None and not os.path.samestat(info, os.fstat(inherited_lock)):
+                return False
+            fcntl.flock(fd if inherited_lock is None else inherited_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return set(directory.iterdir()) == {lock}
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return False
+
+
+def check_fresh_host(*, root=Path('/'), uid=None, inherited_lock=None):
     """Minimal collision check; cannot establish that a host is disposable."""
     if (os.geteuid() if uid is None else uid) != 0:
         raise PermissionError('fresh install requires root')
     for path in EXISTING_PATHS:
-        if os.path.lexists(root / path.lstrip('/')):
+        target = root / path.lstrip('/')
+        if path == '/etc/hysteria' and _uninstalled_directory(target, inherited_lock):
+            continue
+        if os.path.lexists(target):
             raise ValueError('existing installation or core: ' + path)
     release = (root / 'etc/os-release').read_text(encoding='utf-8')
     ids = [line.partition('=')[2].strip().strip('"') for line in release.splitlines()

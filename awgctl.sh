@@ -834,12 +834,15 @@ render_server_config() {
         # 客户端不能经隧道访问内网与云元数据（2026-11-03 修）：DROP 在 ACCEPT 之后
         # 用 -I 插入，所以排在它前面先命中；`! -o` 放过客户端之间的互访。
         local guard_up="" guard_down="" cidr
+        local peer_input="-i ${AWG_LINK} -m comment --comment hy2-awg-peer-input -j DROP"
+        echo "PreUp = iptables -w -C INPUT ${peer_input} 2>/dev/null || iptables -w -I INPUT ${peer_input}"
         for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
             guard_up+="; iptables -I FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP"
             guard_down+="; iptables -D FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP"
         done
         echo "PostUp = sysctl -qw net.ipv4.ip_forward=1; iptables -I FORWARD -i ${AWG_LINK} -j ACCEPT${guard_up}; iptables -I FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -A POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE"
         echo "PostDown = iptables -D FORWARD -i ${AWG_LINK} -j ACCEPT${guard_down}; iptables -D FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -D POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE"
+        echo "PostDown = if iptables -w -C INPUT ${peer_input} 2>/dev/null; then iptables -w -D INPUT ${peer_input}; fi"
 
         if [[ -s "$AWG_PEERS_FILE" ]]; then
             jq -r '

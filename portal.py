@@ -6648,6 +6648,7 @@ def advance_node_traffic_quota(q, counters, users_map, now_ts, *, allow_auto_res
     raw_ifaces = c.get('interfaces')
     ifaces = [x for x in (raw_ifaces if isinstance(raw_ifaces, list) else [])
               if isinstance(x, str) and x and len(x) <= 64 and not any(ord(ch) < 32 or ord(ch) == 127 for ch in x)][:16]
+    has_iface_sample = bool(ifaces) and c.get('complete', True) is True
     umap = {k: _quota_nonneg_int(v) for k, v in (users_map.items() if isinstance(users_map, dict) else [])
             if isinstance(k, str) and k}
 
@@ -6655,7 +6656,7 @@ def advance_node_traffic_quota(q, counters, users_map, now_ts, *, allow_auto_res
     changed = False
     baseline_initialized = False
 
-    if ifaces and ifaces != st['last_interfaces']:
+    if has_iface_sample and ifaces != st['last_interfaces']:
         st['last_interfaces'] = list(ifaces)
         changed = True
 
@@ -6668,7 +6669,8 @@ def advance_node_traffic_quota(q, counters, users_map, now_ts, *, allow_auto_res
             st['cycle_key'] = cur_key
             st['cycle_start_ts'] = cur_start
             changed = True
-        elif allow_auto_reset and cur_start > st['cycle_start_ts']:
+        elif (allow_auto_reset and cur_start > st['cycle_start_ts']
+              and (has_iface_sample or st['mode'] == 'users_total')):
             # 跨入新的账单周期：归零全部累计并重建网卡/用户基线
             st['cycle_key'] = cur_key
             st['cycle_start_ts'] = cur_start
@@ -6679,7 +6681,7 @@ def advance_node_traffic_quota(q, counters, users_map, now_ts, *, allow_auto_res
             st['last_boot_id'] = boot_id
             st['last_raw_tx'] = tx_raw
             st['last_raw_rx'] = rx_raw
-            st['iface_baseline_ready'] = bool(ifaces or boot_id or tx_raw > 0 or rx_raw > 0)
+            st['iface_baseline_ready'] = has_iface_sample
             st['last_user_bytes'] = dict(umap)
             st['users_baseline_ready'] = True
             st['last_reset_at'] = ts
@@ -6690,7 +6692,6 @@ def advance_node_traffic_quota(q, counters, users_map, now_ts, *, allow_auto_res
 
     # 2. 若本轮未重置，则按增量公式推进网卡与用户两套累计计数
     if not did_reset:
-        has_iface_sample = bool(ifaces or boot_id or tx_raw > 0 or rx_raw > 0)
         if has_iface_sample:
             if not st['iface_baseline_ready']:
                 # 首次建立基线：仅记录当前计数器，delta = 0 防止误锁
@@ -11251,7 +11252,9 @@ def serve(path):
             boot_id = Path('/proc/sys/kernel/random/boot_id').read_text(encoding='utf-8', errors='replace').strip()
         except OSError:
             boot_id = ''
-        return {'rx_bytes': rx, 'tx_bytes': tx, 'interfaces': seen, 'boot_id': boot_id}
+        # Partial totals can still be displayed, but quota deltas require all selected interfaces.
+        return {'rx_bytes': rx, 'tx_bytes': tx, 'interfaces': seen, 'boot_id': boot_id,
+                'complete': bool(wanted) and set(seen) == wanted}
 
     # 超额停用只停**对外提供代理**的服务，portal 自己不停 —— 否则控制台
     # 下个周期就没法远程恢复。停之前记下哪些本来是开着的，恢复时只启动它们，
@@ -20586,7 +20589,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             boot_id = counters.get('boot_id').strip() if isinstance(counters.get('boot_id'), str) else ''
             ifaces = [x for x in (counters.get('interfaces') if isinstance(counters.get('interfaces'), list) else [])
                       if isinstance(x, str) and x and len(x) <= 64 and not any(ord(c) < 32 or ord(c) == 127 for c in x)][:16]
-            has_iface_sample = bool(ifaces or boot_id or tx_raw > 0 or rx_raw > 0)
+            has_iface_sample = bool(ifaces) and counters.get('complete', True) is True
 
             with node_quota_lock:
                 with data_lock:
@@ -20675,7 +20678,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     new_q['reset_hour'] = reset_hour
                     new_q['reset_minute'] = reset_minute
                     new_q['reset_tz'] = reset_tz
-                    if ifaces:
+                    if has_iface_sample:
                         new_q['last_interfaces'] = list(ifaces)
 
                     if reset_mode == 'monthly':
@@ -20775,7 +20778,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     new_q['last_raw_tx'] = tx_raw
                     new_q['last_raw_rx'] = rx_raw
                     new_q['iface_baseline_ready'] = has_iface_sample
-                    if ifaces:
+                    if has_iface_sample:
                         new_q['last_interfaces'] = list(ifaces)
                     new_q['last_user_bytes'] = dict(users_map)
                     new_q['users_baseline_ready'] = True

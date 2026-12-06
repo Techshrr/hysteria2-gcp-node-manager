@@ -42,6 +42,43 @@ mkdir -p "$AWG_DIR" "$(dirname "$AWG_SERVICE")" "$(dirname "$AWG_BIN")"
                                   capture_output=True, timeout=20,
                                   encoding='utf-8', errors='replace')
 
+    def test_peer_host_guard_is_installed_before_up_and_removed_after_down(self):
+        result = self.run_shell(r'''
+require_jq() { :; }
+version_line() { echo 2; }
+detect_wan_iface() { echo eth0; }
+meta_get() {
+    case "$1" in
+        port) echo 51888 ;;
+        server_private_key) echo fixture ;;
+    esac
+}
+render_server_config
+installed=0
+iptables() {
+    [[ "$1" != -w ]] || shift
+    [[ "$2" == INPUT ]] || return 0
+    local op="$1"
+    shift 2
+    [[ "$*" == '-i awg0 -m comment --comment hy2-awg-peer-input -j DROP' ]] || return 2
+    case "$op" in
+        -C) [[ "$installed" == 1 ]] ;;
+        -I) [[ "$installed" == 0 ]] && installed=1 ;;
+        -D) [[ "$installed" == 1 ]] && installed=0 ;;
+        *) return 2 ;;
+    esac
+}
+up=$(sed -n 's/^PreUp = //p' "$AWG_CONFIG")
+down=$(sed -n 's/^PostDown = //p' "$AWG_CONFIG")
+eval "$down"
+eval "$up"
+[[ "$installed" == 1 ]]
+eval "$up"
+eval "$down"
+[[ "$installed" == 0 ]]
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_resync_that_fails_to_start_restores_the_working_config(self):
         """resync 写出起不来的配置时要回到旧配置（2026-11-03 修）。
 

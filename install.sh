@@ -8095,6 +8095,13 @@ if [[ $# -gt 0 ]]; then
         install)
             refuse_if_suspended || exit 1
             acquire_installer_core_lock || exit 1
+            if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == 1 ]]; then
+                # Repeat the fresh-host check under the same lock as all following writes.
+                python3 -I -B -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from gcp_node.release_install import check_fresh_host
+check_fresh_host(inherited_lock=9)' "$(dirname -- "${BASH_SOURCE[0]}")" 9>&"$_INSTALLER_CORE_LOCK_FD" || exit 1
+            fi
             # 免交互重装也要先留出与菜单安装相同的恢复快照。
             if [[ -f "$HY2_DIR/config.yaml" || -f "$HY2_META_FILE" ]]; then
                 backup_state_before_reconfigure || exit 1

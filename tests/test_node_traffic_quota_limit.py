@@ -84,6 +84,28 @@ def _extract_handler_method(name, extra_ns):
 class NodeQuotaPureEngineTests(unittest.TestCase):
     """纯函数计量引擎：三口径、重启、回绕、删用户、短月钳制、累计模式与损坏数据防御。"""
 
+    def test_incomplete_proc_sample_preserves_last_complete_baseline(self):
+        def row(name, tx):
+            return f'{name}: 10 0 0 0 0 0 0 0 {tx} 0 0 0 0 0 0 0\n'
+
+        snapshots = [
+            io.StringIO(row('eth0', 8000) + row('eth1', 2000)),
+            OSError('temporarily unavailable'),
+            io.StringIO(row('eth0', 8010)),
+            io.StringIO(row('eth0', 8015) + row('eth1', 2005)),
+        ]
+        collector = _extract_serve_closure(['node_traffic_counters'], {
+            'node_default_ifaces': lambda: ['eth0', 'eth1'],
+            'open': mock.Mock(side_effect=snapshots),
+            'Path': lambda _: SimpleNamespace(read_text=lambda **kwargs: 'boot-a'),
+        })['node_traffic_counters']
+        q = portal.default_node_traffic_quota()
+        q.update(enabled=True, mode='iface_tx', reset_mode='cumulative', limit_bytes=1000)
+        for i, expected_used in enumerate([0, 0, 0, 20]):
+            q, event = portal.advance_node_traffic_quota(q, collector(), {}, 1700000000 + i)
+            self.assertEqual(q['used_bytes'], expected_used)
+            self.assertFalse(event['over_limit'])
+
     def test_three_modes_and_first_baseline_never_self_locks(self):
         """首次启用网卡口径仅建基线（增量=0），绝不把机器开机历史大流量直接当成当前周期自锁。"""
         now = _utc_ts(2026, 11, 10, 12, 0, 0)

@@ -1,4 +1,6 @@
 from pathlib import Path
+import fcntl
+import os
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +13,34 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class FreshInstallTests(unittest.TestCase):
+    def test_uninstall_residue_is_reusable_only_with_safe_uncontended_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            node = root / 'etc/hysteria'
+            node.mkdir(mode=0o700, parents=True)
+            (root / 'etc/os-release').write_text('ID=debian\n')
+            lock = node / '.core-operation.lock'
+            lock.touch(mode=0o600)
+            original = lock.stat()
+            check_fresh_host(root=root, uid=0)
+            with lock.open('rb') as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(ValueError, 'existing'):
+                    check_fresh_host(root=root, uid=0)
+                check_fresh_host(root=root, uid=0, inherited_lock=owner.fileno())
+                (node / 'portal.json').touch()
+                with self.assertRaisesRegex(ValueError, 'existing'):
+                    check_fresh_host(root=root, uid=0, inherited_lock=owner.fileno())
+            self.assertTrue(os.path.samestat(original, lock.stat()))
+            (node / 'portal.json').unlink()
+            lock.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, 'existing'):
+                check_fresh_host(root=root, uid=0)
+            lock.unlink()
+            lock.symlink_to(root / 'etc/os-release')
+            with self.assertRaisesRegex(ValueError, 'existing'):
+                check_fresh_host(root=root, uid=0)
+
     def test_existing_node_and_nonroot_refused(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

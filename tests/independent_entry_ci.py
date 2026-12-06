@@ -73,7 +73,10 @@ def main():
             require(not args and choice in ('0', '1', '2', 'invalid'), 'invalid menu fixture')
             master, slave = pty.openpty()
             try:
-                os.write(master, (choice + '\n').encode('ascii'))
+                # After the install selection the agent prompts for an API key.
+                # Accept its generated key, as an operator pressing Enter would.
+                answers = choice + ('\n\n' if choice == '1' else '\n')
+                os.write(master, answers.encode('ascii'))
                 # Exercise the same process-substitution invocation as the README.
                 # Use the checked-out bytes, independent of raw CDN propagation.
                 result = subprocess.run(['/bin/bash', '-c', 'bash <(cat "$1")', 'entry', str(entry)],
