@@ -2,8 +2,9 @@
 # ==============================================================================
 # hy2-awgctl —— AmneziaWG (AWG) 服务端控制工具
 #
-# 隶属项目: hysteria2-installer
-# GitHub:   https://github.com/yys9253462-gif/hysteria2-installer
+# 隶属项目: Hysteria 2 GCP Node Manager
+# GitHub:   https://github.com/Techshrr/hysteria2-gcp-node-manager
+# 基于上游 MIT 代码；旧 AWG 二进制来源仅为兼容路径，不是产品安装入口。
 #
 # 为什么是独立脚本：
 #   install.sh 的菜单（命令行）和 portal.py（Web 门户）都要管理 AmneziaWG。
@@ -39,6 +40,8 @@ AWG_PEERS_FILE="${AWG_DIR}/awg_peers.json"
 AWG_VERSION_FILE="${AWG_DIR}/binaries.VERSION"
 AWG_CTL_INSTALLED="/usr/local/bin/hy2-awgctl"
 AWG_TRANSACTION_DIR=""
+# Fixed installed-node location; not an environment-configurable trust source.
+AWG_SIGNED_ROOT="/etc/hysteria"
 
 AWG_REPO="${AWG_REPO:-yys9253462-gif/hysteria2-installer}"
 AWG_RELEASE_TAG="${AWG_RELEASE_TAG:-awg-binaries}"
@@ -248,8 +251,6 @@ awg_transaction_restore() {
         dir_mode="${AWG_TRANSACTION_DIR_MODE:-700}"
         [[ "$dir_mode" =~ ^[0-7]{3,4}$ ]] || dir_mode="700"
         chmod "$dir_mode" -- "$AWG_DIR" || return 1
-    else
-        [[ ! -L "$AWG_DIR" ]] && rmdir -- "$AWG_DIR" 2>/dev/null || true
     fi
     index=4
     for path in "${binaries[@]}"; do
@@ -260,6 +261,14 @@ awg_transaction_restore() {
         fi
         index=$((index + 1))
     done
+    # VERSION lives in AWG_DIR too. Only remove the directory after every
+    # tracked file has been restored/removed. Never delete unknown contents.
+    if [[ -f "$AWG_TRANSACTION_DIR/original-dir.absent" ]]; then
+        [[ ! -L "$AWG_DIR" ]] || return 1
+        if [[ -e "$AWG_DIR" ]]; then
+            rmdir -- "$AWG_DIR" || return 1
+        fi
+    fi
     unit_dir="$(dirname -- "$AWG_SERVICE")"
     # 单元文件可能刚被删除或还原：一律重载，否则 systemd 留着过期单元
     if [[ -d "$unit_dir" ]]; then
@@ -460,13 +469,41 @@ download_binaries() {
         return 1
     fi
 
-    url="https://github.com/${AWG_REPO}/releases/download/${AWG_RELEASE_TAG}/amneziawg-linux-${arch}-awg${line}.tar.gz"
-    log_step "下载 AmneziaWG 二进制 (协议线 AWG ${line}.x / 架构 ${arch})"
-    log_info "来源: ${url}"
-
     tmpd="$(umask 077 && mktemp -d)"
     local _dl_trap='trap - RETURN; rm -rf "${tmpd:-}" "${bakd:-}" 2>/dev/null || true'
     trap "$_dl_trap" RETURN
+    local signed_root="${AWG_SIGNED_ROOT:-/etc/hysteria}" verified
+    if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == 1 ||
+          -e "$signed_root/gcp_node" || -L "$signed_root/gcp_node" ||
+          -e "$signed_root/gcp-node-manager.json" || -L "$signed_root/gcp-node-manager.json" ||
+          -e "$signed_root/awg-trust" || -L "$signed_root/awg-trust" ||
+          -e "$signed_root/awg-release" || -L "$signed_root/awg-release" ]]; then
+        log_step "验证独立签名 AWG 安装包 (AWG ${line}.x / ${arch})"
+        # Import only the installed product verifier, not candidate code or
+        # the current working directory. No network on the signed path.
+        if ! verified="$(/usr/bin/python3 -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from gcp_node.signature import main
+raise SystemExit(main(sys.argv[2:]))
+' "$signed_root" awg-local-stage --node "$signed_root" --parent "$tmpd" \
+                --arch "$arch" --line "$line" 9>&-)"; then
+            rm -rf -- "$tmpd"
+            log_err "独立 AWG 签名验证失败；拒绝退回旧仓库"
+            return 1
+        fi
+        if [[ -z "$verified" || ! -f "$verified" || -L "$verified" ]] ||
+                ! mv -- "$verified" "$tmpd/awg.tar.gz"; then
+            rm -rf -- "$tmpd"
+            log_err "已验证 AWG 文件暂存失败"
+            return 1
+        fi
+        log_info "独立 AWG 签名及 SHA256 校验通过"
+    else
+    # Historical non-product hosts retain the legacy compatibility path.
+    url="https://github.com/${AWG_REPO}/releases/download/${AWG_RELEASE_TAG}/amneziawg-linux-${arch}-awg${line}.tar.gz"
+    log_step "下载 AmneziaWG 二进制 (协议线 AWG ${line}.x / 架构 ${arch})"
+    log_info "来源: ${url}"
     # --max-time 与 `9>&-`（2026-11-03 修）：门户 420 秒超时只杀 bash，不杀 curl；
     # curl 又继承了持锁的 fd 9。下载卡住时孤儿 curl 一直占着锁，之后每个改 AWG
     # 的命令都等 300 秒再失败，EXIT 回滚也不会执行。两次下载 + 校验必须在 420 秒内完。
@@ -510,6 +547,7 @@ download_binaries() {
         return 1
     fi
     log_info "SHA256 校验通过"
+    fi
 
     # 拒绝含绝对路径 / `..` / 反斜杠以及符号链接、硬链接、设备节点的成员，防止以 root 写出临时目录之外。
     # ⚠️ 必须先把清单读出来并检查 tar 的返回码：旧写法用进程替换，
@@ -960,6 +998,7 @@ RemainAfterExit=yes
 # 显式指定用户态实现，避免 awg-quick 依赖 PATH 查找而静默失败
 Environment=WG_QUICK_USERSPACE_IMPLEMENTATION=${AWG_GO_BIN}
 Environment=WG_ENDPOINT_RESOLUTION_RETRIES=infinity
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
 ExecStart=${AWG_QUICK_BIN} up ${AWG_LINK}
 ExecStop=${AWG_QUICK_BIN} down ${AWG_LINK}
 ExecReload=/bin/bash -c 'exec ${AWG_BIN} syncconf ${AWG_LINK} <(exec ${AWG_QUICK_BIN} strip ${AWG_LINK})'
@@ -1919,7 +1958,8 @@ hy2-awgctl —— AmneziaWG (AWG) 服务端控制工具
 安装与维护:
   install    [--line 2|3] [--port N] [--endpoint HOST] [--client NAME]
              安装或重装。--endpoint 是客户端连接地址（域名或公网 IP）。
-             安装包必须通过 Release 的 SHA256SUMS 校验；取不到校验清单即失败。
+             独立签名节点使用 /etc/hysteria/awg-trust 与 awg-release 离线验签。
+             旧版非独立节点使用 Release SHA256SUMS 校验；验签失败不回退。
   update     [--line 2|3]
              更新二进制。切换协议线会重新生成混淆参数，客户端必须重新导入。
   uninstall  [--keep-binaries]
@@ -1935,7 +1975,7 @@ hy2-awgctl —— AmneziaWG (AWG) 服务端控制工具
   qr         <名称> [--endpoint HOST]    直接在终端显示二维码
 
 环境变量:
-  AWG_REPO          二进制来源仓库，默认 yys9253462-gif/hysteria2-installer
+  AWG_REPO          旧版兼容二进制来源（独立签名节点使用已验签本地候选包）
   AWG_RELEASE_TAG   二进制所在 Release 标签，默认 awg-binaries
 
 退出码:

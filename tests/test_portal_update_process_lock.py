@@ -146,6 +146,23 @@ class PortalUpdateFixture(unittest.TestCase):
 
 @unittest.skipIf(fcntl is None, 'requires POSIX flock; run on Linux')
 class PortalUpdateProcessLockTests(PortalUpdateFixture):
+    def test_independent_bundle_refuses_legacy_web_upgrade_without_fetch(self):
+        for name in ('gcp_node', 'gcp-node-manager.json'):
+            with self.subTest(name=name):
+                marker = self.base / name
+                marker.touch()
+                try:
+                    status, payload = self.update()
+                    self.assertEqual(status, 409, payload)
+                    self.assertIn('签名发布包', payload['error'])
+                    self.fetch.assert_not_called()
+                    self.popen.assert_not_called()
+                    self.assertFalse(self.lock_path.exists())
+                    for file in BUNDLE:
+                        self.assertEqual((self.base / file).read_bytes(), b'# old\n')
+                finally:
+                    marker.unlink()
+
     def test_external_lock_rejects_handler_before_backup_or_write(self):
         self.spawn(HOLDER, self.lock_path)
         inode = self.lock_path.stat().st_ino

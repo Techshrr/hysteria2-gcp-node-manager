@@ -27,15 +27,20 @@ on:
         required: false
         default: 'v3.1.20260812'
       publish:
-        description: '构建完成后发布到 Release'
+        description: '明确批准后发布到 Release（默认仅构建）'
         type: boolean
-        default: true
+        default: false
   push:
+    branches:
+      - feat/gcp-accounting-foundation
+    paths:
+      - '.github/workflows/build-awg.yml'
+      - 'tests/gcp_awg_service_ci.sh'
     tags:
       - 'awg-v*'
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   RELEASE_TAG: awg-binaries
@@ -77,21 +82,28 @@ jobs:
             armv7) GOARCH=arm;   GOARM="7" ;;
             *) echo "未知架构: ${{ matrix.arch }}"; exit 1 ;;
           esac
+          case "$TAG/${{ matrix.line }}" in
+            v0.2.19/2) commit=1cc94272ca8e9e223a5fe76382f5880f09d3c12d ;;
+            v3.1.20260828/3) commit=b5928efb6ca19f0153958460c3d141f04abc5c2e ;;
+            *) echo "上游版本没有对应的已审阅固定 commit"; exit 1 ;;
+          esac
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG"       >> "$GITHUB_OUTPUT"
           echo "goarch=$GOARCH" >> "$GITHUB_OUTPUT"
           echo "goarm=$GOARM"   >> "$GITHUB_OUTPUT"
           echo "目标: amneziawg-go $TAG → $GOARCH${GOARM:+ GOARM=$GOARM}"
 
       - name: 检出 amneziawg-go
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: amnezia-vpn/amneziawg-go
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: ${{ steps.meta.outputs.commit }}
           path: src
           fetch-depth: 1
+          persist-credentials: false
 
       - name: 安装 Go（版本取自 go.mod）
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: src/go.mod
           cache-dependency-path: src/go.sum
@@ -100,6 +112,7 @@ jobs:
         working-directory: src
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ steps.meta.outputs.commit }}"
           # 上游 Makefile 用 git describe 生成 version.go，这里显式写入以避免 CI 中
           # fetch-depth=1 导致 describe 取不到 tag 而把版本号写成占位值。
           printf 'package main\n\nconst Version = "%s"\n' \
@@ -119,17 +132,23 @@ jobs:
           # 所以上一步直接改写 version.go 才是唯一的版本注入点。
           go build -trimpath -ldflags "-s -w" -o amneziawg-go .
           file amneziawg-go
-          # 确认是静态链接（无动态解释器）——这是跨发行版可用的前提
-          if readelf -l amneziawg-go 2>/dev/null | grep -q 'INTERP'; then
-            echo "::warning::amneziawg-go 不是静态链接，可能存在 glibc 版本依赖"
+          readelf -h amneziawg-go
+          readelf -l amneziawg-go > elf-program-headers.txt
+          if grep -q 'INTERP' elf-program-headers.txt; then
+            echo "::error::amneziawg-go must be statically linked"; exit 1
           fi
-          ./amneziawg-go --version 2>&1 | head -3 || true
+          if [[ "${{ matrix.arch }}" == amd64 ]]; then
+            ./amneziawg-go --version
+          fi
+          git rev-parse HEAD > upstream-go.commit
 
       - name: 上传产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: go-${{ matrix.line }}-${{ matrix.arch }}
-          path: src/amneziawg-go
+          path: |
+            src/amneziawg-go
+            src/upstream-go.commit
           if-no-files-found: error
           retention-days: 7
 
@@ -142,13 +161,21 @@ jobs:
       matrix:
         arch: [amd64, arm64, armv7]
     steps:
+      - name: 核对已审阅工具链版本
+        id: tools-meta
+        run: |
+          set -euo pipefail
+          test "$AWG_TOOLS_TAG" = v3.1.20260812
+          echo "commit=ee0f0a9aa34ff0a0da4b3433b9512781cfe02843" >> "$GITHUB_OUTPUT"
+
       - name: 检出 amneziawg-tools
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: amnezia-vpn/amneziawg-tools
-          ref: ${{ env.AWG_TOOLS_TAG }}
+          ref: ${{ steps.tools-meta.outputs.commit }}
           path: src
           fetch-depth: 1
+          persist-credentials: false
 
       - name: 安装交叉编译工具链
         run: |
@@ -172,16 +199,16 @@ jobs:
           esac
           # -static 是为了消除 glibc 版本依赖：CI 跑在较新的 Ubuntu 上，
           # 动态链接产物在 Debian 12（glibc 2.36）上会因版本不足无法运行。
-          # 万一 -static 链接失败则回退为动态链接，避免整条流水线中断。
-          if make -j"$(nproc)" CC="$CC" LDFLAGS=-static; then
-            echo "静态链接成功"
-          else
-            echo "::warning::静态链接失败，回退为动态链接（将依赖目标机 glibc 版本）"
-            make clean >/dev/null 2>&1 || true
-            make -j"$(nproc)" CC="$CC"
-          fi
+          # Fail closed instead of labeling dynamic binaries as portable.
+          test "$(git rev-parse HEAD)" = "${{ steps.tools-meta.outputs.commit }}"
+          make -j"$(nproc)" CC="$CC" LDFLAGS=-static
           ls -la wg
           file wg
+          readelf -h wg
+          readelf -l wg > elf-program-headers.txt
+          if grep -q 'INTERP' elf-program-headers.txt; then
+            echo "::error::awg must be statically linked"; exit 1
+          fi
 
       - name: 整理产物（awg + awg-quick）
         working-directory: src
@@ -190,32 +217,34 @@ jobs:
           mkdir -p out
           install -m 0755 src/wg out/awg
           install -m 0755 src/wg-quick/linux.bash out/awg-quick
-          # 校验两个可执行文件确实可用
-          out/awg --version || true
+          if [[ "${{ matrix.arch }}" == amd64 ]]; then out/awg --version; fi
           bash -n out/awg-quick
+          git rev-parse HEAD > out/upstream-tools.commit
           ls -la out/
 
       - name: 上传产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tools-${{ matrix.arch }}
           path: src/out/*
           if-no-files-found: error
           retention-days: 7
 
-  # ------------------------------------------------------------------ 打包发布
-  release:
-    name: 打包并发布
+  # ------------------------------------------------------------------ 独立构建候选包（不发布）
+  package:
+    name: Assemble and verify unsigned AWG candidates
     needs: [go, tools]
     runs-on: ubuntu-latest
-    # push 触发必定发布；手动触发时遵循 publish 开关（默认 true）
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
+    permissions:
+      contents: read
     steps:
       - name: 检出本仓库（取 CHANGELOG 说明用）
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: 下载全部产物
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
 
@@ -245,14 +274,199 @@ jobs:
                 echo "arch=${arch}"
                 if [[ "$line" == "2" ]]; then echo "amneziawg-go=$AWG_GO_TAG_2"; else echo "amneziawg-go=$AWG_GO_TAG_3"; fi
                 echo "amneziawg-tools=$AWG_TOOLS_TAG"
+                echo "amneziawg-go-commit=$(cat "artifacts/go-${line}-${arch}/upstream-go.commit")"
+                echo "amneziawg-tools-commit=$(cat "artifacts/tools-${arch}/upstream-tools.commit")"
                 echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
                 echo "commit=${{ github.sha }}"
               } > "$stage/VERSION"
               tar -czf "dist/amneziawg-linux-${arch}-awg${line}.tar.gz" -C "$stage" .
             done
           done
-          cd dist && sha256sum ./*.tar.gz | tee SHA256SUMS
-          echo "--- 产物清单 ---"; ls -la
+          cd dist
+          sha256sum ./*.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          test "$(find . -maxdepth 1 -name '*.tar.gz' -type f | wc -l)" -eq 6
+          for arch in amd64 arm64 armv7; do
+            for line in 2 3; do
+              archive="amneziawg-linux-${arch}-awg${line}.tar.gz"
+              stage="../build/${arch}-awg${line}"
+              for component in amneziawg-go awg; do
+                case "$arch" in
+                  amd64) machine='Advanced Micro Devices X86-64' ;;
+                  arm64) machine='AArch64' ;;
+                  armv7) machine='ARM' ;;
+                esac
+                LC_ALL=C readelf -h "$stage/$component" | grep -F 'Machine:' | grep -F "$machine"
+                LC_ALL=C readelf -l "$stage/$component" > "$stage/.elf-headers"
+                if grep -q INTERP "$stage/.elf-headers"; then exit 1; fi
+                rm "$stage/.elf-headers"
+              done
+              test "$(tar -tzf "$archive" | LC_ALL=C sort)" = "$(printf '%s\n' ./ ./VERSION ./amneziawg-go ./awg ./awg-quick | LC_ALL=C sort)"
+              case "$line" in
+                2) go_commit=1cc94272ca8e9e223a5fe76382f5880f09d3c12d ;;
+                3) go_commit=b5928efb6ca19f0153958460c3d141f04abc5c2e ;;
+              esac
+              grep -Fx "amneziawg-go-commit=$go_commit" "$stage/VERSION"
+              grep -Fx "amneziawg-tools-commit=ee0f0a9aa34ff0a0da4b3433b9512781cfe02843" "$stage/VERSION"
+            done
+          done
+
+      - name: Install ARMv7 userspace emulator (CI only)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+          test -x /usr/bin/qemu-arm
+          /usr/bin/qemu-arm --version
+
+      - name: Verify independent AWG signature and offline archive staging
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -m 700 "$work/stage"
+          commit="$(git rev-parse HEAD)"
+          test "$commit" = "$GITHUB_SHA"
+          python3 -m gcp_node.signature awg-manifest --directory dist --commit "$commit"
+          openssl genpkey -algorithm ED25519 -out "$work/key.pem"
+          openssl pkey -in "$work/key.pem" -pubout -outform DER -out "$work/public.der"
+          openssl pkeyutl -sign -inkey "$work/key.pem" -rawin -in dist/awg-manifest.json -out "$work/test.sig"
+          pin="$(sha256sum "$work/public.der" | cut -d ' ' -f 1)"
+          rm -f "$work/key.pem"
+          for arch in amd64 arm64 armv7; do
+            for line in 2 3; do
+              staged="$(python3 -m gcp_node.signature awg-stage --directory dist --parent "$work/stage" --manifest dist/awg-manifest.json --signature "$work/test.sig" --public-key "$work/public.der" --key-sha256 "$pin" --commit "$commit" --arch "$arch" --line "$line")"
+              cmp "$staged" "dist/amneziawg-linux-$arch-awg$line.tar.gz"
+              test "$(stat -c %a "$staged")" = 600
+            done
+          done
+          test "$(find "$work/stage" -type f | wc -l)" -eq 6
+          echo "PASS independently verified six real AWG archives; no test key or signature uploaded"
+          # Exercise the same independently verified ARMv7 candidates under
+          # userspace emulation, as an unprivileged runner. No kernel or service
+          # acceptance is inferred from these checks.
+          python3 -I -B tests/gcp_armv7_smoke_ci.py "$work/stage"
+
+      - name: Exercise real signed AWG installer binary acquisition (private fixture)
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -m 700 "$work/node" "$work/node/awg-trust" "$work/node/awg-release" "$work/bin" "$work/state"
+          cp -a gcp_node "$work/node/"
+          cp dist/*.tar.gz dist/awg-manifest.json "$work/node/awg-release/"
+          openssl genpkey -algorithm ED25519 -out "$work/key.pem"
+          openssl pkey -in "$work/key.pem" -pubout -outform DER -out "$work/node/awg-trust/public.der"
+          openssl pkeyutl -sign -inkey "$work/key.pem" -rawin -in "$work/node/awg-release/awg-manifest.json" -out "$work/node/awg-release/awg-manifest.sig"
+          rm -f "$work/key.pem"
+          chmod 600 "$work/node/awg-trust/public.der"
+          pin="$(sha256sum "$work/node/awg-trust/public.der" | cut -d ' ' -f 1)"
+          printf '{"schema":1,"commit":"%s","key_sha256":"%s"}\n' "$GITHUB_SHA" "$pin" > "$work/node/awg-trust/selection.json"
+          # Source actual product functions, omit CLI entry. All writable
+          # destinations are fixture paths; no services or interfaces are started.
+          # Any attempted legacy download is an explicit test failure.
+          source <(sed '$d' awgctl.sh)
+          AWG_SIGNED_ROOT="$work/node"
+          AWG_DIR="$work/state"
+          AWG_GO_BIN="$work/bin/amneziawg-go"
+          AWG_BIN="$work/bin/awg"
+          AWG_QUICK_BIN="$work/bin/awg-quick"
+          AWG_VERSION_FILE="$AWG_DIR/binaries.VERSION"
+          curl() { touch "$work/unexpected-network"; return 22; }
+          for line in 2 3; do
+            download_binaries "$line" amd64
+            "$AWG_BIN" --version
+            "$AWG_GO_BIN" --version
+            bash -n "$AWG_QUICK_BIN"
+            grep -Fx "protocol_line=awg$line" "$AWG_VERSION_FILE"
+            for component in amneziawg-go awg awg-quick; do
+              tar -xOzf "$work/node/awg-release/amneziawg-linux-amd64-awg$line.tar.gz" "./$component" | cmp - "$work/bin/$component"
+            done
+          done
+          sha256sum "$work/bin/"* "$AWG_VERSION_FILE" > "$work/before"
+          printf 'tamper' >> "$work/node/awg-release/amneziawg-linux-amd64-awg3.tar.gz"
+          if download_binaries 3 amd64; then exit 1; fi
+          sha256sum -c "$work/before"
+          rm "$work/node/awg-trust/selection.json"
+          if download_binaries 2 amd64; then exit 1; fi
+          sha256sum -c "$work/before"
+          test ! -e "$work/unexpected-network"
+          echo "PASS real signed AWG binary acquisition, both native versions and fail-closed rejection"
+
+      - name: Upload unsigned AWG candidates
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: UNSIGNED-awg-candidates-${{ github.sha }}
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+            dist/awg-manifest.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  service-acceptance:
+    name: Isolated native signed AWG service lifecycle (${{ matrix.arch }})
+    needs: [package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout product source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned candidates from this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: UNSIGNED-awg-candidates-${{ github.sha }}
+          path: dist
+
+      - name: Verify checksums and exercise actual systemd AWG service
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          bash -n tests/gcp_awg_service_ci.sh
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            GITHUB_SHA="$GITHUB_SHA" HY2_CI_EXPECTED_ARCH="${{ matrix.arch }}" \
+            /bin/bash tests/gcp_awg_service_ci.sh "$PWD" "$PWD/dist"
+
+  # Development pushes cannot enter the historical publication path.
+  release:
+    name: Publish explicitly requested AWG release
+    needs: [package, service-acceptance]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/awg-v')) || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main') }}
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Download reviewed build candidates
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: UNSIGNED-awg-candidates-${{ github.sha }}
+          path: dist
+
+      - name: Verify checksums before publishing
+        run: cd dist && sha256sum -c SHA256SUMS
 
       - name: 发布到 Release
         env:

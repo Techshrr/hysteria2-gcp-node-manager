@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Hysteria 2 全功能生产级一键部署与管理脚本
-# GitHub: https://github.com/yys9253462-gif/hysteria2-installer
-# Author: Yanshan (yys9253462-gif)
+# Hysteria 2 GCP Node Manager — 独立节点管理安装器（开发候选）
+# GitHub: https://github.com/Techshrr/hysteria2-gcp-node-manager
+# 独立项目维护：Techshrr
+# 上游原作者：Yanshan (yys9253462-gif)，MIT；详见 LICENSE
 # ==============================================================================
 
 set -eo pipefail
@@ -35,7 +36,8 @@ HY2_LOG_DROPIN="/etc/systemd/system/hysteria-server.service.d/loglevel.conf"
 
 # ---- AmneziaWG (AWG) ----
 # 引擎逻辑全部在 awgctl.sh 里，本脚本只做交互封装。
-AWG_REPO="yys9253462-gif/hysteria2-installer"
+# Legacy variable name: product source scripts only, not AWG binary releases.
+PRODUCT_REPO="Techshrr/hysteria2-gcp-node-manager"
 AWG_CTL_BIN="/usr/local/bin/hy2-awgctl"
 AWG_DIR="/etc/amnezia/amneziawg"
 AWG_LINK="awg0"
@@ -3566,12 +3568,17 @@ if [[ "$TARGET" == "core" ]]; then
     fi
     rm -f "$ROLLBACK_FILE"
 elif [[ "$TARGET" == "portal" ]]; then
+    # A legacy six-file update must never mix a signed GCP installation with main.
+    if [[ -e "$HY2_DIR/gcp_node" || -L "$HY2_DIR/gcp_node" || -e "$HY2_DIR/gcp-node-manager.json" || -L "$HY2_DIR/gcp-node-manager.json" ]]; then
+        echo "独立 GCP 安装需要完整签名发布包；旧版在线门户更新已禁用。" >&2
+        exit 1
+    fi
     # 从主仓库拉取最新 portal.py 并重启 portal 服务。
     # ⚠️ 不能只用 raw.githubusercontent.com：它有 CDN 缓存，push 后数分钟仍返回旧内容，
     # 而且不把查询串算进缓存键（加 ?cb=<时间戳> 无效）。按 API → jsDelivr → raw 回退。
     # 说明：Web 控制台的面板自更新已不走本脚本（它在 portal.py 内部用同一套回退
     # 取文件并原子替换），这里保留是为了手工调用 do_upgrade.sh portal 的场景。
-    REPO="yys9253462-gif/hysteria2-installer"
+    REPO="Techshrr/hysteria2-gcp-node-manager"
     # 固定一次提交后，所有回退源都读取相同快照。
     _bundle_ref="$(curl -fsSL --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${REPO}/commits/main" |
         python3 -c 'import json,re,sys; s=json.load(sys.stdin).get("sha", ""); assert re.fullmatch("[0-9a-f]{40}", s); print(s)')" || exit 1
@@ -4056,6 +4063,9 @@ StartLimitBurst=5
 Type=simple
 User=root
 WorkingDirectory=${HY2_DIR}
+# Apply the same local GCP evidence check on every core start, including boot.
+# A never-configured node stays compatible with installations without GCP code.
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
 ExecStart=${HY2_BIN} server -c ${HY2_CONFIG}
 Restart=on-failure
 RestartSec=10
@@ -4289,6 +4299,8 @@ PORTAL_FILES="portal.py portal_assets.py"
 # 计量文件的版本号写进文件名（-20261007-v1）是有意的：
 # 改内容时换文件名，让 portal 的 spec_from_file_location 换模块而不是复用旧实例。
 METER_FILES="usage-meter-core-20261007-v1.py usage-meter-readers-20261007-v1.py usage-meter-runtime-20261007-v1.py usage-meter-xray-config-20261007-v1.py"
+# 独立 GCP 运行时包：签名产品包必须完整携带并与门户同版本部署。
+GCP_FILES="gcp_node/__init__.py gcp_node/accounting.py gcp_node/runtime.py gcp_node/release.py gcp_node/sampling.py gcp_node/state_store.py gcp_node/release_bundle.py gcp_node/discovery.py gcp_node/compute_api.py gcp_node/reconcile.py gcp_node/signature.py gcp_node/release_build.py gcp_node/release_stage.py gcp_node/release_install.py gcp_node/release_catalog.py gcp_node/release_update.py"
 
 # 校验一组门户文件是否完整可用（关键标记 + Python 语法编译）
 portal_files_ok() {
@@ -4300,6 +4312,10 @@ portal_files_ok() {
     for m in $METER_FILES; do
         [[ -s "${dir}/${m}" ]] || return 1
     done
+    # 新版产品包若包含 gcp_node，则必须完整；签名包模式下禁止缺包降级。
+    if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == "1" || -d "${dir}/gcp_node" ]]; then
+        for m in $GCP_FILES; do [[ -s "${dir}/${m}" ]] || return 1; done
+    fi
     # 语法正确不代表兼容：CDN 旧缓存可能把新面板与旧计量模块混装。
     for m in usage-meter-core-20261007-v1.py usage-meter-runtime-20261007-v1.py; do
         grep -q '^ACCOUNTING_REVISION = "2026-10-12-real-usage-v2"$' "${dir}/${m}" || return 1
@@ -4314,6 +4330,9 @@ portal_files_ok() {
     for f in $PORTAL_FILES $METER_FILES; do
         _pylist+=("${dir}/${f}")
     done
+    if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == "1" || -d "${dir}/gcp_node" ]]; then
+        for f in $GCP_FILES; do _pylist+=("${dir}/${f}"); done
+    fi
     python3 -c '
 import ast, sys
 for p in sys.argv[1:]:
@@ -4355,11 +4374,12 @@ portal_fetch_files() {
 # 两个官方源都取不到时返回 1 —— 调用方必须闭环拒放。
 portal_remote_blob_shas() {
     local ref="${1:-}" json="" tarball="" out=""
+    local repo="${PRODUCT_REPO:-${AWG_REPO:-}}"
     trap 'trap - RETURN; rm -f "${json:-}" "${tarball:-}"' RETURN
     [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || return 1
     json="$(umask 077; mktemp)" || return 1
     if curl -fsSL --max-time 20 --max-filesize 4194304 -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${AWG_REPO}/contents/?ref=${ref}" -o "$json" 2>/dev/null; then
+            "https://api.github.com/repos/${repo}/contents/?ref=${ref}" -o "$json" 2>/dev/null; then
         out="$(python3 -I -c '
 import json, re, sys
 try:
@@ -4392,7 +4412,7 @@ print("\n".join(rows))
     # 拉取固定提交源码归档包并在内存中计算对象哈希，不落盘解压、不信任第三方镜像。
     tarball="$(umask 077; mktemp)" || return 1
     if ! curl -fsSL --max-time 30 --max-filesize 16777216 \
-            "https://github.com/${AWG_REPO}/archive/${ref}.tar.gz" -o "$tarball" 2>/dev/null; then
+            "https://github.com/${repo}/archive/${ref}.tar.gz" -o "$tarball" 2>/dev/null; then
         rm -f "$tarball"
         return 1
     fi
@@ -4463,7 +4483,7 @@ PORTAL_FETCH_ALL_VERIFY_FAILED=0
 
 portal_fetch_py() {
     local dir="$1"
-    local repo="${AWG_REPO}"
+    local repo="${PRODUCT_REPO:-${AWG_REPO:-}}"
     local name base mode why m
     PORTAL_FETCH_ERR=""
     PORTAL_FETCH_FILES_ERR=""
@@ -4561,7 +4581,7 @@ portal_ensure_py() {
         dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || dir=""
         if [[ -n "$dir" && -f "${dir}/portal.py" && -f "${dir}/portal_assets.py" ]]; then
             local _m _all_present=1
-            for _m in $METER_FILES; do
+            for _m in $METER_FILES $GCP_FILES; do
                 [[ -s "${dir}/${_m}" ]] || { _all_present=0; break; }
             done
             [[ "$_all_present" == "1" ]] && srcdir="$dir"
@@ -4569,6 +4589,10 @@ portal_ensure_py() {
     fi
 
     if [[ -z "$srcdir" ]]; then
+        if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == "1" || -e "$dest_dir/gcp_node" || -L "$dest_dir/gcp_node" || -e "$dest_dir/gcp-node-manager.json" || -L "$dest_dir/gcp-node-manager.json" ]]; then
+            log_err "独立签名发布包缺少门户文件，拒绝回退到网络源码。"
+            return 1
+        fi
         tmpdir="$(umask 077; mktemp -d)"
         local _fetch_rc=0
         portal_fetch_py "$tmpdir" || _fetch_rc=$?
@@ -4608,8 +4632,10 @@ portal_ensure_py() {
     if ! stage="$(umask 077; mktemp -d "${dest_dir}/.portal-bundle-XXXXXX")"; then
         return 1
     fi
-    for m in $PORTAL_FILES $METER_FILES; do
-        if ! install -m 0644 "${srcdir}/${m}" "${stage}/${m}"; then
+    local _deploy_files="$PORTAL_FILES $METER_FILES"
+    [[ -d "${srcdir}/gcp_node" ]] && _deploy_files+=" $GCP_FILES"
+    for m in $_deploy_files; do
+        if ! install -D -m 0644 "${srcdir}/${m}" "${stage}/${m}"; then
             log_err "暂存门户文件 ${m} 失败，原文件未改动"
             rm -rf "$stage"
             [[ -n "$tmpdir" ]] && rm -rf "$tmpdir"
@@ -4624,7 +4650,7 @@ portal_ensure_py() {
     fi
     # 与 do_upgrade 的整包事务相同：备齐旧文件后才替换，失败恢复内容和模式。
     # 备份使用唯一目录并保留，避免同秒重试覆盖上一次可恢复的包。
-    if ! python3 -I - "$dest_dir" "$stage" $PORTAL_FILES $METER_FILES <<'PYINSTALLBUNDLE'
+    if ! python3 -I - "$dest_dir" "$stage" $_deploy_files <<'PYINSTALLBUNDLE'
 import fcntl, os, pathlib, shutil, sys, tempfile
 
 dest, stage = map(pathlib.Path, sys.argv[1:3])
@@ -4637,6 +4663,19 @@ try:
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit('另一个门户更新正在发布或验证，请稍后重试')
+# Validate destination paths before copying backups or publishing any file.
+# The nested package must never traverse a pre-existing symlink.
+if dest.is_symlink() or not dest.is_dir():
+    sys.exit('门户目录必须是真实目录')
+for f in files:
+    target = dest / f
+    for parent in target.parents:
+        if parent == dest:
+            break
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            sys.exit('门户包目录路径不安全: ' + f)
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        sys.exit('门户包文件路径不安全: ' + f)
 backup_root = dest / 'backups'
 if backup_root.is_symlink():
     sys.exit('门户备份目录不允许为符号链接')
@@ -4645,10 +4684,12 @@ backup = pathlib.Path(tempfile.mkdtemp(prefix='portal-bundle-', dir=backup_root)
 existing = {f: (dest / f).exists() for f in files}
 for f in files:
     if existing[f]:
+        (backup / f).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         shutil.copy2(dest / f, backup / f)
 written = []
 try:
     for f in files:
+        (dest / f).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.replace(stage / f, dest / f)
         written.append(f)
     try:
@@ -4664,6 +4705,7 @@ except Exception:
         try:
             if existing[f]:
                 restore = stage / f
+                restore.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 shutil.copy2(backup / f, restore)
                 os.replace(restore, dest / f)
             else:
@@ -4683,7 +4725,7 @@ PYINSTALLBUNDLE
     [[ -n "$tmpdir" ]] && rm -rf "$tmpdir"
     # 安装流程先只取包（见 generate_server_config），计量配置等 config.yaml 写完再做。
     if [[ "${PORTAL_BUNDLE_ONLY:-0}" == "1" ]]; then
-        log_info "门户程序已就位: ${dest_dir}/portal.py + portal_assets.py + 计量模块"
+        log_info "门户程序已就位: ${dest_dir}/portal.py + portal_assets.py + 计量模块 + gcp_node"
         return 0
     fi
     portal_write_meter_config "$dest_dir"
@@ -5252,24 +5294,65 @@ warp_migrate_legacy_outbound() {
         return 1
     fi
     [[ -f "$HY2_CONFIG" ]] && grep -qF 'addr: 127.0.0.1:40000' "$HY2_CONFIG" || return 0
-    local _wm_tmp=""
-    trap 'trap - RETURN; rm -f -- "${_wm_tmp:-}"' RETURN
+    [[ "$new_addr" != 127.0.0.1:40000 ]] || return 0
+    # Refuse to turn a stopped/quota-held core back on during migration.
+    systemctl is-active --quiet hysteria-server || return 1
+    local _wm_tmp="" _wm_backup_dir="" _wm_keep_backup=0 _wm_old_digest _wm_new_digest _wm_old_mode
+    trap 'trap - RETURN; rm -f -- "${_wm_tmp:-}"; if [[ -n "${_wm_backup_dir:-}" && "${_wm_keep_backup:-0}" == 0 ]]; then rm -f -- "$_wm_backup_dir/original" "$_wm_backup_dir/migration.tsv"; rmdir -- "$_wm_backup_dir"; fi' RETURN
     _wm_tmp="$(umask 077; mktemp "${HY2_CONFIG}.migrate.XXXXXX")" || return 1
+    _wm_backup_dir="$(umask 077; mktemp -d "${HY2_CONFIG}.rollback.XXXXXX")" || return 1
+    cp -p -- "$HY2_CONFIG" "$_wm_backup_dir/original" && sync -f "$_wm_backup_dir" || return 1
     NEW_ADDR="$new_addr" awk '
         {
-            idx = index($0, "addr: 127.0.0.1:40000")
-            while (idx > 0) {
-                $0 = substr($0, 1, idx - 1) "addr: " ENVIRON["NEW_ADDR"] substr($0, idx + 21)
-                idx = index($0, "addr: 127.0.0.1:40000")
+            rest = $0
+            out = ""
+            old = "addr: 127.0.0.1:40000"
+            while ((idx = index(rest, old)) > 0) {
+                out = out substr(rest, 1, idx - 1) "addr: " ENVIRON["NEW_ADDR"]
+                rest = substr(rest, idx + length(old))
             }
-            print
+            print out rest
         }
-    ' "$HY2_CONFIG" > "$_wm_tmp" && chmod 600 -- "$_wm_tmp" && mv -f -- "$_wm_tmp" "$HY2_CONFIG" || {
-        rm -f -- "$_wm_tmp"
-        return 1
-    }
+    ' "$_wm_backup_dir/original" > "$_wm_tmp" && chmod 600 -- "$_wm_tmp" || return 1
+    _wm_old_digest=$(sha256sum -- "$_wm_backup_dir/original") || return 1
+    _wm_new_digest=$(sha256sum -- "$_wm_tmp") || return 1
+    _wm_old_mode=$(stat -c %a -- "$_wm_backup_dir/original") || return 1
+    (umask 077; printf 'WARP_MIGRATION_V1\nold\t%s\t%s\nnew\t%s\nunit\tactive\n' "$_wm_old_mode" "${_wm_old_digest%% *}" "${_wm_new_digest%% *}" > "$_wm_backup_dir/migration.tsv") || return 1
+    sync -f "$_wm_backup_dir" || return 1
+    _wm_keep_backup=1
+    mv -fT -- "$_wm_tmp" "$HY2_CONFIG" || return 1
     systemctl reset-failed hysteria-server 2>/dev/null || true
-    systemctl restart hysteria-server 2>/dev/null || true
+    if sync -f "$HY2_CONFIG" && systemctl restart hysteria-server 2>/dev/null && systemctl is-active --quiet hysteria-server; then
+        _wm_keep_backup=0
+        return 0
+    fi
+    log_err "WARP 配置迁移落盘或核心服务未能运行，正在恢复原配置。"
+    if ! cp -p -- "$_wm_backup_dir/original" "$_wm_tmp" || ! mv -fT -- "$_wm_tmp" "$HY2_CONFIG" || ! sync -f "$HY2_CONFIG"; then
+        _wm_keep_backup=1
+        log_err "WARP 原配置恢复失败；私有备份保留在 ${_wm_backup_dir}/original。"
+        return 1
+    fi
+    systemctl reset-failed hysteria-server 2>/dev/null || true
+    if ! systemctl restart hysteria-server 2>/dev/null || ! systemctl is-active --quiet hysteria-server; then
+        _wm_keep_backup=1
+        log_err "原配置已恢复，但核心服务未能恢复运行；保留原始备份，请检查服务状态。"
+    else
+        _wm_keep_backup=0
+    fi
+    return 1
+}
+
+warp_require_clean_recovery() {
+    local dir="$1" config="$2" bin_dir="${3:-/usr/local/bin}" path
+    # A killed installer may have left recovery data. Never guess that it
+    # is stale, delete it, or begin another transaction over an uncertain state.
+    for path in "$dir"/.wgcf-stage.* "$dir"/.warp-runtime.* "$config".rollback.* "$config".migrate.* "$bin_dir"/.warp-deps-stage.* "$bin_dir"/.warp-deps-done.*; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            echo "WARP recovery data exists; preserve it and reconcile the previous transaction before retrying." >&2
+            return 1
+        fi
+    done
+    return 0
 }
 
 install_warp_local_proxy() {
@@ -5304,6 +5387,42 @@ install_warp_local_proxy() {
             return 1
         fi
     done
+    warp_private_input() {
+        local path="$1" owner links mode
+        [[ ! -L "$path" ]] || return 1
+        [[ -e "$path" ]] || return 0
+        [[ -f "$path" ]] || return 1
+        read -r owner links mode < <(stat -c '%u %h %a' -- "$path") || return 1
+        [[ "$owner" == "$EUID" && "$links" == 1 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+        (( (8#$mode & 8#022) == 0 ))
+    }
+    warp_private_directory() {
+        local path="$1" owner mode
+        [[ ! -L "$path" ]] || return 1
+        [[ -e "$path" ]] || return 0
+        [[ -d "$path" ]] || return 1
+        read -r owner mode < <(stat -c '%u %a' -- "$path") || return 1
+        [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+        (( (8#$mode & 8#022) == 0 ))
+    }
+
+    # Validate ownership evidence before reading or changing any marker.
+    for _wpath in "$HY2_DIR" /etc/systemd/system /usr/local/bin; do
+        if [[ ! -d "$_wpath" ]] || ! warp_private_directory "$_wpath"; then
+            log_err "WARP 归属目录不安全，拒绝安装。"
+            return 1
+        fi
+    done
+    if ! warp_private_directory "$WGCF_DIR"; then
+        log_err "WireGuard 配置目录所有者或权限不安全，拒绝安装。"
+        return 1
+    fi
+    for _wpath in "$HY2_WARP_OWNED_MARKER" /etc/wireguard/wp.conf /etc/systemd/system/wireproxy.service /usr/local/bin/hy2-warp-watchdog.sh /etc/systemd/system/hy2-warp-watchdog.service /etc/systemd/system/hy2-warp-watchdog.timer; do
+        if ! warp_private_input "$_wpath"; then
+            log_err "WARP 归属或服务文件不安全，拒绝安装。"
+            return 1
+        fi
+    done
     if [[ ! -f "$HY2_WARP_OWNED_MARKER" ]]; then
         if [[ -f /etc/systemd/system/wireproxy.service && -f /etc/wireguard/wp.conf ]] \
                 && grep -qF '# wireproxy config (managed by hysteria2-installer, do not edit)' \
@@ -5311,15 +5430,246 @@ install_warp_local_proxy() {
                 && grep -qF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' \
                     /etc/systemd/system/wireproxy.service; then
             # Adopt only an unmistakably older installer-managed WARP deployment.
-            (umask 077; : > "$HY2_WARP_OWNED_MARKER" && chmod 600 "$HY2_WARP_OWNED_MARKER")
-        elif [[ -e "$WP_BIN" || -e /etc/systemd/system/wireproxy.service || -e /etc/wireguard/wp.conf ]]; then
+            # Defer the marker until other preflight checks have passed.
+            :
+        elif [[ -e "$WP_BIN" || -e /etc/systemd/system/wireproxy.service || -e /etc/wireguard/wp.conf || -e /usr/local/bin/hy2-warp-watchdog.sh || -e /etc/systemd/system/hy2-warp-watchdog.service || -e /etc/systemd/system/hy2-warp-watchdog.timer ]]; then
             log_err "wireproxy 资产已存在但归属无法确认；为避免覆盖宿主服务，已停止 WARP 安装。"
             return 1
         fi
     fi
+    warp_executable_input() {
+        local path="$1"
+        warp_private_input "$path" || return 1
+        [[ ! -u "$path" && ! -g "$path" ]]
+    }
+
+    # Never execute a pre-existing binary from an untrusted path as root.
+    for _wpath in /usr /usr/local /usr/local/bin; do
+        if [[ ! -d "$_wpath" ]] || ! warp_private_directory "$_wpath"; then
+            log_err "WARP 可执行文件目录不安全，拒绝安装。"
+            return 1
+        fi
+    done
+    for _wpath in "$WGCF_BIN" "$WP_BIN"; do
+        if ! warp_executable_input "$_wpath"; then
+            log_err "WARP 可执行文件所有者、链接或权限不安全，拒绝安装。"
+            return 1
+        fi
+    done
+
+    warp_prepare_credentials() {
+        (
+            umask 077
+            local dir="$1" account="$2" profile="$3" binary="$4" stage="" new_account=0 new_profile=0 committed=0 rollback_failed=0
+            warp_private_directory "$dir" && [[ -d "$dir" ]] || return 1
+            warp_private_input "$account" && warp_private_input "$profile" || return 1
+            if [[ -e "$profile" ]]; then
+                # Never pair a pre-existing profile with a newly registered account.
+                [[ -s "$profile" && -s "$account" ]] || return 1
+                return 0
+            fi
+            if [[ -e "$account" && ! -s "$account" ]]; then return 1; fi
+            stage=$(mktemp -d "$dir/.wgcf-stage.XXXXXX") || return 1
+            trap 'rc=$?; trap - EXIT; if [[ "$committed" == 0 ]]; then
+                if [[ "$new_profile" == 1 && "$profile" -ef "$stage/wgcf-profile.conf" ]]; then rm -f -- "$profile" || rollback_failed=1; fi
+                if [[ "$rollback_failed" == 0 && "$new_account" == 1 && "$account" -ef "$stage/account.toml" ]]; then rm -f -- "$account" || rollback_failed=1; fi
+            fi; if [[ "$committed" == 0 && ( "$new_account" == 1 || "$new_profile" == 1 ) ]]; then sync -f "$dir" || rollback_failed=1; fi; if [[ "$rollback_failed" == 1 ]]; then
+                echo "WARP credential rollback incomplete; private stage retained: $stage" >&2; exit 1
+            fi; rm -rf -- "$stage" || exit 1; exit "$rc"' EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            cd "$stage" || return 1
+            if [[ -e "$account" ]]; then
+                cp -- "$account" "$stage/account.toml" || return 1
+            else
+                HOME="$stage" "$binary" --config "$stage/account.toml" register --accept-tos >/dev/null 2>&1 || return 1
+            fi
+            warp_private_input "$stage/account.toml" && [[ -s "$stage/account.toml" ]] && chmod 600 "$stage/account.toml" || return 1
+            HOME="$stage" "$binary" --config "$stage/account.toml" generate >/dev/null 2>&1 || return 1
+            warp_private_input "$stage/account.toml" && [[ -s "$stage/account.toml" ]] && chmod 600 "$stage/account.toml" || return 1
+            warp_private_input "$stage/wgcf-profile.conf" && [[ -s "$stage/wgcf-profile.conf" ]] && chmod 600 "$stage/wgcf-profile.conf" || return 1
+            # Persist staged account/profile before exposing either name.
+            sync -f "$stage" || return 1
+            if [[ -e "$account" ]]; then
+                # Generation must not change the identity of an existing account.
+                warp_private_input "$account" && cmp -s -- "$account" "$stage/account.toml" || return 1
+            else
+                # No-clobber publication on the same filesystem. Mark intent first
+                # so the EXIT handler can undo a successful link even on TERM.
+                new_account=1
+                ln -T -- "$stage/account.toml" "$account" || return 1
+            fi
+            new_profile=1
+            ln -T -- "$stage/wgcf-profile.conf" "$profile" || return 1
+            sync -f "$dir" || return 1
+            committed=1
+        )
+    }
+
+    warp_runtime_transaction() {
+        (
+            umask 077
+            local cfg="$1" units_dir="$2" bin_dir="$3" action="$4" stage="" i path unit load fragment enabled active rc digest mode
+            local -a files=("$cfg" "$units_dir/wireproxy.service" "$bin_dir/hy2-warp-watchdog.sh" "$units_dir/hy2-warp-watchdog.service" "$units_dir/hy2-warp-watchdog.timer")
+            local -a units=(wireproxy.service hy2-warp-watchdog.service hy2-warp-watchdog.timer)
+            local -a prior_enabled=() prior_active=()
+            local armed=0 committed=0 failed=0 tmp=""
+            for path in "$(dirname -- "$cfg")" "$units_dir" "$bin_dir"; do
+                [[ -d "$path" ]] && warp_private_directory "$path" || return 1
+            done
+            for path in "${files[@]}"; do warp_private_input "$path" || return 1; done
+            for i in 0 1 2; do
+                unit="${units[$i]}"
+                load=$(systemctl show -p LoadState --value "$unit" 2>/dev/null) || [[ "$load" == not-found ]] || return 1
+                if [[ "$load" == not-found && ! -e "$units_dir/$unit" ]]; then
+                    prior_enabled+=(absent); prior_active+=(inactive)
+                    continue
+                fi
+                [[ "$load" == loaded && -f "$units_dir/$unit" ]] || return 1
+                fragment=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null) || return 1
+                [[ "$fragment" == "$units_dir/$unit" ]] || return 1
+                enabled=$(systemctl is-enabled "$unit" 2>/dev/null) || true
+                active=$(systemctl is-active "$unit" 2>/dev/null) || true
+                case "$enabled/$i" in enabled/0|disabled/0|static/1|enabled/2|disabled/2) ;; *) return 1 ;; esac
+                case "$active" in active|inactive|failed) ;; *) return 1 ;; esac
+                prior_enabled+=("$enabled"); prior_active+=("$active")
+            done
+            stage=$(mktemp -d "$(dirname -- "$cfg")/.warp-runtime.XXXXXX") || return 1
+            warp_runtime_sync() {
+                local directory
+                for directory in "$(dirname -- "$cfg")" "$units_dir" "$bin_dir"; do
+                    sync -f "$directory" || return 1
+                done
+            }
+            warp_runtime_cleanup() {
+                rc=$?
+                trap - EXIT INT TERM
+                if [[ "$armed" == 1 && "$committed" == 0 ]]; then
+                    # Quiesce the timer and its service before touching live files.
+                    for i in 2 1 0; do
+                        unit="${units[$i]}"
+                        if [[ -f "$units_dir/$unit" ]]; then
+                            systemctl stop "$unit" >/dev/null 2>&1 || failed=1
+                            if [[ "$i" != 1 ]]; then
+                                systemctl disable "$unit" >/dev/null 2>&1 || failed=1
+                            fi
+                        fi
+                    done
+                    if [[ "$failed" == 0 ]]; then
+                        for i in "${!files[@]}"; do
+                            path="${files[$i]}"
+                            if ! warp_private_input "$path"; then failed=1; continue; fi
+                            if [[ -f "$stage/$i" ]]; then
+                                tmp=$(mktemp "${path}.rollback.XXXXXX") || { failed=1; continue; }
+                                if ! cp -p -- "$stage/$i" "$tmp" || ! mv -fT -- "$tmp" "$path"; then
+                                    rm -f -- "$tmp"; failed=1
+                                fi
+                            else
+                                rm -f -- "$path" || failed=1
+                            fi
+                        done
+                        systemctl daemon-reload >/dev/null 2>&1 || failed=1
+                        if [[ "$failed" == 0 ]]; then
+                            for i in 0 1 2; do
+                                unit="${units[$i]}"
+                                if [[ "${prior_enabled[$i]}" == enabled ]]; then
+                                    systemctl enable "$unit" >/dev/null 2>&1 || failed=1
+                                fi
+                                if [[ "${prior_active[$i]}" == active ]]; then
+                                    systemctl start "$unit" >/dev/null 2>&1 && systemctl is-active --quiet "$unit" || failed=1
+                                fi
+                            done
+                        fi
+                    fi
+                fi
+                # Keep recovery evidence until restored files and unit links are durable.
+                if [[ "$armed" == 1 && "$committed" == 0 && "$failed" == 0 ]]; then
+                    warp_runtime_sync || failed=1
+                fi
+                if [[ "$failed" == 1 ]]; then
+                    echo "WARP runtime rollback incomplete; private backup retained: $stage" >&2
+                    exit 1
+                fi
+                rm -rf -- "$stage" || exit 1
+                exit "$rc"
+            }
+            trap warp_runtime_cleanup EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            for i in "${!files[@]}"; do
+                path="${files[$i]}"
+                if [[ -f "$path" ]]; then cp -p -- "$path" "$stage/$i" || return 1; fi
+            done
+            # Persist the original unit states and backup identities before any mutation.
+            # This record is private evidence, never a script or permission to resume.
+            (
+                set -e
+                printf 'WARP_RUNTIME_RECOVERY_V1\n' || exit 1
+                for i in "${!files[@]}"; do
+                    if [[ -f "$stage/$i" ]]; then
+                        digest=$(sha256sum -- "$stage/$i") || exit 1
+                        mode=$(stat -c %a -- "$stage/$i") || exit 1
+                        printf 'file\t%s\tpresent\t%s\t%s\n' "$i" "$mode" "${digest%% *}" || exit 1
+                    else
+                        printf 'file\t%s\tabsent\n' "$i" || exit 1
+                    fi
+                done
+                for i in "${!units[@]}"; do
+                    printf 'unit\t%s\t%s\t%s\n' "${units[$i]}" "${prior_enabled[$i]}" "${prior_active[$i]}" || exit 1
+                done
+            ) > "$stage/recovery.tsv" || return 1
+            chmod 600 "$stage/recovery.tsv" || return 1
+            # Flush the backup and directory entry before stopping or replacing services.
+            sync -f "$stage" || return 1
+            armed=1
+            for i in 2 1; do
+                if [[ "${prior_enabled[$i]}" != absent ]]; then
+                    systemctl stop "${units[$i]}" >/dev/null 2>&1 || return 1
+                fi
+            done
+            "$action" || return 1
+            # Do not discard the original state before all affected filesystems sync.
+            warp_runtime_sync || return 1
+            committed=1
+        )
+    }
+
+    warp_start_required_unit() {
+        local unit="$1"
+        systemctl daemon-reload || return 1
+        systemctl enable "$unit" >/dev/null 2>&1 || return 1
+        systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+        systemctl restart "$unit" >/dev/null 2>&1 || return 1
+        systemctl is-active --quiet "$unit" || return 1
+    }
+
+    # Check credential destinations before downloading or invoking wgcf.
+    if ! warp_private_directory "$WGCF_DIR"; then
+        log_err "WireGuard 配置目录所有者或权限不安全，拒绝安装。"
+        return 1
+    fi
+    for _wpath in "$WGCF_ACCT" "$WGCF_CONF" "$WGCF_DIR/wgcf-profile.conf" /root/wgcf-profile.conf /etc/wireguard/wp.conf; do
+        if ! warp_private_input "$_wpath"; then
+            log_err "WARP 凭据路径不安全，拒绝安装。"
+            return 1
+        fi
+    done
+    warp_require_clean_recovery "$WGCF_DIR" "$HY2_CONFIG" || return 1
     WARP_SOCKS_PORT=19898
     WARP_SOCKS_ADDR="127.0.0.1:${WARP_SOCKS_PORT}"
 
+    # Independent signed product nodes must use the reviewed dependency pins.
+    # The historical branch is retained only for non-product compatibility.
+    if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == 1 || -e "$HY2_DIR/gcp_node" || -L "$HY2_DIR/gcp_node" || -e "$HY2_DIR/gcp-node-manager.json" || -L "$HY2_DIR/gcp-node-manager.json" ]]; then
+        if ! warp_private_directory "$HY2_DIR/gcp_node" || ! warp_private_input "$HY2_DIR/gcp_node/signature.py" || [[ ! -f "$HY2_DIR/gcp_node/signature.py" ]]; then
+            log_err "独立 WARP 依赖验证器缺失或路径不安全；拒绝在线旧版回退。"
+            return 1
+        fi
+        if ! /usr/bin/python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from gcp_node.signature import main; raise SystemExit(main(["warp-dependencies", "--node", sys.argv[1]]))' "$HY2_DIR"; then
+            log_err "WARP 固定依赖验证失败，未运行 wgcf 或 wireproxy。"
+            return 1
+        fi
+    else
     # 1. 下载 wgcf (匿名注册 WARP 设备)
     # 顺序：先解析确定版本 → 取该版本官方 checksums.txt → 下载 → 校验 → 才安装。
     if [[ ! -x "$WGCF_BIN" ]]; then
@@ -5459,52 +5809,27 @@ install_warp_local_proxy() {
             return 1
         fi
     fi
+    fi # end legacy dependency acquisition
     # 只有可信 wireproxy 二进制已成功安装，才登记本项目所有权。
     if [[ ! -e "$HY2_WARP_OWNED_MARKER" ]]; then
-        (umask 077; : > "$HY2_WARP_OWNED_MARKER" && chmod 600 "$HY2_WARP_OWNED_MARKER")
+        if ! (umask 077; set -o noclobber; : > "$HY2_WARP_OWNED_MARKER"); then
+            log_err "无法安全写入 WARP 归属标记，安装未完成。"
+            return 1
+        fi
     fi
 
     # 3. 匿名注册 WARP 设备 (一次性)
-    mkdir -p "$WGCF_DIR"
-    chmod 700 "$WGCF_DIR" 2>/dev/null || true
-    # BUGFIX: wgcf generate 输出的 wgcf-profile.conf 总是写到 $HOME 不受 --config 控制,
-    # 必须先 cd 到目标目录再用相对路径生成
-    local _wgcf_log=""
-    if [[ ! -f "$WGCF_ACCT" ]]; then
-        log_step "匿名注册 Cloudflare WARP 设备 (无邮件/验证码)..."
-        _wgcf_log=$(umask 077; mktemp)
-        if ! (umask 077; "$WGCF_BIN" --config "$WGCF_ACCT" register --accept-tos >"$_wgcf_log" 2>&1); then
-            tail -n 20 "$_wgcf_log" >&2 || true
-            rm -f "$_wgcf_log"
-            log_err "WARP 匿名注册失败"
-            return 1
-        fi
-        rm -f "$_wgcf_log"
+    mkdir -p "$WGCF_DIR" && warp_private_directory "$WGCF_DIR" && chmod 700 "$WGCF_DIR" || return 1
+    if ! warp_prepare_credentials "$WGCF_DIR" "$WGCF_ACCT" "$WGCF_CONF" "$WGCF_BIN"; then
+        log_err "WARP 凭据准备失败，未完成安装；原始凭据日志不记录。"
+        return 1
     fi
-    chmod 600 "$WGCF_ACCT" 2>/dev/null || true
-    if [[ ! -f "$WGCF_CONF" ]]; then
-        # cd 到 /etc/wireguard/ 后, generate 输出的 wgcf-profile.conf 也会在这里
-        _wgcf_log=$(umask 077; mktemp)
-        if ! (umask 077; cd "$WGCF_DIR" && "$WGCF_BIN" --config "$WGCF_ACCT" generate >"$_wgcf_log" 2>&1); then
-            tail -n 20 "$_wgcf_log" >&2 || true
-            rm -f "$_wgcf_log"
-            log_err "WARP 配置生成失败"
-            return 1
-        fi
-        rm -f "$_wgcf_log"
-    fi
-    # 把 $HOME 残留的 wgcf-profile.conf 移过来 (兼容老版本 wgcf 行为)
-    if [[ ! -f "$WGCF_CONF" && -f "/root/wgcf-profile.conf" ]]; then
-        mv /root/wgcf-profile.conf "$WGCF_CONF"
-    fi
-    # 兜底: generate 输出文件名是 wgcf-profile.conf, 重命名为 wgcf.conf 便于脚本后续解析
-    if [[ -f "${WGCF_DIR}/wgcf-profile.conf" && ! -f "$WGCF_CONF" ]]; then
-        mv "${WGCF_DIR}/wgcf-profile.conf" "$WGCF_CONF"
-    fi
-    chmod 600 "$WGCF_CONF" 2>/dev/null || true
+    warp_private_input "$WGCF_ACCT" && [[ -s "$WGCF_ACCT" ]] && chmod 600 "$WGCF_ACCT" || { log_err "WARP 账户文件不安全或缺失。"; return 1; }
+    warp_private_input "$WGCF_CONF" && [[ -s "$WGCF_CONF" ]] && chmod 600 "$WGCF_CONF" || { log_err "WARP 配置文件不安全或缺失。"; return 1; }
 
     # 4. 生成 wireproxy 配置 (只暴露 socks5 在 127.0.0.1)
     WP_CFG="/etc/wireguard/wp.conf"
+    warp_private_input "$WP_CFG" || { log_err "wireproxy 配置路径不安全。"; return 1; }
     WG_PRIV=$(awk '/^PrivateKey/{print $3; exit}' "$WGCF_CONF" | tr -d '\r')
     WG_PUB=$(awk -F'= ' '/^PublicKey/{print $2; exit}' "$WGCF_CONF" | tr -d '\r')
     WG_EP=$(awk -F'= ' '/^Endpoint/{print $2; exit}' "$WGCF_CONF" | tr -d '\r')
@@ -5522,11 +5847,20 @@ install_warp_local_proxy() {
     fi
     WG_ALLOWED="0.0.0.0/0"
     [[ "$WG_ADDR" == *:* ]] && WG_ALLOWED="0.0.0.0/0, ::/0"
+    warp_confirm_transport() {
+        local trace
+        trace=$(curl -q --proxy "socks5h://$1" --noproxy '' --proto '=https' --silent --fail --max-time 12 --max-filesize 65536 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null) || return 1
+        # HTTP success alone does not prove Cloudflare WARP transport.
+        # Require exactly one authoritative warp field with an on/plus value.
+        printf '%s\n' "$trace" | awk -F= '/^warp=/{n++; if ($0=="warp=on" || $0=="warp=plus") ok++} END {exit !(n==1 && ok==1)}'
+    }
+
+    warp_write_runtime() {
     (
         umask 077
-        WP_TMP=$(mktemp "${WP_CFG}.XXXXXX")
+        WP_TMP=$(mktemp "${WP_CFG}.XXXXXX") || exit 1
         trap 'rm -f "${WP_TMP:-}"' EXIT
-        cat > "$WP_TMP" <<EOF
+        cat > "$WP_TMP" <<EOF || exit 1
 # wireproxy config (managed by hysteria2-installer, do not edit)
 [Interface]
 Address = ${WG_ADDR}
@@ -5542,10 +5876,10 @@ PersistentKeepalive = 25
 [Socks5]
 BindAddress = 127.0.0.1:${WARP_SOCKS_PORT}
 EOF
-        chmod 600 "$WP_TMP"
-        mv -f "$WP_TMP" "$WP_CFG"
+        chmod 600 "$WP_TMP" || exit 1
+        mv -f "$WP_TMP" "$WP_CFG" || exit 1
         trap - EXIT
-    )
+    ) || return 1
 
     # 5. wireproxy systemd 守护（同目录临时文件原子替换）
     local _wp_unit_tmp=""
@@ -5579,20 +5913,23 @@ EOF
         log_err "落盘 wireproxy.service 失败。"
         return 1
     fi
-    systemctl daemon-reload
-    systemctl reset-failed wireproxy >/dev/null 2>&1 || true
-    systemctl enable --now wireproxy >/dev/null 2>&1 || true
+    if ! warp_start_required_unit wireproxy.service; then
+        log_err "wireproxy 服务启动或启用失败，WARP 安装未完成。"
+        return 1
+    fi
     sleep 3
-
-    # 6. 探活 wireproxy socks5
-    if curl --proxy socks5h://"$WARP_SOCKS_ADDR" --silent --fail --max-time 8 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
-        log_info "WARP socks5 探活成功 (上游出口 IP 已切换)"
-    else
-        log_warn "WARP socks5 探活失败 (可能上游封禁或 NAT 类型受限), 服务已启动但需手动验证"
+    if ! systemctl is-active --quiet wireproxy.service; then
+        log_err "wireproxy 服务未保持运行，WARP 安装未完成。"
+        return 1
     fi
 
-    # 7. 把 hysteria config.yaml 的 outbound warp_socks 端口同步到 19898
-    warp_migrate_legacy_outbound "$WARP_SOCKS_ADDR"
+    # 6. Require actual Cloudflare WARP exit evidence, not generic HTTP success.
+    if warp_confirm_transport "$WARP_SOCKS_ADDR"; then
+        log_info "Cloudflare trace 已确认 WARP 通信 (warp=on/plus)"
+    else
+        log_err "无法确认 Cloudflare WARP 通信，未迁移旧出站配置，安装未完成。"
+        return 1
+    fi
 
     # 8. Watchdog (走 WARP socks5 探活, 失败则重启 wireproxy，原子落盘)
     local _wd_sh_tmp=""
@@ -5673,8 +6010,22 @@ EOF
         log_err "落盘 hy2-warp-watchdog.timer 失败。"
         return 1
     fi
-    systemctl daemon-reload
-    systemctl enable --now hy2-warp-watchdog.timer >/dev/null 2>&1 || true
+    if ! warp_start_required_unit hy2-warp-watchdog.timer; then
+        log_err "WARP watchdog 定时器启动或启用失败，安装未完成。"
+        return 1
+    fi
+    }
+    if ! warp_runtime_transaction "$WP_CFG" /etc/systemd/system /usr/local/bin warp_write_runtime; then
+        log_err "WARP 服务配置事务未完成，请检查回滚状态。"
+        return 1
+    fi
+
+    # Runtime must be durably committed before changing the separate Hysteria
+    # configuration. A failed migration must not roll back a now-used runtime.
+    if ! warp_migrate_legacy_outbound "$WARP_SOCKS_ADDR"; then
+        log_err "WARP 服务已安装，但旧出站迁移未完成；保留服务及恢复证据。"
+        return 1
+    fi
 
     # 统一出口：机器上若还残留官方 cloudflare-warp 客户端，停用避免两套 WARP 并存打架
     if systemctl list-unit-files 2>/dev/null | grep -q '^warp-svc'; then
@@ -5940,7 +6291,8 @@ EOF
 """
 import json
 import os
-import socket
+import re
+import subprocess
 import sys
 import time
 
@@ -5948,21 +6300,32 @@ CFG = '/etc/hysteria/gost.yml'
 
 
 def listening(port):
-    for fam, addr in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
-        s = None
-        try:
-            s = socket.socket(fam, socket.SOCK_STREAM)
-            s.settimeout(1)
-            if s.connect_ex((addr, port)) == 0:
-                return True
-        except OSError:
-            pass
-        finally:
-            if s is not None:
+    # The service's cgroup IPAddressDeny also applies to ExecStartPost.
+    # A TCP probe to localhost can fail despite a healthy listener.
+    # Inspect the kernel table instead, and require the owning GOST process
+    # in this same unit cgroup (not merely an unrelated open port).
+    try:
+        with open('/proc/self/cgroup', 'rb') as fh:
+            own_group = fh.read()
+        result = subprocess.run(['ss', '-lntpH'], capture_output=True,
+                                text=True, timeout=2)
+        if result.returncode != 0 or not own_group:
+            return False
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) < 5 or fields[3].rsplit(':', 1)[-1] != str(port):
+                continue
+            for pid in re.findall(r'pid=([0-9]+),', line):
                 try:
-                    s.close()
+                    if os.readlink('/proc/' + pid + '/exe') != '/usr/local/bin/gost':
+                        continue
+                    with open('/proc/' + pid + '/cgroup', 'rb') as fh:
+                        if fh.read() == own_group:
+                            return True
                 except OSError:
-                    pass
+                    continue
+    except (OSError, subprocess.SubprocessError):
+        pass
     return False
 
 
@@ -6050,12 +6413,16 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
 ExecStart=${GOST_BIN} -C ${GOST_CONFIG} -R 30s
 # 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
+# cgroup-BPF egress/ingress guard: block loopback, private, metadata and link-local targets.
+# GOST uses the explicit public resolver above; it must not need metadata DNS.
+IPAddressDeny=127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 0.0.0.0/8 ::1/128 fc00::/7 fe80::/10
 # 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败
 ExecStartPost=/usr/local/lib/hy2-gost-selfcheck
 
@@ -6138,6 +6505,7 @@ EOF
 #    注意 blob sha 与「文件 sha1」不同，必须带 blob 头才算得对。
 awg_fetch_ctl() {
     local out="$1"
+    local repo="${PRODUCT_REPO:-${AWG_REPO:-}}"
     local ref expected blob tmp="" staged=""
     if [[ -z "$out" || -L "$out" || -L "$(dirname "$out")" ]]; then
         log_err "awgctl.sh 目标路径无效或为符号链接，已拒绝写入: ${out}"
@@ -6146,7 +6514,7 @@ awg_fetch_ctl() {
     trap 'trap - RETURN; [[ -n "${tmp:-}" ]] && rm -f -- "$tmp"; [[ -n "${staged:-}" ]] && rm -f -- "$staged"' RETURN
 
     # 只解析一次，三个源都读同一快照；解析失败就放弃，绝不回退到浮动 main。
-    ref="$(curl -fsSL --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${AWG_REPO}/commits/main" 2>/dev/null |
+    ref="$(curl -fsSL --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${repo}/commits/main" 2>/dev/null |
         python3 -I -c 'import json,re,sys
 obj=json.load(sys.stdin)
 s=obj.get("sha","") if isinstance(obj, dict) else ""
@@ -6158,7 +6526,7 @@ assert isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s); print(s)' 2>/dev/
 
     # 预期 blob 身份：走 contents API 的 JSON（只回一个 sha，不用下载内容）。
     expected="$(curl -fsSL --max-time 15 --max-filesize 2097152 -H "Accept: application/vnd.github+json" \
-        "https://api.github.com/repos/${AWG_REPO}/contents/awgctl.sh?ref=${ref}" 2>/dev/null |
+        "https://api.github.com/repos/${repo}/contents/awgctl.sh?ref=${ref}" 2>/dev/null |
         python3 -I -c 'import json,re,sys
 obj=json.load(sys.stdin)
 s=obj.get("sha","") if isinstance(obj, dict) else ""
@@ -6170,9 +6538,9 @@ assert isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s); print(s)' 2>/dev/
 
     tmp="$(umask 077; mktemp)" || return 1
     local -a sources=(
-        "https://api.github.com/repos/${AWG_REPO}/contents/awgctl.sh?ref=${ref}"
-        "https://cdn.jsdelivr.net/gh/${AWG_REPO}@${ref}/awgctl.sh"
-        "https://raw.githubusercontent.com/${AWG_REPO}/${ref}/awgctl.sh"
+        "https://api.github.com/repos/${repo}/contents/awgctl.sh?ref=${ref}"
+        "https://cdn.jsdelivr.net/gh/${repo}@${ref}/awgctl.sh"
+        "https://raw.githubusercontent.com/${repo}/${ref}/awgctl.sh"
     )
     local url got
     for url in "${sources[@]}"; do
@@ -6221,6 +6589,30 @@ awg_ensure_ctl() {
         return 1
     fi
 
+    local signed_root="/etc/hysteria"
+    # HY2_DIR is an internal installer constant, not a public environment override.
+    if [[ -v HY2_DIR ]]; then signed_root="$HY2_DIR"; fi
+    if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == 1 ||
+          -e "$signed_root/gcp_node" || -L "$signed_root/gcp_node" ||
+          -e "$signed_root/gcp-node-manager.json" || -L "$signed_root/gcp-node-manager.json" ||
+          -e "$signed_root/awg-controller-trust" || -L "$signed_root/awg-controller-trust" ||
+          -e "$signed_root/awg-controller-release" || -L "$signed_root/awg-controller-release" ]]; then
+        if [[ -z "$signed_root" || -L "$signed_root" || ! -d "$signed_root/gcp_node" || -L "$signed_root/gcp_node" || ! -f "$signed_root/gcp_node/signature.py" || -L "$signed_root/gcp_node/signature.py" ]]; then
+            log_err "独立签名发布包缺少可信 AWG 验证器，拒绝回退到网络源码。"
+            return 1
+        fi
+        if ! /usr/bin/python3 -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from gcp_node.signature import main
+raise SystemExit(main(sys.argv[2:]))
+' "$signed_root" awg-controller --node "$signed_root" --target "$AWG_CTL_BIN"; then
+            log_err "独立 AWG 控制工具验签失败；拒绝回退到网络源码。"
+            return 1
+        fi
+        return 0
+    fi
+
     if [[ "$force" != "yes" && -x "$AWG_CTL_BIN" ]]; then
         return 0
     fi
@@ -6236,6 +6628,10 @@ awg_ensure_ctl() {
     fi
 
     if [[ -z "$src" ]]; then
+        if [[ "${HY2_PRODUCT_BUNDLE_ONLY:-0}" == "1" ]]; then
+            log_err "独立签名发布包缺少 awgctl.sh，拒绝回退到网络源码。"
+            return 1
+        fi
         tmp="$(umask 077; mktemp)" || return 1
         local _fetch_rc=0
         awg_fetch_ctl "$tmp" || _fetch_rc=$?
@@ -6651,7 +7047,7 @@ menu_amneziawg() {
         clear 2>/dev/null || true
         echo -e "${CYAN}================================================================${PLAIN}"
         echo -e "${GREEN}                    AmneziaWG 管理控制台                          ${PLAIN}"
-        echo -e "${BLUE}       GitHub: https://github.com/${AWG_REPO}    ${PLAIN}"
+        echo -e "${BLUE}       GitHub: https://github.com/${PRODUCT_REPO}    ${PLAIN}"
         echo -e "${CYAN}================================================================${PLAIN}"
         "$AWG_CTL_BIN" status 2>/dev/null | sed 's/^/  /' || true
         echo -e "${CYAN}----------------------------------------------------------------${PLAIN}"
@@ -6880,6 +7276,9 @@ uninstall_all() {
     if [[ "$confirm" =~ ^[Yy]$ ]]; then
         acquire_installer_core_lock || return 1
         trap 'if declare -F release_installer_core_lock >/dev/null 2>&1; then release_installer_core_lock; fi; trap - RETURN' RETURN
+        # A pending WARP transaction may contain the only intact configuration.
+        # Refuse the entire uninstall under the shared lock before stopping services.
+        warp_require_clean_recovery /etc/wireguard "$HY2_CONFIG" || return 1
         log_step "正在停止并删除系统服务..."
         systemctl stop hysteria-server 2>/dev/null || true
         systemctl disable hysteria-server 2>/dev/null || true
@@ -6924,24 +7323,63 @@ uninstall_all() {
         fi
         # 只有 systemd unit 确认为本安装器生成，才停用/删除 WARP 资产。
         # wireproxy 是共享二进制路径；不能把管理员原有服务误当成 Hy2 资产。
-        local managed_wireproxy=0
-        if [[ -f "$HY2_DIR/.hy2-warp-owned" && -f /etc/systemd/system/wireproxy.service ]] \
-                && grep -qF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' \
-                    /etc/systemd/system/wireproxy.service; then
-            managed_wireproxy=1
-            systemctl disable --now wireproxy 2>/dev/null || true
-            rm -f /etc/systemd/system/wireproxy.service /etc/wireguard/wp.conf
-            rm -f /usr/local/bin/wireproxy /usr/local/bin/wgcf /usr/local/bin/hy2-warp-watchdog.sh
-        elif [[ -f "$HY2_DIR/.hy2-warp-owned" && ! -e /etc/systemd/system/wireproxy.service ]]; then
-            # WARP 安装中途失败（wgcf 注册被限流等）：所有权标记已写、服务单元还没写。
-            # 二进制是本工具下载的（标记只在装好可信 wireproxy 后才写），一并清掉，
-            # 否则卸载后永久残留（2026-11-04 修）。
-            rm -f /usr/local/bin/wireproxy /usr/local/bin/wgcf
-            managed_wireproxy=1
-        fi
-        if [[ "$managed_wireproxy" == 1 ]]; then
-            systemctl disable --now hy2-warp-watchdog.timer 2>/dev/null || true
-            systemctl disable --now hy2-warp-watchdog.service 2>/dev/null || true
+        local managed_wireproxy=0 preserve_warp_assets=0
+        local _warp_marker="$HY2_DIR/.hy2-warp-owned" _warp_path _warp_uid _warp_links _warp_mode
+        if [[ -e "$_warp_marker" || -L "$_warp_marker" ]]; then
+            # Check the marker and every affected path before trusting ownership.
+            for _warp_path in "$_warp_marker" /etc/systemd/system/wireproxy.service /usr/local/bin/wireproxy /usr/local/bin/wgcf /usr/local/bin/hy2-warp-watchdog.sh /etc/systemd/system/hy2-warp-watchdog.service /etc/systemd/system/hy2-warp-watchdog.timer /etc/wireguard/wp.conf /etc/wireguard/wgcf-account.toml /etc/wireguard/wgcf.conf /etc/wireguard/wgcf-profile.conf; do
+                if [[ -L "$_warp_path" ]]; then
+                    preserve_warp_assets=1; break
+                fi
+                [[ -e "$_warp_path" ]] || continue
+                if [[ ! -f "$_warp_path" ]] || ! read -r _warp_uid _warp_links _warp_mode < <(stat -c '%u %h %a' -- "$_warp_path") \
+                        || [[ "$_warp_uid" != "$EUID" || "$_warp_links" != 1 || ! "$_warp_mode" =~ ^[0-7]{3,4}$ ]] \
+                        || (( (8#$_warp_mode & 8#022) != 0 )); then
+                    preserve_warp_assets=1; break
+                fi
+            done
+            for _warp_path in "$HY2_DIR" /etc/systemd/system /usr/local/bin /etc/wireguard; do
+                if [[ -L "$_warp_path" ]]; then
+                    preserve_warp_assets=1; break
+                fi
+                [[ -e "$_warp_path" ]] || continue
+                if [[ ! -d "$_warp_path" ]] || ! read -r _warp_uid _warp_mode < <(stat -c '%u %a' -- "$_warp_path") \
+                        || [[ "$_warp_uid" != "$EUID" || ! "$_warp_mode" =~ ^[0-7]{3,4}$ ]] \
+                        || (( (8#$_warp_mode & 8#022) != 0 )); then
+                    preserve_warp_assets=1; break
+                fi
+            done
+            if [[ "$preserve_warp_assets" == 0 && -f /etc/systemd/system/wireproxy.service ]] \
+                    && ! grep -qxF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' /etc/systemd/system/wireproxy.service; then
+                preserve_warp_assets=1
+            fi
+            if [[ "$preserve_warp_assets" == 0 && -f /etc/systemd/system/hy2-warp-watchdog.service ]] \
+                    && ! grep -qxF 'ExecStart=/usr/local/bin/hy2-warp-watchdog.sh' /etc/systemd/system/hy2-warp-watchdog.service; then
+                preserve_warp_assets=1
+            fi
+            if [[ "$preserve_warp_assets" == 0 && -f /etc/systemd/system/hy2-warp-watchdog.timer ]] \
+                    && ! grep -qxF 'Unit=hy2-warp-watchdog.service' /etc/systemd/system/hy2-warp-watchdog.timer; then
+                preserve_warp_assets=1
+            fi
+            if [[ "$preserve_warp_assets" == 0 ]]; then
+                # Stop the timer first; otherwise it can restart wireproxy during removal.
+                local _warp_unit
+                for _warp_unit in hy2-warp-watchdog.timer hy2-warp-watchdog.service wireproxy.service; do
+                    [[ -f "/etc/systemd/system/$_warp_unit" ]] || continue
+                    if ! systemctl disable --now "$_warp_unit" 2>/dev/null; then
+                        preserve_warp_assets=1
+                        break
+                    fi
+                done
+                if [[ "$preserve_warp_assets" == 0 ]]; then
+                    managed_wireproxy=1
+                    rm -f /etc/systemd/system/wireproxy.service /etc/wireguard/wp.conf
+                    rm -f /usr/local/bin/wireproxy /usr/local/bin/wgcf /usr/local/bin/hy2-warp-watchdog.sh
+                fi
+            fi
+            if [[ "$preserve_warp_assets" == 1 ]]; then
+                log_err "WARP 资产归属不安全或服务停用失败；保留全部 WARP 文件及归属标记，请手动检查。"
+            fi
         fi
         # 证书自愈单元必须匹配本安装器模板，不能因同名删除管理员服务。
         local selfheal_unit
@@ -7055,6 +7493,9 @@ uninstall_all() {
         for hy2_path in "$HY2_DIR"/* "$HY2_DIR"/.[!.]* "$HY2_DIR"/..?*; do
             [[ -e "$hy2_path" || -L "$hy2_path" ]] || continue
             [[ "$hy2_path" == "$HY2_DIR/.core-operation.lock" ]] && continue
+            if [[ "$preserve_warp_assets" == 1 && "$hy2_path" == "$HY2_DIR/.hy2-warp-owned" ]]; then
+                continue
+            fi
             if [[ "$preserve_gost_config" == 1 \
                     && ( "$hy2_path" == "$HY2_DIR/gost.yml" || "$hy2_path" == "$HY2_DIR/gost-cert" ) ]]; then
                 continue
@@ -7108,6 +7549,10 @@ uninstall_all() {
             log_info "已保留 AmneziaWG（如需卸载：主菜单选 8，或执行 hy2-awgctl uninstall）。"
         fi
 
+        if [[ "$preserve_warp_assets" == 1 ]]; then
+            log_err "Hysteria 2 主体已清理，但 WARP 资产保留，卸载未全部完成。"
+            return 1
+        fi
         log_info "Hysteria 2 已彻底卸载完成！"
         if declare -F release_installer_core_lock >/dev/null 2>&1; then
             release_installer_core_lock
@@ -7471,7 +7916,15 @@ close_installer_ports() {
 
 # 流量超额停用期间不能走这些菜单（2026-11-04 修）：它们会 restart hysteria-server /
 # gost，与 9 / 11 号菜单一样绕过控制台的流量限额。
-flow_warp() { check_root; refuse_if_suspended || return 1; install_warp_local_proxy; }
+flow_warp() {
+    check_root
+    refuse_if_suspended || return 1
+    (
+        # The lock is scoped to this subshell, including error/exit paths.
+        acquire_installer_core_lock || exit 1
+        install_warp_local_proxy
+    )
+}
 flow_gost() { check_root; refuse_if_suspended || return 1; install_gost; }
 flow_uninstall() { check_root; uninstall_all; }
 
@@ -7541,7 +7994,7 @@ menu() {
     clear 2>/dev/null || true
     echo -e "${CYAN}================================================================${PLAIN}"
     echo -e "${GREEN}       Hysteria 2 全功能生产级管理脚本 (${HY2_ARCH:-$(uname -m)})         ${PLAIN}"
-    echo -e "${BLUE}       GitHub: https://github.com/yys9253462-gif/hysteria2-installer    ${PLAIN}"
+    echo -e "${BLUE}       GitHub: https://github.com/Techshrr/hysteria2-gcp-node-manager    ${PLAIN}"
     echo -e "${CYAN}================================================================${PLAIN}"
     show_menu_status
     echo -e "${CYAN}----------------------------------------------------------------${PLAIN}"
@@ -7631,7 +8084,7 @@ check_arch
 
 if [[ $# -gt 0 ]]; then
     case "$1" in
-        install|update|info|refresh-page|status|restart|uninstall|awg-menu|awg-status|awg-update|awg-uninstall)
+        install|update|info|refresh-page|status|restart|uninstall|gost-install|awg-menu|awg-status|awg-update|awg-uninstall)
             if [[ $# -ne 1 ]]; then
                 log_err "命令 $1 不接受额外参数。"
                 exit 2
@@ -7687,6 +8140,9 @@ if [[ $# -gt 0 ]]; then
         uninstall)
             uninstall_all
             ;;
+        gost-install)
+            flow_gost
+            ;;
         # ---- AmneziaWG (AWG) ----
         # 带参数时直接透传给底层工具，可完全非交互：
         #   ./install.sh awg-install --line 3 --endpoint vpn.example.com --client phone
@@ -7727,7 +8183,7 @@ if [[ $# -gt 0 ]]; then
             # 未知 / 拼错的命令报错退出（2026-11-06 修）：旧实现进交互菜单，无终端时读到 EOF
             # 以 0 退出，cron / 自动化里打错命令也报成功。
             log_err "未知命令: $1"
-            log_err "可用: install update info refresh-page status restart uninstall awg-install awg-menu awg-status awg-update awg-uninstall awg"
+            log_err "可用: install update info refresh-page status restart uninstall gost-install awg-install awg-menu awg-status awg-update awg-uninstall awg"
             exit 2
             ;;
     esac

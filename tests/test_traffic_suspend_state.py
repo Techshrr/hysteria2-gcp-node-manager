@@ -7,12 +7,16 @@
 """
 import ast
 import copy
+import sys
 from pathlib import Path
 import re
 import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import portal
+
 TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
 NAMES = {'suspend_state', 'unit_suspended'}
 
@@ -24,7 +28,7 @@ def load():
     unit = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef)
                 and n.name == 'unit_suspended')
     unit = copy.deepcopy(unit)
-    env = {'re': re}
+    env = {'re': re, 'TRAFFIC_SUSPEND_REASONS': portal.TRAFFIC_SUSPEND_REASONS}
     pattern = next(n for n in TREE.body if isinstance(n, ast.Assign)
                    and any(isinstance(t, ast.Name) and t.id == 'TRAFFIC_SUSPEND_UNIT_RE'
                            for t in n.targets))
@@ -83,7 +87,8 @@ class ResumeSkipsRetiredProtocolsTests(unittest.TestCase):
             return sp.CompletedProcess(cmd, 0 if ok else 1)
         env = load()
         env.update(data=data, data_lock=threading.RLock(), copy=copy, time=__import__('time'),
-                   subprocess=mock.Mock(run=fake_run), save_data=lambda: None,
+                   subprocess=mock.Mock(run=fake_run, SubprocessError=sp.SubprocessError), save_data=lambda: None,
+                   _log_ignored=mock.Mock(),
                    AtomicWriteDurabilityError=type('E', (Exception,), {}),
                    ANYTLS_SERVICE='hy2-anytls', TUIC_SERVICE='hy2-tuic',
                    TRAFFIC_SUSPEND_UNITS=('hysteria-server', 'hy2-anytls', 'hy2-tuic'),

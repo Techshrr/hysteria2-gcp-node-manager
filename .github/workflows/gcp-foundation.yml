@@ -1,0 +1,245 @@
+name: GCP foundation tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-tests:
+    name: GCP accounting and release tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Runtime versions
+        run: |
+          python3 --version
+          git --version
+          openssl version
+
+      - name: Compile independent modules
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 - <<'PY'
+          import ast
+          from pathlib import Path
+          for path in sorted(Path("gcp_node").glob("*.py")):
+              ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+          print("All independent Python modules parse successfully.")
+          PY
+
+      - name: Run focused regression suite
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests -p 'test_gcp_*.py' -v
+
+      - name: Native Google-network counter in a disposable network namespace
+        run: |
+          set -euo pipefail
+          if ! command -v nft >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq nftables
+          fi
+          sudo -n unshare --net -- env PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+          import ipaddress
+          import json
+          import socket
+          import subprocess
+          import time
+          from gcp_node.sampling import _google_counter, _google_rules, _nft_run
+
+          def ip(*args):
+              return subprocess.run(['ip', *args], check=True, capture_output=True, text=True).stdout
+
+          # This namespace has only a veth pair and explicit fixture routes.
+          # No packets reach the public addresses or the runner's actual NIC.
+          ip('link', 'add', 'gcpv0', 'type', 'veth', 'peer', 'name', 'gcpv1')
+          ip('link', 'set', 'gcpv0', 'up')
+          ip('link', 'set', 'gcpv1', 'up')
+          ip('addr', 'add', '192.0.2.1/24', 'dev', 'gcpv0')
+          ip('-6', 'addr', 'add', '2001:db8::1/64', 'dev', 'gcpv0', 'nodad')
+          mac = json.loads(ip('-j', 'link', 'show', 'dev', 'gcpv1'))[0]['address']
+          for address in ('8.8.8.130', '8.8.8.1', '2001:4860:8000::130', '2001:4860::1'):
+              v6 = ':' in address
+              args = ('-6',) if v6 else ()
+              ip(*args, 'route', 'add', address + ('/128' if v6 else '/32'), 'dev', 'gcpv0')
+              ip(*args, 'neigh', 'replace', address, 'lladdr', mac, 'nud', 'permanent', 'dev', 'gcpv0')
+          assert not ip('route', 'show', 'default').strip()
+          assert not ip('-6', 'route', 'show', 'default').strip()
+          ranges = tuple(map(ipaddress.ip_network, ('8.8.8.128/25', '2001:4860:8000::/33')))
+          payload = _google_rules(['gcpv0'], ranges, epoch='1' * 32, expiry=int(time.time()) + 3600)
+          _nft_run('-f', '-', payload=payload)
+          def count():
+              record = _google_counter(['gcpv0'])
+              assert record is not None and record[0] == '1' * 32, record
+              return record[1][0]
+          def send(address):
+              with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket.SOCK_DGRAM) as s:
+                  assert s.sendto(b'x' * 512, (address, 12345)) == 512
+              time.sleep(0.05)
+          before = count()
+          send('8.8.8.130')
+          after4 = count()
+          assert after4 > before, (before, after4)
+          send('8.8.8.1')
+          assert count() == after4
+          send('2001:4860:8000::130')
+          after6 = count()
+          assert after6 > after4, (after4, after6)
+          send('2001:4860::1')
+          assert count() == after6
+          print('PASS isolated IPv4/IPv6 destination counters and nonmatching traffic')
+          PY
+
+      - name: Product-owned installer and terminal upgrade regression
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests -p 'test_meter_bundle_guard.py' -v
+
+      - name: Build real unsigned release bundle from this immutable checkout
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          from gcp_node.release import PRODUCT_VERSION
+          from gcp_node.release_build import build_from_commit
+          commit = subprocess.run(['git', 'rev-parse', 'HEAD'], check=True, text=True,
+                                  stdout=subprocess.PIPE).stdout.strip()
+          manifest, archive = build_from_commit('.', commit, PRODUCT_VERSION)
+          print(f'Unsigned bundle build verified: commit={commit}; manifest={len(manifest)} bytes; archive={len(archive)} bytes')
+          PY
+
+      - name: Read-only Linux sysfs sampling smoke
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 - <<'PY'
+          import os
+          from gcp_node.sampling import read_sample
+          names = sorted(name for name in os.listdir('/sys/class/net') if name != 'lo')
+          if not names:
+              raise SystemExit('runner has no non-loopback network interface')
+          sample = read_sample(names)
+          print(f'Read-only sample succeeded: {sample.identity}; TX bytes are collected, not enforced.')
+          PY
+
+      - name: End-to-end offline release build, sign and stage (ephemeral test key)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -m 700 "$work/builds" "$work/stages"
+          version="$(python3 -c 'from gcp_node.release import PRODUCT_VERSION; print(PRODUCT_VERSION)')"
+          artifact="$(python3 -m gcp_node.release_build --repo . --commit "$(git rev-parse HEAD)" --version "$version" --parent "$work/builds")"
+          openssl genpkey -algorithm ED25519 -out "$work/test-key.pem"
+          openssl pkey -in "$work/test-key.pem" -pubout -outform DER -out "$work/public.der"
+          openssl pkeyutl -sign -inkey "$work/test-key.pem" -rawin -in "$artifact/manifest.json" -out "$work/manifest.sig"
+          pin="$(sha256sum "$work/public.der" | cut -d ' ' -f 1)"
+          stage="$(python3 -m gcp_node.release_stage --manifest "$artifact/manifest.json" --archive "$artifact/bundle.zip" --signature "$work/manifest.sig" --public-key "$work/public.der" --key-sha256 "$pin" --version "$version" --parent "$work/stages")"
+          cmp "$stage/install.sh" install.sh
+          cmp "$stage/portal.py" portal.py
+          bash -n "$stage/install.sh"
+          test ! -x "$stage/install.sh"
+          echo "Verified independent release staged without executing installer."
+          # Exercise real signed controller bytes via the actual terminal
+          # helper, with no services, network downloads or system destinations.
+          mkdir -m 700 "$work/node" "$work/node/awg-controller-trust" "$work/node/awg-controller-release" "$work/bin"
+          cp -a "$stage/gcp_node" "$work/node/"
+          cp "$artifact/manifest.json" "$artifact/bundle.zip" "$work/node/awg-controller-release/"
+          cp "$work/manifest.sig" "$work/node/awg-controller-release/"
+          install -m 600 "$work/public.der" "$work/node/awg-controller-trust/public.der"
+          printf '{"schema":1,"commit":"%s","version":"%s","key_sha256":"%s"}\n' "$(git rev-parse HEAD)" "$version" "$pin" > "$work/node/awg-controller-trust/selection.json"
+          # Extract the exact helper only, avoiding installer entry or host setup.
+          eval "$(sed -n '/^awg_ensure_ctl() {$/,/^}$/p' install.sh)"
+          HY2_DIR="$work/node"
+          AWG_CTL_BIN="$work/bin/hy2-awgctl"
+          log_err() { printf '%s\n' "$*" >&2; }
+          awg_fetch_ctl() { touch "$work/legacy-network"; return 1; }
+          awg_ensure_ctl --refresh
+          cmp "$AWG_CTL_BIN" awgctl.sh
+          test "$(stat -c %a "$AWG_CTL_BIN")" = 755
+          awg_ensure_ctl
+          printf 'tamper' >> "$work/node/awg-controller-release/bundle.zip"
+          if awg_ensure_ctl --refresh; then exit 1; fi
+          cmp "$AWG_CTL_BIN" awgctl.sh
+          test ! -e "$work/legacy-network"
+          echo "PASS signed AWG controller terminal delivery and fail-closed refresh"
+
+      - name: Real systemd maintenance gate smoke (temporary synthetic unit)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: PYTHONPATH="$PWD" python3 tests/gcp_systemd_ci_smoke.py
+
+      - name: Real systemd WARP runtime transaction and interruption smoke
+        run: |
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            /usr/bin/python3 -I -B "$PWD/tests/gcp_warp_systemd_ci.py"
+
+      - name: Pinned WARP dependency and real isolated wireproxy transport
+        run: |
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            /usr/bin/python3 -I -B "$PWD/tests/gcp_warp_transport_ci.py"
+
+      # The development push trigger was removed to avoid duplicate CI.
+      # Use the exact same-repository PR head, not the synthetic merge commit.
+      - name: Checkout reviewed development head for candidate build
+        if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/gcp-accounting-foundation') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/gcp-accounting-foundation')
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: candidate-source
+          persist-credentials: false
+
+      - name: Prepare reproducible UNSIGNED development candidate
+        if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/gcp-accounting-foundation') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/gcp-accounting-foundation')
+        working-directory: candidate-source
+        id: unsigned-candidate
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          CANDIDATE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          commit="$(git rev-parse HEAD)"
+          test "$commit" = "$CANDIDATE_COMMIT"
+          version="$(python3 -c 'from gcp_node.release import PRODUCT_VERSION; print(PRODUCT_VERSION)')"
+          parent="$(mktemp -d "$RUNNER_TEMP/unsigned-candidate.XXXXXXXX")"
+          artifact="$(python3 -m gcp_node.release_build --repo . --commit "$commit" --version "$version" --parent "$parent")"
+          python3 -m gcp_node.release_build --repo . --commit "$commit" --version "$version" --review-dir "$artifact"
+          test "$(find "$artifact" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 2
+          printf 'path=%s\ncommit=%s\n' "$artifact" "$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Upload UNSIGNED candidate for independent review (not a release)
+        if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/gcp-accounting-foundation') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/gcp-accounting-foundation')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: UNSIGNED-development-candidate-${{ steps.unsigned-candidate.outputs.commit }}
+          path: |
+            ${{ steps.unsigned-candidate.outputs.path }}/manifest.json
+            ${{ steps.unsigned-candidate.outputs.path }}/bundle.zip
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

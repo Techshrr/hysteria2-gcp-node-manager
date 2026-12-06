@@ -71,6 +71,42 @@ except ImportError as _e:      # pragma: no cover - 只在部署缺文件时触�
         '修复：重新执行一次安装 / 更新（bash install.sh install 或门户里的「更新」）。' % _e
     ) from _e
 
+# Optional GCP runtime: legacy portal bundles remain usable without it;
+# an existing GCP configuration is handled fail-closed by the quota worker.
+try:
+    from gcp_node.accounting import GIB as _GCP_GIB
+    from gcp_node.compute_api import read_network_tier as _gcp_read_network_tier
+    from gcp_node.discovery import discover as _gcp_discover
+    from gcp_node.sampling import default_egress_interfaces as _gcp_default_egress_interfaces
+    from gcp_node.runtime import (
+        build_config as _gcp_build_config,
+        default_config as _gcp_default_config,
+        ensure_private_directory as _gcp_ensure_private_directory,
+        identity_matches as _gcp_identity_matches,
+        initialize_state as _gcp_initialize_state,
+        load_config as _gcp_load_config,
+        poll_once as _gcp_poll_once,
+        policy_transaction as _gcp_policy_transaction,
+        PolicyBusy as _GCPPolicyBusy,
+        quota_status as _gcp_quota_status,
+        read_status as _gcp_read_status,
+        reset_state as _gcp_reset_state,
+        save_config as _gcp_save_config,
+        validate_config as _gcp_validate_config,
+    )
+    from gcp_node.state_store import StateStore as _GCPStateStore
+    _GCP_RUNTIME_AVAILABLE = True
+    _GCP_RUNTIME_IMPORT_ERROR = ''
+except Exception as _gcp_import_exc:
+    _GCP_RUNTIME_AVAILABLE = False
+    _GCP_RUNTIME_IMPORT_ERROR = type(_gcp_import_exc).__name__
+
+## Optional signed-controller verifier; older portal bundles may lack it.
+try:
+    from gcp_node.signature import ensure_signed_awg_controller as _ensure_signed_awg_controller
+except ImportError:
+    _ensure_signed_awg_controller = None
+
 # ---- GitHub API token（可选，2026-10-28）----
 #
 # GitHub 匿名 API 每个公网 IP 每小时只有 60 次，同机其它程序（实测 tokyo 上的
@@ -309,7 +345,51 @@ def user_id_shareable(user_id):
 
 
 # 面板自更新与 AWG 资源的来源仓库（模块级：resolve_update_ref 也要用）。
-AWG_REPO = 'yys9253462-gif/hysteria2-installer'
+# Legacy variable name: this identifies the product source repository.
+# AWG binary artifacts are independently sourced by awgctl.sh.
+PRODUCT_REPO = 'Techshrr/hysteria2-gcp-node-manager'
+# Deprecated compatibility alias; AWG binary releases remain configured in awgctl.sh.
+AWG_REPO = PRODUCT_REPO
+
+
+def _product_repository():
+    legacy = globals().get('AWG_REPO')
+    if isinstance(legacy, str) and legacy and legacy != PRODUCT_REPO:
+        return legacy
+    return PRODUCT_REPO
+
+GOST_SELFCHECK_PATH = Path('/usr/local/lib/hy2-gost-selfcheck')
+
+# 安全：代理用户不得访问节点本机/内网/云元数据（如 127.0.0.1 上的面板、
+# Docker 网段、169.254.169.254）。所有生成的 ACL 都以这些 reject 开头。
+PRIVATE_REJECT_RULES = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10', '0.0.0.0/8', '::1/128', 'fc00::/7', 'fe80::/10']
+
+GOST_SYSTEMD_IP_DENY = ' '.join(PRIVATE_REJECT_RULES)
+
+GOST_UNIT_CONTENT = (
+    '[Unit]\n'
+    'Description=GOST Proxy Service (SOCKS5/HTTP/HTTPS inbound)\n'
+    'After=network-online.target\n'
+    'Wants=network-online.target\n'
+    '\n'
+    '[Service]\n'
+    'Type=simple\n'
+    "ExecStartPre=/usr/bin/python3 -I -B -c \"import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None\"\n"
+    'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
+    '# 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件\n'
+    'ExecReload=/bin/kill -HUP $MAINPID\n'
+    'Restart=always\n'
+    'RestartSec=3\n'
+    'LimitNOFILE=65535\n'
+    '# cgroup-BPF egress/ingress guard: block loopback, private, metadata and link-local targets.\n'
+    '# GOST uses the explicit public resolver above; it must not need metadata DNS.\n'
+    'IPAddressDeny=' + GOST_SYSTEMD_IP_DENY + '\n'
+    '# 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败\n'
+    'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix() + '\n'
+    '\n'
+    '[Install]\n'
+    'WantedBy=multi-user.target\n'
+)
 
 # 节点门户的版本号（2026-10-04 加）。
 #
@@ -870,9 +950,6 @@ def strip_managed_outbounds(cfg_text):
     return '\n'.join(out)
 
 
-# 安全：代理用户不得访问节点本机/内网/云元数据（如 127.0.0.1 上的面板、
-# Docker 网段、169.254.169.254）。所有生成的 ACL 都以这些 reject 开头。
-PRIVATE_REJECT_RULES = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10', '0.0.0.0/8', '::1/128', 'fc00::/7', 'fe80::/10']
 
 
 
@@ -890,6 +967,11 @@ XRAY_PRIVATE_REJECT_IPS = [c for c in PRIVATE_REJECT_RULES]
 # GOST 的 bypass 匹配的是请求里的目标地址，不做解析后检查：解析到内网的域名
 # 仍能穿过，这一点弱于 Xray 的 IPIfNonMatch，SE 实测确认。
 GOST_PRIVATE_BYPASS = 'hy2-private-guard'
+# GOST must not use the GCE metadata DNS address: the service is deliberately
+# denied access to link-local ranges at the systemd cgroup boundary. Pin its
+# resolver to literal public DNS IPs so lookups work without opening metadata.
+GOST_PUBLIC_RESOLVER = 'hy2-public-resolver'
+GOST_PUBLIC_DNS = ('8.8.8.8', '8.8.4.4')
 XRAY_BLOCK_OUTBOUND_TAG = 'block-private'
 
 
@@ -1914,6 +1996,10 @@ _MAX_BINARY_ARCHIVE_BYTES = 160 * 1024 * 1024
 _MAX_BINARY_EXTRACT_BYTES = 256 * 1024 * 1024
 
 
+class RemoteResponseTooLarge(ValueError):
+    """A bounded remote metadata response exceeded its permitted size."""
+
+
 def _read_bounded_bytes(resp, limit=_MAX_REMOTE_META_BYTES):
     """带体积上限读取外部响应，防止异常超大响应耗尽门户内存。"""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
@@ -1923,7 +2009,7 @@ def _read_bounded_bytes(resp, limit=_MAX_REMOTE_META_BYTES):
     except TypeError:
         raw = resp.read()
     if len(raw) > limit:
-        raise ValueError('响应体积过大（超过 %d 字节）' % limit)
+        raise RemoteResponseTooLarge('响应体积过大（超过 %d 字节）' % limit)
     return raw
 
 
@@ -1963,7 +2049,7 @@ def resolve_update_ref(ref):
         raise ValueError('Invalid immutable ref')
     value = ''
     try:
-        req = urllib.request.Request('https://api.github.com/repos/' + AWG_REPO + '/commits/main',
+        req = urllib.request.Request('https://api.github.com/repos/' + _product_repository() + '/commits/main',
                                      headers={'User-Agent': 'hysteria2-installer'})
         with urllib.request.urlopen(req, timeout=8) as response:
             payload = json.loads(_read_bounded_bytes(response).decode('utf-8', 'replace'))
@@ -1978,7 +2064,7 @@ def resolve_update_ref(ref):
         # （jsDelivr 的 resolved 接口对分支返回 null，不能用作回退。）
         try:
             req = urllib.request.Request(
-                'https://github.com/' + AWG_REPO + '/commits/main.atom',
+                'https://github.com/' + _product_repository() + '/commits/main.atom',
                 headers={'User-Agent': 'hysteria2-installer'})
             with urllib.request.urlopen(req, timeout=8) as response:
                 feed = _read_bounded_bytes(response).decode('utf-8', 'replace')
@@ -3386,7 +3472,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
 
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>HY2 · 节点与集群中心</title><style>{STYLE}</style></head><body><main>
 <nav class="topbar" aria-label="页面标识"><div class="brand"><span class="logo">H₂</span> HYSTERIA <span> / 控制中心</span></div><span class="private">● 集群运行中</span></nav>
-<header class="hero"><div class="eyebrow">HYSTERIA 2 NODE DASHBOARD</div><h1>{html.escape(host)}</h1><p>官方核心驱动 · 极速 QUIC 代理 · 多用户开户与流量/IP限制{fake_sni_hint}</p>
+<header class="hero"><div class="eyebrow">HYSTERIA 2 NODE DASHBOARD</div><h1>{html.escape(host)}</h1><p>Hysteria 2 GCP Node Manager · 多协议节点管理 · 用户与流量限制{fake_sni_hint}</p>
 <form method="POST" action="/{token_attr}/logout" style="margin-top:10px"><button class="button" type="submit" style="padding:6px 14px;font-size:12px">退出登录</button></form></header>
 
 <!-- 节点总流量超额熔断顶部醒目横幅（实时状态由脚本自动同步） -->
@@ -3594,6 +3680,53 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
       <div class="nq-msg" id="nq-msg" role="status" aria-live="polite"></div>
     </div>
 
+    <!-- GCP Standard Tier 本机原始出站保护（独立于通用节点流量限额） -->
+    <section class="gcp-quota-card" id="gcp-quota-card">
+      <div class="gcp-head">
+        <div class="gcp-head-copy">
+          <div class="gcp-title-row">
+            <h3>☁️ Google Cloud Standard Tier 出站保护</h3>
+            <span class="gcp-pill" id="gcp-status-pill">未配置</span>
+          </div>
+          <p>可选功能。只统计明确选择的 GCP 物理出口网卡 TX，并在达到本机上限或计量不确定时触发代理熔断。</p>
+        </div>
+        <button class="nq-ghost-btn" type="button" id="btn-gcp-refresh">🔄 刷新</button>
+      </div>
+      <div class="gcp-stats">
+        <div class="gcp-stat"><span>本机限额已计入</span><strong id="gcp-used">—</strong></div>
+        <div class="gcp-stat"><span>本机上限</span><strong id="gcp-limit">195 GiB</strong></div>
+        <div class="gcp-stat"><span>本机剩余</span><strong id="gcp-remaining">—</strong></div>
+        <div class="gcp-stat"><span>网络等级</span><strong id="gcp-tier">未检查</strong></div>
+      </div>
+      <div class="gcp-progress-track"><div class="gcp-progress-fill" id="gcp-progress-bar" style="width:0%"></div></div>
+      <div class="gcp-meta" id="gcp-meta">尚未识别实例或由管理员确认网络等级。</div>
+      <div class="gcp-meta" id="gcp-google-usage" role="status">原始 TX：— · Google 服务网络估算：—</div>
+      <details class="gcp-settings">
+        <summary>配置与操作</summary>
+        <div class="gcp-form-grid">
+          <div class="gcp-field">
+            <label for="gcp-interfaces">全部默认出口网卡（逗号分隔）</label>
+            <input id="gcp-interfaces" type="text" autocomplete="off" spellcheck="false" placeholder="例如 ens4">
+            <small>只能选择当前默认路由识别到的物理出口接口；不会统计 WARP / AWG / Docker 隧道接口。</small>
+          </div>
+          <div class="gcp-field">
+            <label for="gcp-limit-gib">本机原始 TX 上限（GiB）</label>
+            <input id="gcp-limit-gib" type="number" min="1" max="1024" step="1" value="195">
+            <small>默认 195 GiB，留出安全余量；达到上限会停用全部对外代理服务。</small>
+          </div>
+        </div>
+        <label class="gcp-field"><span><input id="gcp-google-estimate" type="checkbox"> 估算排除 Google 服务网络流量（可选）</span><small>仅依据公开 Google IP 清单减去客户云 IP 清单；不能证明每个目的服务均免费。默认关闭。缺失或异常计数的区间不扣减。</small></label>
+        <p class="gcp-warning">单台实例出站保护，不是 GCP 账单余额。无需 Google 登录或服务账号授权；网络等级由管理员自行核实。</p>
+        <div class="gcp-actions">
+          <button class="button" type="button" id="btn-gcp-check">识别实例并确认 Standard Tier</button>
+          <button class="button primary" type="button" id="btn-gcp-enable">保存额度并启用保护</button>
+          <button class="nq-ghost-btn" type="button" id="btn-gcp-disable">关闭保护</button>
+          <button class="button danger" type="button" id="btn-gcp-reset">显式重置账本</button>
+        </div>
+        <div class="gcp-msg" id="gcp-msg" role="status" aria-live="polite"></div>
+      </details>
+    </section>
+
     <!-- 手动添加用户卡片 (结构化字段 + 随机生成辅助) -->
 
 
@@ -3729,8 +3862,8 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <section class="card warp-section">
     <div class="user-header">
       <div>
-        <h2>⚡ Cloudflare WARP 智能分流出口 (AI 加速)</h2>
-        <p style="font-size:13px">智能分流主流 AI 大模型流量（ChatGPT、Claude、Gemini），普通网页直连保持原生高速</p>
+        <h2>⚡ Cloudflare WARP 域名分流出口</h2>
+        <p style="font-size:13px">按配置的域名规则选择 WARP 出口；未匹配流量按当前出站策略处理</p>
       </div>
       <div style="display:flex;gap:10px;align-items:center">
         <span class="status-pill" id="warp-badge" style="background:#eaf3de;color:#27500a">检测中...</span>
@@ -3740,9 +3873,9 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     </div>
 
     <div class="warp-switch-card">
-      <div class="warp-desc-title">🛡️ 出口路由与防封号保护机制</div>
+      <div class="warp-desc-title">🛡️ 出口路由与适用范围</div>
       <p class="warp-desc-text">
-        开启后，名单内的目标网站出站流量将由 Cloudflare WARP 干净网络出口分流，有效避开数据中心 IP 拦截与高频验证码挑战；其余全球网站维持原生网卡直连。
+        启用后，受该分流策略管理的匹配流量可经 WARP 出站；未匹配流量依照现有路由配置。服务可达性、IP 风险和平台验证由目标服务决定，不能保证解锁、免验证或账号安全。
       </p>
     </div>
 
@@ -4513,7 +4646,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
 <div class="tab-pane" id="pane-configs">
   <!-- 版本检测与一键更新卡片 -->
   <section class="card" style="margin-bottom:20px;border-left:4px solid var(--accent)">
-    <div class="card-head"><span class="step">UP</span><div><h2>系统版本与一键更新</h2><p>在线比对并升级 Hysteria 2 官方内核、控制面板自身与 AmneziaWG 引擎</p></div></div>
+    <div class="card-head"><span class="step">UP</span><div><h2>系统版本与维护</h2><p>检测核心与管理组件版本；独立节点面板升级使用完整签名发布包</p></div></div>
 
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;margin-bottom:16px">
       <!-- 核心版本 -->
@@ -4547,10 +4680,8 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
       <div id="update-status-msg" style="font-size:12px;color:var(--muted)"></div>
     </div>
 
-    <p style="font-size:11.5px;color:var(--muted);margin:10px 0 0;line-height:1.75">
-      面板按<b>六个文件的整包内容指纹</b>与仓库 main 分支比对，任何文件不同或缺失都会提示更新；远端检测不完整时会明确提示。核心与 AWG 分别检测版本与文件内容。
-      更新面板时会先留一份 <code>.bak</code> 备份再原子替换，并自动重启面板服务；更新 AWG 引擎不会影响已发放的客户端配置。
-      远端结果在服务端缓存 5 分钟，避免触发 GitHub 的接口限流。
+    <p id="portal-update-policy" style="font-size:11.5px;color:var(--muted);margin:10px 0 0;line-height:1.75">
+      面板更新须遵循当前节点的发布方式：独立签名节点使用完整签名发布包，旧版节点才允许六文件在线更新。核心与 AWG 分别检测版本与文件内容。远端结果在服务端缓存 5 分钟。
     </p>
   </section>
 
@@ -5883,7 +6014,7 @@ def legacy_used_bytes(data, uid):
 
 
 TRAFFIC_SUSPEND_UNIT_RE = re.compile(r'^[a-z0-9][a-z0-9@._-]{0,127}$')
-TRAFFIC_SUSPEND_REASONS = ('controller', 'local_quota')
+TRAFFIC_SUSPEND_REASONS = ('controller', 'local_quota', 'gcp_quota')
 
 # 节点总流量限额与自动硬熔断（防云服务器超量计费）常量与纯函数引擎。
 NODE_TRAFFIC_QUOTA_MODES = ('iface_tx', 'users_total', 'iface_both')
@@ -6192,7 +6323,7 @@ def suspend_state(data):
         deduped_reasons = []
         if isinstance(raw_reasons, list):
             for r in raw_reasons:
-                if r in ('controller', 'local_quota') and r not in deduped_reasons:
+                if r in TRAFFIC_SUSPEND_REASONS and r not in deduped_reasons:
                     deduped_reasons.append(r)
         if deduped_reasons:
             clean['reasons'] = deduped_reasons
@@ -7100,6 +7231,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
 ExecStart=/usr/local/bin/sing-box run -c /etc/hysteria/anytls.json
 Restart=on-failure
 RestartSec=3
@@ -7601,6 +7733,7 @@ After=network.target
 [Service]
 Type=simple
 User=root
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
 ExecStart=/usr/local/bin/xray run -c /etc/hysteria/xray.json
 Restart=always
 RestartSec=3
@@ -7784,11 +7917,32 @@ def install_xray_binary():
     return True, 'Xray-core 安装完成'
 
 
+# Reviewed availability fallback. Official latest and exact-tag APIs agreed
+# on these digests on 2026-12-05. Update only through reviewed product source.
+SINGBOX_FALLBACK_TAG = 'v1.14.7'
+SINGBOX_FALLBACK_SHA256 = {
+    'amd64': 'f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a',
+    'arm64': '281d1ac13395622b14c79db146403fdae6d16b1eb7ac421dfbc29e55a6e0d54a',
+    'armv7': '3695bf5b0aad5479743337f300fe561c4334ea185ba83d4ac7579422386143d6',
+}
+
+
+def _singbox_fallback_release():
+    tag = SINGBOX_FALLBACK_TAG
+    ver = tag.lstrip('v')
+    return {'tag_name': tag, 'assets': [
+        {'name': f'sing-box-{ver}-linux-{arch}.tar.gz', 'digest': 'sha256:' + digest}
+        for arch, digest in SINGBOX_FALLBACK_SHA256.items()
+    ]}
+
+
 def install_singbox():
     """从 SagerNet/sing-box 官方 Release 安装 sing-box，返回 (ok, message)。
 
     sing-box 的 Release 没有 checksums 文件，预期摘要取 GitHub API 给每个
     资产记录的 sha256 digest（只信 api.github.com，镜像只作传输候选）。
+    官方 API 临时不可用时，仅允许使用源码中已核验的固定版本和摘要；
+    官方返回畸形元数据或摘要缺失时仍拒绝安装。
     """
     current = _singbox_version()
     if current and current >= ANYTLS_MIN_SINGBOX:
@@ -7798,13 +7952,33 @@ def install_singbox():
             'armv7l': 'armv7', 'armv7': 'armv7', 'armhf': 'armv7'}.get(machine)
     if not arch:
         return False, '不支持的 CPU 架构: %s' % machine
+    fallback = False
     try:
         req = urllib.request.Request('https://api.github.com/repos/SagerNet/sing-box/releases/latest',
                                      headers={'User-Agent': 'hy2-portal'})
         with urllib.request.urlopen(req, timeout=15) as r:
             release = json.loads(_read_bounded_bytes(r, _MAX_REMOTE_META_BYTES).decode('utf-8', errors='replace'))
+    except urllib.error.HTTPError as exc:
+        # A public metadata endpoint may throttle shared runner addresses.
+        # Do not use fallback for 401, 404 or malformed successful responses.
+        status = exc.code
+        exc.close()
+        if status not in (403, 429, 500, 502, 503, 504):
+            return False, '取不到 sing-box 最新版本信息: HTTP %s' % status
+        fallback = True
+        release = _singbox_fallback_release()
+    except (TimeoutError, urllib.error.URLError) as exc:
+        # Certificate verification failures remain fail-closed.
+        if isinstance(getattr(exc, 'reason', exc), ssl.SSLError):
+            return False, '取不到 sing-box 最新版本信息: TLS 验证失败'
+        fallback = True
+        release = _singbox_fallback_release()
+    except RemoteResponseTooLarge:
+        return False, '取不到 sing-box 最新版本信息: 响应体积过大（超过 %d 字节）' % _MAX_REMOTE_META_BYTES
+    except json.JSONDecodeError:
+        return False, '取不到 sing-box 最新版本信息: 响应不是有效 JSON'
     except Exception as exc:
-        return False, '取不到 sing-box 最新版本信息: %s' % exc
+        return False, '取不到 sing-box 最新版本信息: %s' % type(exc).__name__
     if not isinstance(release, dict):
         return False, '取不到 sing-box 最新版本信息: 响应结构不是 JSON 对象'
     tag = str(release.get('tag_name') or '').strip()
@@ -7873,9 +8047,12 @@ def install_singbox():
                     version = _singbox_version(str(staged))
                     if not version or version < ANYTLS_MIN_SINGBOX:
                         return False, 'sing-box 版本 %s 不支持 AnyTLS（需要 1.12.0+）' % ver
+                    if fallback and '.'.join(map(str, version)) != ver:
+                        return False, 'sing-box 固定回退版本与实际二进制不一致'
                     os.replace(str(staged), ANYTLS_BINARY)
                     replaced = True
-                    return True, 'sing-box %s 安装完成' % ver
+                    return True, 'sing-box %s 安装完成%s' % (
+                        ver, '（官方元数据不可用，已核验固定版本及 SHA256）' if fallback else '')
                 finally:
                     if not replaced:
                         try:
@@ -10705,6 +10882,8 @@ def persist_interrupted_core_job(portal_path, data):
 
 def serve(path):
     portal_path = Path(path)
+    GCP_QUOTA_CONFIG_PATH = portal_path.parent / 'gcp-node-manager.json'
+    GCP_QUOTA_STATE_DIR = portal_path.parent / 'gcp-node-manager-state'
     if portal_path.is_symlink():
         raise OSError('portal.json 不允许为符号链接')
     if portal_path.lstat().st_size > 8 * 1024 * 1024:
@@ -11110,7 +11289,7 @@ def serve(path):
     _suspend_call_ctx = {'reason': 'controller'}
 
     def set_traffic_suspension(suspend, reason='controller'):
-        use_reason = reason if reason in ('controller', 'local_quota') else 'controller'
+        use_reason = reason if reason in TRAFFIC_SUSPEND_REASONS else 'controller'
         with traffic_suspend_lock:
             prev_reason = _suspend_call_ctx['reason']
             _suspend_call_ctx['reason'] = use_reason
@@ -11124,7 +11303,7 @@ def serve(path):
             _reason = _suspend_call_ctx['reason']
         except NameError:
             _reason = 'controller'
-        if _reason not in ('controller', 'local_quota'):
+        if _reason not in TRAFFIC_SUSPEND_REASONS:
             _reason = 'controller'
         with data_lock:
             # 状态被写成 7 / 字符串时 `dict(...)` 抛异常，超额停用直接 500，
@@ -11135,7 +11314,7 @@ def serve(path):
             _cur_reasons = []
             if isinstance(_raw_reasons, list):
                 for _r in _raw_reasons:
-                    if _r in ('controller', 'local_quota') and _r not in _cur_reasons:
+                    if _r in TRAFFIC_SUSPEND_REASONS and _r not in _cur_reasons:
                         _cur_reasons.append(_r)
             if not _cur_reasons:
                 _cur_reasons = ['controller']
@@ -11219,8 +11398,16 @@ def serve(path):
         try:
             save_data()
         except AtomicWriteDurabilityError:
+            if suspend and 'gcp_quota' in _next_reasons:
+                _suspend_call_ctx['gcp_save_pending'] = True
             raise
         except OSError:
+            if suspend and 'gcp_quota' in _next_reasons:
+                # A failed state write must never restart services stopped for
+                # an unsafe GCP accounting condition. Keep the in-memory stop
+                # record (including the original active units) and retry it.
+                _suspend_call_ctx['gcp_save_pending'] = True
+                raise
             with data_lock:
                 if previous_suspend_exists:
                     data['traffic_suspend'] = previous_suspend
@@ -11244,7 +11431,45 @@ def serve(path):
                 except Exception:
                     pass
             raise
+        if _reason == 'gcp_quota' or 'gcp_quota' in _next_reasons:
+            _suspend_call_ctx.pop('gcp_save_pending', None)
         return new_state, results
+
+    _gcp_identity_cache = {'at': 0.0, 'value': None}
+
+    def _gcp_worker_identity():
+        if not _GCP_RUNTIME_AVAILABLE:
+            raise RuntimeError('GCP runtime unavailable')
+        mono = time.monotonic()
+        identity = _gcp_identity_cache['value']
+        if identity is None or not (0 <= mono - _gcp_identity_cache['at'] < 60):
+            identity = _gcp_discover()
+            _gcp_identity_cache['at'] = mono
+            _gcp_identity_cache['value'] = identity
+        if identity is None:
+            raise RuntimeError('Compute Engine identity unavailable')
+        config = _gcp_load_config(GCP_QUOTA_CONFIG_PATH)
+        if not _gcp_identity_matches(identity, config['identity']):
+            raise RuntimeError('Compute Engine identity changed')
+        # The tier is an operator's local record, not a live cloud assertion.
+        # Keep identity/counter continuity checks; never fetch service-account credentials.
+        if config['network_tier'] != 'STANDARD' or not 0 < config['tier_checked_at'] <= int(time.time()):
+            raise RuntimeError('local Standard Tier declaration is invalid')
+        return identity
+
+    def _gcp_apply_suspension(tripped):
+        with data_lock:
+            current = suspend_state(data)
+            reasons = suspend_reasons(current)
+        active = 'gcp_quota' in reasons
+        if tripped and not active:
+            set_traffic_suspension(True, reason='gcp_quota')
+        elif not tripped and active:
+            set_traffic_suspension(False, reason='gcp_quota')
+        elif tripped and active:
+            revived = [unit for unit in TRAFFIC_SUSPEND_UNITS if _unit_active(unit)]
+            if revived or _suspend_call_ctx.get('gcp_save_pending', False):
+                set_traffic_suspension(True, reason='gcp_quota')
 
     # 计量每 5 秒对每个来源采样一次。若每次都整份落盘（portal.json 含整页 HTML，
     # 几百 KB 起步），一天要写好几 GB，且写盘期间一直占着 /auth 也要的 data_lock。
@@ -11394,7 +11619,40 @@ def serve(path):
                 print('[quota] 节点总流量限额守护线程捕获异常继续下一轮: ' + type(exc).__name__, file=sys.stderr)
             time.sleep(5)
 
-        # 每个来源使用实际采样间隔计算速率，不能把 5 秒增量除以固定 3 秒。
+    def gcp_traffic_quota_worker():
+        """独立 5 秒守护：配置存在即执行；状态损坏、采样失败或身份变化一律熔断。"""
+        while True:
+            try:
+                if os.path.lexists(GCP_QUOTA_CONFIG_PATH) or os.path.lexists(GCP_QUOTA_STATE_DIR):
+                    if not _GCP_RUNTIME_AVAILABLE:
+                        raise RuntimeError('GCP runtime import failed: ' + _GCP_RUNTIME_IMPORT_ERROR)
+                    try:
+                        with _gcp_policy_transaction(GCP_QUOTA_CONFIG_PATH):
+                            try:
+                                _gcp_poll_once(
+                                    GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR, _gcp_apply_suspension,
+                                    identity_reader=_gcp_worker_identity)
+                            except Exception as exc:
+                                try:
+                                    _gcp_apply_suspension(True)
+                                except Exception:
+                                    pass
+                                print('[gcp-quota] guard failed closed: ' + type(exc).__name__, file=sys.stderr)
+                    except _GCPPolicyBusy:
+                        # A serialized operator operation owns the policy; retry next tick.
+                        pass
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except Exception as exc:
+                if os.path.lexists(GCP_QUOTA_CONFIG_PATH) or os.path.lexists(GCP_QUOTA_STATE_DIR):
+                    try:
+                        _gcp_apply_suspension(True)
+                    except Exception:
+                        pass
+                    print('[gcp-quota] guard failed closed: ' + type(exc).__name__, file=sys.stderr)
+            time.sleep(5)
+
+    # 每个来源使用实际采样间隔计算速率，不能把 5 秒增量除以固定 3 秒。
     SPEED_WINDOW_SECONDS = 15
 
     def _meter_speed_sample(uid, tx, rx, elapsed, source):
@@ -11696,6 +11954,7 @@ def serve(path):
                     },
                     'listener': {'type': 'tcp'},
                     'bypass': GOST_PRIVATE_BYPASS,
+                    'resolver': GOST_PUBLIC_RESOLVER,
                 }
                 if ptype == 'https':
                     # 证书不可用时只跳过这一条（2026-11-03 修）：旧实现在这里抛异常，
@@ -11712,8 +11971,14 @@ def serve(path):
             gost_written_ports[:] = [int(s['addr'].lstrip(':')) for s in services]
 
         cfg = {'services': services,
+               'resolvers': [{'name': GOST_PUBLIC_RESOLVER,
+                              'nameservers': [{'addr': addr} for addr in GOST_PUBLIC_DNS]}],
                'bypasses': [{'name': GOST_PRIVATE_BYPASS,
-                             'matchers': list(PRIVATE_REJECT_RULES) + ['localhost', '*.localhost']}]}
+                             'matchers': list(PRIVATE_REJECT_RULES) + [
+                                 'localhost', '*.localhost',
+                                 'metadata.google.internal', 'metadata.google.internal.',
+                                 'metadata.goog', 'metadata.goog.', '*.google.internal',
+                             ]}]}
         # gost.yml 里有代理账号密码，与 portal.json 同样必须一创建就是 0600。
         atomic_write_private(
             gost_cfg_path,
@@ -11806,7 +12071,7 @@ def serve(path):
             return dict(cached_data) if isinstance(cached_data, dict) else cached_data
         try:
             req = urllib.request.Request(
-                'https://api.github.com/repos/' + AWG_REPO + '/contents/?ref=main',
+                'https://api.github.com/repos/' + _product_repository() + '/contents/?ref=main',
                 headers={'User-Agent': 'Mozilla/5.0',
                          'Accept': 'application/vnd.github+json'})
             with urllib.request.urlopen(req, timeout=8) as resp:
@@ -11982,7 +12247,8 @@ def serve(path):
             return
         needed = ('ExecReload=/bin/kill -HUP $MAINPID',
                   '-R 30s',
-                  'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix())
+                  'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix(),
+                  'IPAddressDeny=' + GOST_SYSTEMD_IP_DENY)
         # ExecStartPost 指向的脚本必须真的在（2026-11-13 修）：脚本不在时 systemd 把每次启动都判为
         # 失败并停掉 gost，入站代理全部不可用。旧实现单元齐全就返回、不管脚本被删；写脚本失败也
         # 悄悄吞掉，照样换上引用它的新单元。
@@ -12055,7 +12321,6 @@ def serve(path):
     # 写成独立脚本文件 (/usr/local/lib/hy2-gost-selfcheck) 而不是塞进 unit 的
     # ExecStartPost 一行里, 是因为后者要嵌套四层引号 (systemd -> sh -c -> python3 -c
     # -> JSON), 极难读也极易写错. 独立文件把复杂度降到一层.
-    GOST_SELFCHECK_PATH = Path('/usr/local/lib/hy2-gost-selfcheck')
     GOST_SELFCHECK_SCRIPT = '''#!/usr/bin/env python3
 """确认 /etc/hysteria/gost.yml 里声明监听的服务端口都真的在监听.
 
@@ -12065,7 +12330,8 @@ def serve(path):
 """
 import json
 import os
-import socket
+import re
+import subprocess
 import sys
 import time
 
@@ -12073,21 +12339,32 @@ CFG = '/etc/hysteria/gost.yml'
 
 
 def listening(port):
-    for fam, addr in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
-        s = None
-        try:
-            s = socket.socket(fam, socket.SOCK_STREAM)
-            s.settimeout(1)
-            if s.connect_ex((addr, port)) == 0:
-                return True
-        except OSError:
-            pass
-        finally:
-            if s is not None:
+    # The service's cgroup IPAddressDeny also applies to ExecStartPost.
+    # A TCP probe to localhost can fail despite a healthy listener.
+    # Inspect the kernel table instead, and require the owning GOST process
+    # in this same unit cgroup (not merely an unrelated open port).
+    try:
+        with open('/proc/self/cgroup', 'rb') as fh:
+            own_group = fh.read()
+        result = subprocess.run(['ss', '-lntpH'], capture_output=True,
+                                text=True, timeout=2)
+        if result.returncode != 0 or not own_group:
+            return False
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) < 5 or fields[3].rsplit(':', 1)[-1] != str(port):
+                continue
+            for pid in re.findall(r'pid=([0-9]+),', line):
                 try:
-                    s.close()
+                    if os.readlink('/proc/' + pid + '/exe') != '/usr/local/bin/gost':
+                        continue
+                    with open('/proc/' + pid + '/cgroup', 'rb') as fh:
+                        if fh.read() == own_group:
+                            return True
                 except OSError:
-                    pass
+                    continue
+    except (OSError, subprocess.SubprocessError):
+        pass
     return False
 
 
@@ -12138,27 +12415,6 @@ if __name__ == '__main__':
     sys.exit(main())
 '''
 
-    GOST_UNIT_CONTENT = (
-        '[Unit]\n'
-        'Description=GOST Proxy Service (SOCKS5/HTTP/HTTPS inbound)\n'
-        'After=network-online.target\n'
-        'Wants=network-online.target\n'
-        '\n'
-        '[Service]\n'
-        'Type=simple\n'
-        'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
-        '# 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件\n'
-        'ExecReload=/bin/kill -HUP $MAINPID\n'
-        'Restart=always\n'
-        'RestartSec=3\n'
-        'LimitNOFILE=65535\n'
-        '# 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败\n'
-        'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix() + '\n'
-        '\n'
-        '[Install]\n'
-        'WantedBy=multi-user.target\n'
-    )
-
     def awg_read_json(path, default):
         try:
             p = Path(path)
@@ -12203,11 +12459,11 @@ if __name__ == '__main__':
         if expect_blob is not None and (not isinstance(expect_blob, str) or not re.fullmatch(r"[0-9a-f]{40}", expect_blob)):
             raise ValueError("invalid expected blob sha")
         sources = [
-            ('https://api.github.com/repos/' + AWG_REPO + '/contents/' + filename + '?ref=' + ref,
+            ('https://api.github.com/repos/' + _product_repository() + '/contents/' + filename + '?ref=' + ref,
              {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/vnd.github.raw'}),
-            ('https://cdn.jsdelivr.net/gh/' + AWG_REPO + '@' + ref + '/' + filename,
+            ('https://cdn.jsdelivr.net/gh/' + _product_repository() + '@' + ref + '/' + filename,
              {'User-Agent': 'Mozilla/5.0'}),
-            ('https://raw.githubusercontent.com/' + AWG_REPO + '/' + ref + '/' + filename,
+            ('https://raw.githubusercontent.com/' + _product_repository() + '/' + ref + '/' + filename,
              {'User-Agent': 'Mozilla/5.0'}),
         ]
         for url, headers in sources:
@@ -12261,7 +12517,7 @@ if __name__ == '__main__':
         if not isinstance(ref, str) or (ref != 'main' and not re.fullmatch(r'[0-9a-f]{40}', ref)):
             return None
         try:
-            url = ('https://api.github.com/repos/' + AWG_REPO + '/contents/'
+            url = ('https://api.github.com/repos/' + _product_repository() + '/contents/'
                    + filename + '?ref=' + ref)
             req = urllib.request.Request(url, headers={
                 'User-Agent': 'Mozilla/5.0',
@@ -12295,6 +12551,19 @@ if __name__ == '__main__':
         target_path = Path(AWG_CTL)
         if target_path.is_symlink():
             return False
+        # The production install path is fixed; never use a request-provided
+        # verifier location or trust pin. Missing/broken trust fails closed.
+        signed_root = Path('/etc/hysteria')
+        if any(os.path.lexists(signed_root / name) for name in
+               ('gcp_node', 'gcp-node-manager.json', 'awg-controller-trust',
+                'awg-controller-release')):
+            try:
+                if _ensure_signed_awg_controller is None:
+                    return False
+                _ensure_signed_awg_controller(signed_root, target_path)
+                return True
+            except Exception:
+                return False
         if not force and target_path.exists():
             return True
         try:
@@ -12362,6 +12631,11 @@ if __name__ == '__main__':
                 or timeout != timeout or timeout in (float('inf'), float('-inf')) or timeout <= 0):
             timeout = 420
         with awg_operation_lock:
+            signed_root = Path('/etc/hysteria')
+            if any(os.path.lexists(signed_root / name) for name in
+                   ('gcp_node', 'gcp-node-manager.json', 'awg-controller-trust',
+                    'awg-controller-release')) and not ensure_awgctl():
+                return 1, '', '独立 AWG 控制工具验签失败'
             proc = subprocess.run([AWG_CTL] + list(args), capture_output=True, text=True,
                                   encoding='utf-8', errors='replace', timeout=timeout)
         return proc.returncode, proc.stdout, proc.stderr
@@ -14486,6 +14760,9 @@ if __name__ == '__main__':
             if self.path == prefix + 'outbounds/probe':
                 return self._ob_probe()
 
+            if self.path == prefix + 'gcp-traffic-quota':
+                return self._h_post_gcp_traffic_quota(prefix)
+
             if self.path == prefix + 'node-traffic-quota':
                 return self._h_post_node_traffic_quota(prefix)
 
@@ -14577,6 +14854,13 @@ if __name__ == '__main__':
                     ref = form.get('ref', ['main'])[0]
                     if ref != 'main' and not re.fullmatch(r'[0-9a-f]{40}', ref):
                         return self.reply_json(400, {'ok': False, 'error': '更新版本标识不合法（仅支持 main 或 40 位提交哈希）'})
+                    # Validate request input before touching installation paths.
+                    # Legacy six-file self-update cannot safely update an independent GCP bundle.
+                    # Keep official core upgrades separate; do not fetch or write any product file.
+                    if any(os.path.lexists(PORTAL_SELF.parent / name)
+                           for name in ('gcp_node', 'gcp-node-manager.json')):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            '独立 GCP 安装需要完整签名发布包；旧版在线门户更新已禁用。'})
                     try:
                         update_lock_fd = portal_update_process_lock(PORTAL_SELF.parent)
                     except BlockingIOError:
@@ -18281,7 +18565,13 @@ if __name__ == '__main__':
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             if not _warp_install_lock.acquire(blocking=False):
                 return self.reply_json(409, {'ok': False, 'error': 'WARP 正在安装中，请等待当前任务完成'})
+            warp_core_fd = None
             try:
+                # Share the installer lock before any service or configuration writes.
+                try:
+                    warp_core_fd = acquire_core_operation_lock()
+                except RuntimeError:
+                    return self.reply_json(409, {'ok': False, 'error': '节点核心操作正在运行，请稍后重试'})
                 # 安装脚本 subprocess 超时 180 秒，必须同步抬连接死线。
                 if not self._extend_deadline(240, heavy=True):
                     return self.reply_json(409, {'ok': False, 'error':
@@ -18320,13 +18610,46 @@ if [ -L "$WARP_OWNED_MARKER" ] || [ -L "$WP_BIN" ] || [ -L /etc/systemd/system/w
     echo "检测到 WARP 相关路径为符号链接，已拒绝安装以防覆盖宿主文件。" >&2
     exit 1
 fi
+warp_private_input() {
+    local path="$1" owner links mode
+    [[ ! -L "$path" ]] || return 1
+    [[ -e "$path" ]] || return 0
+    [[ -f "$path" ]] || return 1
+    read -r owner links mode < <(stat -c '%u %h %a' -- "$path") || return 1
+    [[ "$owner" == "$EUID" && "$links" == 1 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$mode & 8#022) == 0 ))
+}
+warp_private_directory() {
+    local path="$1" owner mode
+    [[ ! -L "$path" ]] || return 1
+    [[ -e "$path" ]] || return 0
+    [[ -d "$path" ]] || return 1
+    read -r owner mode < <(stat -c '%u %a' -- "$path") || return 1
+    [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$mode & 8#022) == 0 ))
+}
+
+# Validate ownership evidence before reading or changing any marker.
+for owner_dir in /etc/hysteria /etc/systemd/system /usr/local/bin; do
+    if [[ ! -d "$owner_dir" ]] || ! warp_private_directory "$owner_dir"; then
+        echo "WARP 归属目录不安全，拒绝安装。" >&2
+        exit 1
+    fi
+done
+if ! warp_private_directory "$WG_DIR"; then
+    echo "WireGuard 配置目录所有者或权限不安全，拒绝安装。" >&2
+    exit 1
+fi
+for owner_path in "$WARP_OWNED_MARKER" "$WP_CFG" /etc/systemd/system/wireproxy.service /usr/local/bin/hy2-warp-watchdog.sh /etc/systemd/system/hy2-warp-watchdog.service /etc/systemd/system/hy2-warp-watchdog.timer; do
+    warp_private_input "$owner_path" || { echo "WARP 归属或服务文件不安全，拒绝安装。" >&2; exit 1; }
+done
 if [ ! -f "$WARP_OWNED_MARKER" ]; then
     if [ -f /etc/systemd/system/wireproxy.service ] && [ -f "$WP_CFG" ] \
             && grep -qF '# wireproxy config (managed by hysteria2-installer, do not edit)' "$WP_CFG" \
             && grep -qF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' \
                 /etc/systemd/system/wireproxy.service; then
         :  # 旧版本装的，按我们的认领
-    elif [ -e "$WP_BIN" ] || [ -e /etc/systemd/system/wireproxy.service ] || [ -e "$WP_CFG" ]; then
+    elif [ -e "$WP_BIN" ] || [ -e /etc/systemd/system/wireproxy.service ] || [ -e "$WP_CFG" ] || [ -e /usr/local/bin/hy2-warp-watchdog.sh ] || [ -e /etc/systemd/system/hy2-warp-watchdog.service ] || [ -e /etc/systemd/system/hy2-warp-watchdog.timer ]; then
         echo "wireproxy 资产已存在但归属无法确认；为避免覆盖宿主服务，已停止 WARP 安装。" >&2
         exit 1
     fi
@@ -18340,7 +18663,7 @@ claim_warp_assets() {
         exit 1
     fi
     if [ ! -f "$WARP_OWNED_MARKER" ]; then
-        (umask 077; : > "$WARP_OWNED_MARKER" && chmod 600 "$WARP_OWNED_MARKER")
+        (umask 077; set -o noclobber; : > "$WARP_OWNED_MARKER") || { echo "无法安全写入 WARP 归属标记，安装未完成。" >&2; exit 1; }
     fi
 }
 atomic_write_mode() {
@@ -18356,6 +18679,231 @@ atomic_write_mode() {
         return 1
     fi
 }
+
+warp_executable_input() {
+    local path="$1"
+    warp_private_input "$path" || return 1
+    [[ ! -u "$path" && ! -g "$path" ]]
+}
+
+warp_require_clean_recovery() {
+    local dir="$1" config="$2" bin_dir="${3:-/usr/local/bin}" path
+    # A killed installer may have left recovery data. Never guess that it
+    # is stale, delete it, or begin another transaction over an uncertain state.
+    for path in "$dir"/.wgcf-stage.* "$dir"/.warp-runtime.* "$config".rollback.* "$config".migrate.* "$bin_dir"/.warp-deps-stage.* "$bin_dir"/.warp-deps-done.*; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            echo "WARP recovery data exists; preserve it and reconcile the previous transaction before retrying." >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+warp_prepare_credentials() {
+    (
+        umask 077
+        local dir="$1" account="$2" profile="$3" binary="$4" stage="" new_account=0 new_profile=0 committed=0 rollback_failed=0
+        warp_private_directory "$dir" && [[ -d "$dir" ]] || return 1
+        warp_private_input "$account" && warp_private_input "$profile" || return 1
+        if [[ -e "$profile" ]]; then
+            # Never pair a pre-existing profile with a newly registered account.
+            [[ -s "$profile" && -s "$account" ]] || return 1
+            return 0
+        fi
+        if [[ -e "$account" && ! -s "$account" ]]; then return 1; fi
+        stage=$(mktemp -d "$dir/.wgcf-stage.XXXXXX") || return 1
+        trap 'rc=$?; trap - EXIT; if [[ "$committed" == 0 ]]; then
+            if [[ "$new_profile" == 1 && "$profile" -ef "$stage/wgcf-profile.conf" ]]; then rm -f -- "$profile" || rollback_failed=1; fi
+            if [[ "$rollback_failed" == 0 && "$new_account" == 1 && "$account" -ef "$stage/account.toml" ]]; then rm -f -- "$account" || rollback_failed=1; fi
+        fi; if [[ "$committed" == 0 && ( "$new_account" == 1 || "$new_profile" == 1 ) ]]; then sync -f "$dir" || rollback_failed=1; fi; if [[ "$rollback_failed" == 1 ]]; then
+            echo "WARP credential rollback incomplete; private stage retained: $stage" >&2; exit 1
+        fi; rm -rf -- "$stage" || exit 1; exit "$rc"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        cd "$stage" || return 1
+        if [[ -e "$account" ]]; then
+            cp -- "$account" "$stage/account.toml" || return 1
+        else
+            HOME="$stage" "$binary" --config "$stage/account.toml" register --accept-tos >/dev/null 2>&1 || return 1
+        fi
+        warp_private_input "$stage/account.toml" && [[ -s "$stage/account.toml" ]] && chmod 600 "$stage/account.toml" || return 1
+        HOME="$stage" "$binary" --config "$stage/account.toml" generate >/dev/null 2>&1 || return 1
+        warp_private_input "$stage/account.toml" && [[ -s "$stage/account.toml" ]] && chmod 600 "$stage/account.toml" || return 1
+        warp_private_input "$stage/wgcf-profile.conf" && [[ -s "$stage/wgcf-profile.conf" ]] && chmod 600 "$stage/wgcf-profile.conf" || return 1
+        # Persist staged account/profile before exposing either name.
+        sync -f "$stage" || return 1
+        if [[ -e "$account" ]]; then
+            # Generation must not change the identity of an existing account.
+            warp_private_input "$account" && cmp -s -- "$account" "$stage/account.toml" || return 1
+        else
+            # No-clobber publication on the same filesystem. Mark intent first
+            # so the EXIT handler can undo a successful link even on TERM.
+            new_account=1
+            ln -T -- "$stage/account.toml" "$account" || return 1
+        fi
+        new_profile=1
+        ln -T -- "$stage/wgcf-profile.conf" "$profile" || return 1
+        sync -f "$dir" || return 1
+        committed=1
+    )
+}
+
+warp_runtime_transaction() {
+    (
+        umask 077
+        local cfg="$1" units_dir="$2" bin_dir="$3" action="$4" stage="" i path unit load fragment enabled active rc digest mode
+        local -a files=("$cfg" "$units_dir/wireproxy.service" "$bin_dir/hy2-warp-watchdog.sh" "$units_dir/hy2-warp-watchdog.service" "$units_dir/hy2-warp-watchdog.timer")
+        local -a units=(wireproxy.service hy2-warp-watchdog.service hy2-warp-watchdog.timer)
+        local -a prior_enabled=() prior_active=()
+        local armed=0 committed=0 failed=0 tmp=""
+        for path in "$(dirname -- "$cfg")" "$units_dir" "$bin_dir"; do
+            [[ -d "$path" ]] && warp_private_directory "$path" || return 1
+        done
+        for path in "${files[@]}"; do warp_private_input "$path" || return 1; done
+        for i in 0 1 2; do
+            unit="${units[$i]}"
+            load=$(systemctl show -p LoadState --value "$unit" 2>/dev/null) || [[ "$load" == not-found ]] || return 1
+            if [[ "$load" == not-found && ! -e "$units_dir/$unit" ]]; then
+                prior_enabled+=(absent); prior_active+=(inactive)
+                continue
+            fi
+            [[ "$load" == loaded && -f "$units_dir/$unit" ]] || return 1
+            fragment=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null) || return 1
+            [[ "$fragment" == "$units_dir/$unit" ]] || return 1
+            enabled=$(systemctl is-enabled "$unit" 2>/dev/null) || true
+            active=$(systemctl is-active "$unit" 2>/dev/null) || true
+            case "$enabled/$i" in enabled/0|disabled/0|static/1|enabled/2|disabled/2) ;; *) return 1 ;; esac
+            case "$active" in active|inactive|failed) ;; *) return 1 ;; esac
+            prior_enabled+=("$enabled"); prior_active+=("$active")
+        done
+        stage=$(mktemp -d "$(dirname -- "$cfg")/.warp-runtime.XXXXXX") || return 1
+        warp_runtime_sync() {
+            local directory
+            for directory in "$(dirname -- "$cfg")" "$units_dir" "$bin_dir"; do
+                sync -f "$directory" || return 1
+            done
+        }
+        warp_runtime_cleanup() {
+            rc=$?
+            trap - EXIT INT TERM
+            if [[ "$armed" == 1 && "$committed" == 0 ]]; then
+                # Quiesce the timer and its service before touching live files.
+                for i in 2 1 0; do
+                    unit="${units[$i]}"
+                    if [[ -f "$units_dir/$unit" ]]; then
+                        systemctl stop "$unit" >/dev/null 2>&1 || failed=1
+                        if [[ "$i" != 1 ]]; then
+                            systemctl disable "$unit" >/dev/null 2>&1 || failed=1
+                        fi
+                    fi
+                done
+                if [[ "$failed" == 0 ]]; then
+                    for i in "${!files[@]}"; do
+                        path="${files[$i]}"
+                        if ! warp_private_input "$path"; then failed=1; continue; fi
+                        if [[ -f "$stage/$i" ]]; then
+                            tmp=$(mktemp "${path}.rollback.XXXXXX") || { failed=1; continue; }
+                            if ! cp -p -- "$stage/$i" "$tmp" || ! mv -fT -- "$tmp" "$path"; then
+                                rm -f -- "$tmp"; failed=1
+                            fi
+                        else
+                            rm -f -- "$path" || failed=1
+                        fi
+                    done
+                    systemctl daemon-reload >/dev/null 2>&1 || failed=1
+                    if [[ "$failed" == 0 ]]; then
+                        for i in 0 1 2; do
+                            unit="${units[$i]}"
+                            if [[ "${prior_enabled[$i]}" == enabled ]]; then
+                                systemctl enable "$unit" >/dev/null 2>&1 || failed=1
+                            fi
+                            if [[ "${prior_active[$i]}" == active ]]; then
+                                systemctl start "$unit" >/dev/null 2>&1 && systemctl is-active --quiet "$unit" || failed=1
+                            fi
+                        done
+                    fi
+                fi
+            fi
+            # Keep recovery evidence until restored files and unit links are durable.
+            if [[ "$armed" == 1 && "$committed" == 0 && "$failed" == 0 ]]; then
+                warp_runtime_sync || failed=1
+            fi
+            if [[ "$failed" == 1 ]]; then
+                echo "WARP runtime rollback incomplete; private backup retained: $stage" >&2
+                exit 1
+            fi
+            rm -rf -- "$stage" || exit 1
+            exit "$rc"
+        }
+        trap warp_runtime_cleanup EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        for i in "${!files[@]}"; do
+            path="${files[$i]}"
+            if [[ -f "$path" ]]; then cp -p -- "$path" "$stage/$i" || return 1; fi
+        done
+        # Persist the original unit states and backup identities before any mutation.
+        # This record is private evidence, never a script or permission to resume.
+        (
+            set -e
+            printf 'WARP_RUNTIME_RECOVERY_V1\n' || exit 1
+            for i in "${!files[@]}"; do
+                if [[ -f "$stage/$i" ]]; then
+                    digest=$(sha256sum -- "$stage/$i") || exit 1
+                    mode=$(stat -c %a -- "$stage/$i") || exit 1
+                    printf 'file\t%s\tpresent\t%s\t%s\n' "$i" "$mode" "${digest%% *}" || exit 1
+                else
+                    printf 'file\t%s\tabsent\n' "$i" || exit 1
+                fi
+            done
+            for i in "${!units[@]}"; do
+                printf 'unit\t%s\t%s\t%s\n' "${units[$i]}" "${prior_enabled[$i]}" "${prior_active[$i]}" || exit 1
+            done
+        ) > "$stage/recovery.tsv" || return 1
+        chmod 600 "$stage/recovery.tsv" || return 1
+        # Flush the backup and directory entry before stopping or replacing services.
+        sync -f "$stage" || return 1
+        armed=1
+        for i in 2 1; do
+            if [[ "${prior_enabled[$i]}" != absent ]]; then
+                systemctl stop "${units[$i]}" >/dev/null 2>&1 || return 1
+            fi
+        done
+        "$action" || return 1
+        # Do not discard the original state before all affected filesystems sync.
+        warp_runtime_sync || return 1
+        committed=1
+    )
+}
+
+warp_start_required_unit() {
+    local unit="$1"
+    systemctl daemon-reload || return 1
+    systemctl enable "$unit" >/dev/null 2>&1 || return 1
+    systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+    systemctl restart "$unit" >/dev/null 2>&1 || return 1
+    systemctl is-active --quiet "$unit" || return 1
+}
+
+# Never execute a pre-existing binary from an untrusted path as root.
+for executable_dir in /usr /usr/local /usr/local/bin; do
+    if [[ ! -d "$executable_dir" ]] || ! warp_private_directory "$executable_dir"; then
+        echo "WARP 可执行文件目录不安全，拒绝安装。" >&2
+        exit 1
+    fi
+done
+for executable in "$WGCF_BIN" "$WP_BIN"; do
+    warp_executable_input "$executable" || { echo "WARP 可执行文件所有者、链接或权限不安全，拒绝安装。" >&2; exit 1; }
+done
+
+if ! warp_private_directory "$WG_DIR"; then
+    echo "WireGuard 配置目录所有者或权限不安全，拒绝安装。" >&2
+    exit 1
+fi
+for credential in "$WGCF_ACCT" "$WGCF_CONF" "$WG_DIR/wgcf-profile.conf" /root/wgcf-profile.conf "$WP_CFG"; do
+    warp_private_input "$credential" || { echo "WARP 凭据路径不安全，拒绝安装。" >&2; exit 1; }
+done
+warp_require_clean_recovery "$WG_DIR" "$HY2_CONF" || exit 1
 
 ARCH=$(uname -m)
 case "$ARCH" in
@@ -18406,6 +18954,12 @@ tar_member() {
     echo "$hit"
 }
 
+# Independent signed nodes never fall back to the historical downloader.
+if [[ -e /etc/hysteria/gcp_node || -L /etc/hysteria/gcp_node || -e /etc/hysteria/gcp-node-manager.json || -L /etc/hysteria/gcp-node-manager.json ]]; then
+    warp_private_directory /etc/hysteria/gcp_node && warp_private_input /etc/hysteria/gcp_node/signature.py && [[ -f /etc/hysteria/gcp_node/signature.py ]] || { echo "独立 WARP 验证器缺失或路径不安全；拒绝旧版回退。" >&2; exit 1; }
+    /usr/bin/python3 -I -B -c 'import sys; sys.path.insert(0, "/etc/hysteria"); from gcp_node.signature import main; raise SystemExit(main(["warp-dependencies", "--node", "/etc/hysteria"]))' || { echo "WARP 固定依赖验证失败。" >&2; exit 1; }
+    claim_warp_assets
+else
 if [ ! -x "$WGCF_BIN" ]; then
     [ -L "$WGCF_BIN" ] && { echo "${WGCF_BIN} 不允许为符号链接" >&2; exit 1; }
     log "下载 wgcf 二进制..."
@@ -18488,45 +19042,23 @@ if [ ! -x "$WP_BIN" ]; then
     WP_STAGE=$(umask 077; mktemp "${WP_BIN}.new.XXXXXX") || { rm -rf "$TD"; exit 1; }
     install -m 755 "${TD}/x/${MEMBER}" "$WP_STAGE" || { rm -rf "$TD" "$WP_STAGE"; exit 1; }
     rm -rf "$TD"; trap - EXIT
-    claim_warp_assets
     mv -f "$WP_STAGE" "$WP_BIN" || { rm -f "$WP_STAGE"; exit 1; }
+    claim_warp_assets
 fi
+fi # end legacy dependency acquisition
 
 if [ -L "$WG_DIR" ] || [ -L "$WGCF_ACCT" ] || [ -L "$WGCF_CONF" ] || [ -L "$WP_CFG" ]; then
     echo "WireGuard 配置目录或文件不允许为符号链接" >&2
     exit 1
 fi
-mkdir -p "$WG_DIR"
-chmod 700 "$WG_DIR" 2>/dev/null || true
-if [ ! -f "$WGCF_ACCT" ]; then
-    log "匿名注册 Cloudflare WARP 设备..."
-    WGCF_LOG=$(umask 077; mktemp)
-    if ! (umask 077; "$WGCF_BIN" --config "$WGCF_ACCT" register --accept-tos >"$WGCF_LOG" 2>&1); then
-        tail -n 20 "$WGCF_LOG" >&2 || true
-        rm -f "$WGCF_LOG"
-        echo "WARP 匿名注册失败" >&2
-        exit 1
-    fi
-    rm -f "$WGCF_LOG"
-fi
-chmod 600 "$WGCF_ACCT" 2>/dev/null || true
-if [ ! -f "$WGCF_CONF" ]; then
-    WGCF_LOG=$(umask 077; mktemp)
-    if ! (umask 077; cd "$WG_DIR" && "$WGCF_BIN" --config "$WGCF_ACCT" generate >"$WGCF_LOG" 2>&1); then
-        tail -n 20 "$WGCF_LOG" >&2 || true
-        rm -f "$WGCF_LOG"
-        echo "WARP 配置生成失败" >&2
-        exit 1
-    fi
-    rm -f "$WGCF_LOG"
-fi
-[ -f "${WG_DIR}/wgcf-profile.conf" ] && [ ! -f "$WGCF_CONF" ] && mv -f "${WG_DIR}/wgcf-profile.conf" "$WGCF_CONF"
-[ -f /root/wgcf-profile.conf ] && [ ! -f "$WGCF_CONF" ] && mv -f /root/wgcf-profile.conf "$WGCF_CONF"
-if [ ! -f "$WGCF_CONF" ]; then
-    echo "未找到 wgcf 生成的 WireGuard 配置" >&2
+mkdir -p "$WG_DIR" && warp_private_directory "$WG_DIR" && chmod 700 "$WG_DIR" || exit 1
+if ! warp_prepare_credentials "$WG_DIR" "$WGCF_ACCT" "$WGCF_CONF" "$WGCF_BIN"; then
+    echo "WARP 凭据准备失败，未完成安装；原始凭据日志不记录。" >&2
     exit 1
 fi
-chmod 600 "$WGCF_CONF" 2>/dev/null || true
+warp_private_input "$WGCF_ACCT" && [[ -s "$WGCF_ACCT" ]] && chmod 600 "$WGCF_ACCT" || { echo "WARP 账户文件不安全或缺失。" >&2; exit 1; }
+warp_private_input "$WGCF_CONF" && [[ -s "$WGCF_CONF" ]] && chmod 600 "$WGCF_CONF" || { echo "WARP 配置文件不安全或缺失。" >&2; exit 1; }
+warp_private_input "$WP_CFG" || { echo "wireproxy 配置路径不安全。" >&2; exit 1; }
 
 WG_PRIV=$(awk '/^PrivateKey/{print $3; exit}' "$WGCF_CONF" | tr -d '\r')
 WG_PUB=$(awk -F'= ' '/^PublicKey/{print $2; exit}' "$WGCF_CONF" | tr -d '\r')
@@ -18542,11 +19074,20 @@ if [ -z "$WG_PRIV" ] || [ -z "$WG_PUB" ] || [ -z "$WG_EP" ] \
 fi
 
 claim_warp_assets
+warp_confirm_transport() {
+    local trace
+    trace=$(curl -q --proxy "socks5h://$1" --noproxy '' --proto '=https' --silent --fail --max-time 12 --max-filesize 65536 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null) || return 1
+    # HTTP success alone does not prove Cloudflare WARP transport.
+    # Require exactly one authoritative warp field with an on/plus value.
+    printf '%s\n' "$trace" | awk -F= '/^warp=/{n++; if ($0=="warp=on" || $0=="warp=plus") ok++} END {exit !(n==1 && ok==1)}'
+}
+
+warp_write_runtime() {
 (
     umask 077
-    WP_TMP=$(mktemp "${WP_CFG}.XXXXXX")
+    WP_TMP=$(mktemp "${WP_CFG}.XXXXXX") || exit 1
     trap 'rm -f "${WP_TMP:-}"' EXIT
-    cat > "$WP_TMP" <<WPEOF
+    cat > "$WP_TMP" <<WPEOF || exit 1
 # wireproxy config (managed by hysteria2-installer, do not edit)
 [Interface]
 Address = ${WG_ADDR}
@@ -18562,12 +19103,12 @@ PersistentKeepalive = 25
 [Socks5]
 BindAddress = ${WARP_SOCKS_ADDR}
 WPEOF
-    chmod 600 "$WP_TMP"
-    mv -f "$WP_TMP" "$WP_CFG"
+    chmod 600 "$WP_TMP" || exit 1
+    mv -f "$WP_TMP" "$WP_CFG" || exit 1
     trap - EXIT
-)
+) || return 1
 
-atomic_write_mode /etc/systemd/system/wireproxy.service 644 <<'WPSVCEOF'
+if ! atomic_write_mode /etc/systemd/system/wireproxy.service 644 <<'WPSVCEOF'
 [Unit]
 Description=WireProxy (Cloudflare WARP SOCKS5)
 After=network-online.target
@@ -18583,28 +19124,22 @@ LimitNOFILE=65535
 [Install]
 WantedBy=multi-user.target
 WPSVCEOF
-systemctl daemon-reload
-systemctl enable wireproxy >/dev/null 2>&1 || true
-systemctl reset-failed wireproxy >/dev/null 2>&1 || true
-systemctl restart wireproxy >/dev/null 2>&1 || true
+then return 1; fi
+warp_start_required_unit wireproxy.service || { echo "wireproxy 服务启动或启用失败，WARP 安装未完成。" >&2; exit 1; }
 sleep 3
+systemctl is-active --quiet wireproxy.service || { echo "wireproxy 服务未保持运行，WARP 安装未完成。" >&2; exit 1; }
 
-if ! curl --proxy "socks5h://${WARP_SOCKS_ADDR}" --silent --fail --max-time 10 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
-    echo "wireproxy 已启动但 WARP socks5 探活失败（上游可能受限或被封禁）" >&2
+if ! warp_confirm_transport "$WARP_SOCKS_ADDR"; then
+    echo "wireproxy 已启动，但 Cloudflare trace 未确认 WARP 通信" >&2
     exit 1
 fi
-log "WARP socks5 探活成功"
+log "Cloudflare trace 已确认 WARP 通信 (warp=on/plus)"
 
 # config.yaml 里旧 40000 端口的 WARP 出站不在这里 sed（2026-11-04 修）：脚本在出站
 # 应用锁之外，与正在进行的应用 / 回滚互相覆盖，且原地改写不落盘同步。脚本成功后
 # 由门户在 warp_apply_lock 内改写并原子落盘。
 
-if systemctl list-unit-files 2>/dev/null | grep -q '^warp-svc'; then
-    log "检测到旧的 cloudflare-warp 客户端，已停用（统一走 wireproxy 出口）"
-    systemctl disable --now warp-svc >/dev/null 2>&1 || true
-fi
-
-atomic_write_mode /usr/local/bin/hy2-warp-watchdog.sh 755 <<'WDE'
+if ! atomic_write_mode /usr/local/bin/hy2-warp-watchdog.sh 755 <<'WDE'
 #!/usr/bin/env bash
 set -u
 # 两个探测点都不通才重启：只看 ipify 的话，ipify 自己故障会让 wireproxy 每 3 分钟被白白重启一次。
@@ -18615,8 +19150,9 @@ if ! probe https://api4.ipify.org && ! probe https://www.cloudflare.com/cdn-cgi/
     systemctl restart wireproxy >/dev/null 2>&1 || true
 fi
 WDE
+then return 1; fi
 
-atomic_write_mode /etc/systemd/system/hy2-warp-watchdog.service 644 <<'WDSE'
+if ! atomic_write_mode /etc/systemd/system/hy2-warp-watchdog.service 644 <<'WDSE'
 [Unit]
 Description=Cloudflare WARP Watchdog for Hysteria 2
 After=network.target
@@ -18625,8 +19161,9 @@ After=network.target
 Type=oneshot
 ExecStart=/usr/local/bin/hy2-warp-watchdog.sh
 WDSE
+then return 1; fi
 
-atomic_write_mode /etc/systemd/system/hy2-warp-watchdog.timer 644 <<'WDTE'
+if ! atomic_write_mode /etc/systemd/system/hy2-warp-watchdog.timer 644 <<'WDTE'
 [Unit]
 Description=Run WARP Watchdog every 3 minutes
 
@@ -18638,11 +19175,21 @@ Unit=hy2-warp-watchdog.service
 [Install]
 WantedBy=timers.target
 WDTE
-systemctl daemon-reload
-systemctl enable --now hy2-warp-watchdog.timer >/dev/null 2>&1 || true
+then return 1; fi
+warp_start_required_unit hy2-warp-watchdog.timer || { echo "WARP watchdog 定时器启动或启用失败，安装未完成。" >&2; exit 1; }
+}
+warp_runtime_transaction "$WP_CFG" /etc/systemd/system /usr/local/bin warp_write_runtime || { echo "WARP 服务配置事务未完成，请检查回滚状态。" >&2; exit 1; }
+if systemctl list-unit-files 2>/dev/null | grep -q '^warp-svc'; then
+    log "检测到旧的 cloudflare-warp 客户端，已停用（统一走 wireproxy 出口）"
+    systemctl disable --now warp-svc >/dev/null 2>&1 || true
+fi
 log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
 '''
-                res = subprocess.run(['bash', '-c', install_warp_sh], capture_output=True, text=True, errors='replace', timeout=180)
+                # Retain the shared flock in descendants if the shell times out.
+                # Closing the request's descriptor must not unlock a live writer.
+                res = subprocess.run(['bash', '-c', install_warp_sh], capture_output=True,
+                                     text=True, errors='replace', timeout=180,
+                                     pass_fds=(warp_core_fd,) if os.name == 'posix' else ())
                 if res.returncode != 0:
                     err_detail = (res.stderr or res.stdout or '').strip()
                     # 🔴 2026-10-28 修：裸 bash -c 脚本失败时 stderr 常为空
@@ -18708,7 +19255,14 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             except Exception as e:
                 return self.reply_json(500, {'ok': False, 'error': f'执行异常: {str(e)}'})
             finally:
-                _warp_install_lock.release()
+                try:
+                    if warp_core_fd is not None:
+                        try:
+                            os.close(warp_core_fd)
+                        except OSError:
+                            pass
+                finally:
+                    _warp_install_lock.release()
 
         def do_HEAD(self):
             """HEAD 与 GET 走同一套路由，只是不发正文（2026-11-04 修）。
@@ -19223,13 +19777,16 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             if subpath == 'traffic-speed':
                 return self._h_get_traffic_speed(subpath)
 
+            if subpath.split('?', 1)[0] == 'gcp-traffic-quota':
+                return self._h_get_gcp_traffic_quota(subpath)
+
             if subpath.split('?', 1)[0] == 'node-traffic-quota':
                 return self._h_get_node_traffic_quota(subpath)
 
             if subpath == 'proxy-services':
                 return self._h_get_proxy_services(subpath)
 
-            if subpath == 'check-version':
+            if subpath.split('?', 1)[0] == 'check-version':
                 return self._h_get_check_version(subpath)
 
             if subpath == 'reality-status':
@@ -19703,6 +20260,253 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
 
             return self.reply_json(200, _resp_payload)
 
+        def _h_get_gcp_traffic_quota(self, subpath):
+            """Return authenticated GCP guard status; never query billing or metadata on GET."""
+            if not self.is_authenticated():
+                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+            if not _GCP_RUNTIME_AVAILABLE:
+                return self.reply_json(503, {'ok': False, 'error': 'GCP runtime unavailable'})
+            try:
+                if os.path.lexists(GCP_QUOTA_CONFIG_PATH):
+                    status = (_gcp_read_status(GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR)
+                              if _gcp_load_config(GCP_QUOTA_CONFIG_PATH)['enabled']
+                              else _gcp_quota_status(_gcp_load_config(GCP_QUOTA_CONFIG_PATH)))
+                else:
+                    if os.path.lexists(GCP_QUOTA_STATE_DIR):
+                        raise RuntimeError('GCP configuration missing with retained state')
+                    status = _gcp_quota_status(_gcp_default_config())
+                with data_lock:
+                    reasons = suspend_reasons(suspend_state(data))
+                status['suspended'] = 'gcp_quota' in reasons
+                status['available_interfaces'] = _gcp_default_egress_interfaces()
+                status['account_scope'] = 'instance_local_only'
+                status['billing_account_remaining_bytes'] = None
+                status['candidate_exempt_bytes'] = None
+                status['verified_billing_bytes'] = None
+                status['network_tier_source'] = 'local_record_not_live_verified'
+                status['warning'] = '本机原始 TX 保护，不代表 GCP 账单账户剩余额度；仅在明确选择估算模式时扣除本机 Google 服务网络估算值。'
+                return self.reply_json(200, {'ok': True, 'quota': status})
+            except Exception as exc:
+                return self.reply_json(503, {'ok': False, 'error': 'GCP guard status unavailable: ' + type(exc).__name__})
+
+        def _h_post_gcp_traffic_quota(self, prefix):
+            """Configure, verify or explicitly reset the opt-in GCP egress guard."""
+            if not self.is_authenticated():
+                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+            if not _GCP_RUNTIME_AVAILABLE:
+                return self.reply_json(503, {'ok': False, 'error': 'GCP runtime unavailable'})
+            try:
+                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
+                if _cl_vals is not None:
+                    if len(_cl_vals) > 1:
+                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
+                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
+                else:
+                    _raw_cl = self.headers.get('Content-Length', '0')
+                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
+                    _raw_cl = str(_raw_cl)
+                if not isinstance(_raw_cl, str):
+                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
+                _raw_cl = _raw_cl.strip()
+                if not _raw_cl or not _raw_cl.isascii() or not _raw_cl.isdigit() or len(_raw_cl) > 10:
+                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
+                length = int(_raw_cl)
+                if length > 65536:
+                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
+                raw_body = self.rfile.read(length).decode('utf-8', errors='strict') if length else ''
+            except Exception:
+                return self.reply_json(400, {'ok': False, 'error': '读取请求内容失败'})
+
+            ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            if ctype == 'application/json':
+                try:
+                    params = json.loads(raw_body) if raw_body.strip() else {}
+                except ValueError:
+                    return self.reply_json(400, {'ok': False, 'error': 'JSON 格式无效'})
+                if type(params) is not dict:
+                    return self.reply_json(400, {'ok': False, 'error': '请求体必须是 JSON 对象'})
+            else:
+                form = parse_qs(raw_body, keep_blank_values=True)
+                params = {key: (value[0] if value else '') for key, value in form.items()}
+            action = params.get('action')
+            if not isinstance(action, str) or action.strip().lower() not in ('check', 'enable', 'disable', 'reset'):
+                return self.reply_json(400, {'ok': False, 'error': '仅支持 check / enable / disable / reset'})
+            action = action.strip().lower()
+            if hasattr(self, '_extend_deadline'):
+                self._extend_deadline(120)
+
+            def _status_payload():
+                if not os.path.lexists(GCP_QUOTA_CONFIG_PATH) and os.path.lexists(GCP_QUOTA_STATE_DIR):
+                    raise RuntimeError('GCP configuration missing with retained state')
+                config = (_gcp_load_config(GCP_QUOTA_CONFIG_PATH)
+                          if os.path.lexists(GCP_QUOTA_CONFIG_PATH) else _gcp_default_config())
+                status = (_gcp_read_status(GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR)
+                          if config['enabled'] else _gcp_quota_status(config))
+                with data_lock:
+                    reasons = suspend_reasons(suspend_state(data))
+                status['suspended'] = 'gcp_quota' in reasons
+                status['available_interfaces'] = _gcp_default_egress_interfaces()
+                status['account_scope'] = 'instance_local_only'
+                status['billing_account_remaining_bytes'] = None
+                status['candidate_exempt_bytes'] = None
+                status['verified_billing_bytes'] = None
+                status['network_tier_source'] = 'local_record_not_live_verified'
+                status['warning'] = '本机原始 TX 保护，不代表 GCP 账单账户剩余额度；仅在明确选择估算模式时扣除本机 Google 服务网络估算值。'
+                return status
+
+            try:
+                with _gcp_policy_transaction(GCP_QUOTA_CONFIG_PATH):
+                    return self._apply_gcp_quota_action(action, params, _status_payload)
+            except _GCPPolicyBusy:
+                return self.reply_json(409, {'ok': False, 'error': 'GCP 保护操作正在进行，请稍后重试'})
+            except PermissionError:
+                return self.reply_json(403, {'ok': False,
+                    'error': '本机保护操作权限不足；请检查节点配置文件权限'})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False, 'error': 'GCP guard operation failed: ' + type(exc).__name__})
+
+        def _apply_gcp_quota_action(self, action, params, _status_payload):
+            """Called only under the GCP policy transaction lock."""
+            try:
+                if not os.path.lexists(GCP_QUOTA_CONFIG_PATH) and os.path.lexists(GCP_QUOTA_STATE_DIR):
+                    _gcp_apply_suspension(True)
+                    return self.reply_json(409, {'ok': False,
+                        'error': 'GCP 配置缺失但历史状态仍存在；拒绝重建，请恢复可信配置与账本'})
+                config = (_gcp_load_config(GCP_QUOTA_CONFIG_PATH)
+                          if os.path.lexists(GCP_QUOTA_CONFIG_PATH) else _gcp_default_config())
+
+                if action == 'check':
+                    identity = _gcp_discover()
+                    if identity is None:
+                        return self.reply_json(400, {'ok': False, 'error': '当前主机不是已识别的 Compute Engine 实例'})
+                    same_identity = _gcp_identity_matches(identity, config['identity'])
+                    if (config['enabled'] or os.path.lexists(GCP_QUOTA_STATE_DIR)) and not same_identity:
+                        if config['enabled']:
+                            _gcp_apply_suspension(True)
+                        return self.reply_json(409, {'ok': False,
+                            'error': '实例身份与历史配置或账本不一致；拒绝覆盖'})
+                    confirmation = params.get('confirm_standard')
+                    confirmed = confirmation is True or confirmation == 'true'
+                    if confirmation is not None and not confirmed:
+                        return self.reply_json(400, {'ok': False, 'error': '缺少明确的 Standard Tier 确认'})
+                    if confirmed or not same_identity:
+                        tier = _gcp_read_network_tier(identity, confirmed_standard=confirmed)
+                        candidate = _gcp_build_config(
+                            identity, tier, config['interfaces'],
+                            limit_bytes=config['limit_bytes'], enabled=config['enabled'])
+                        if config.get('google_estimate_enabled', False):
+                            candidate['google_estimate_enabled'] = True
+                        _gcp_save_config(GCP_QUOTA_CONFIG_PATH, candidate)
+                    return self.reply_json(200, {'ok': True, 'quota': _status_payload(),
+                                                  'message': 'GCP 实例已识别；网络等级仅为本机管理员记录，不调用云 API'})
+
+                if action == 'enable':
+                    if config['network_tier'] != 'STANDARD' or config['identity'] is None:
+                        return self.reply_json(409, {'ok': False, 'error': '请先在云控制台核实并在本机确认 STANDARD 网络等级'})
+                    identity = _gcp_discover()
+                    if not _gcp_identity_matches(identity, config['identity']):
+                        _gcp_apply_suspension(True)
+                        return self.reply_json(409, {'ok': False, 'error': '当前实例身份与已验证身份不一致'})
+                    raw_interfaces = params.get('interfaces', '')
+                    if isinstance(raw_interfaces, list):
+                        interfaces = raw_interfaces
+                    elif isinstance(raw_interfaces, str):
+                        interfaces = [name.strip() for name in raw_interfaces.split(',') if name.strip()]
+                    else:
+                        return self.reply_json(400, {'ok': False, 'error': '接口列表格式不合法'})
+                    available = set(_gcp_default_egress_interfaces())
+                    if not interfaces or len(interfaces) > 8 or len(set(interfaces)) != len(interfaces):
+                        return self.reply_json(400, {'ok': False, 'error': '必须选择 1 至 8 个不重复的默认出口接口'})
+                    if set(interfaces) != available:
+                        return self.reply_json(400, {'ok': False, 'error': '必须覆盖全部当前可用默认出口接口；不允许部分计量'})
+                    raw_limit = params.get('limit_gib', str(config['limit_bytes'] // _GCP_GIB))
+                    if isinstance(raw_limit, bool):
+                        return self.reply_json(400, {'ok': False, 'error': '限额必须为 1 至 1024 的整数 GiB'})
+                    raw_limit = str(raw_limit).strip()
+                    if not raw_limit.isascii() or not raw_limit.isdigit() or not 1 <= int(raw_limit) <= 1024:
+                        return self.reply_json(400, {'ok': False, 'error': '限额必须为 1 至 1024 的整数 GiB'})
+                    raw_estimate = params.get('google_estimate', config.get('google_estimate_enabled', False))
+                    if raw_estimate is True or raw_estimate == 'true':
+                        estimate = True
+                    elif raw_estimate is False or raw_estimate == 'false':
+                        estimate = False
+                    else:
+                        return self.reply_json(400, {'ok': False, 'error': 'Google 服务网络估算开关不合法'})
+                    candidate = dict(config)
+                    candidate.update({'enabled': True, 'interfaces': sorted(interfaces),
+                                      'limit_bytes': int(raw_limit) * _GCP_GIB})
+                    if estimate:
+                        candidate['google_estimate_enabled'] = True
+                    else:
+                        candidate.pop('google_estimate_enabled', None)
+                    _gcp_validate_config(candidate)
+                    ledger_path = GCP_QUOTA_STATE_DIR / 'ledger.json'
+                    if not os.path.lexists(ledger_path) and (
+                            config['enabled'] or os.path.lexists(GCP_QUOTA_STATE_DIR)):
+                        _gcp_apply_suspension(True)
+                        return self.reply_json(409, {'ok': False,
+                            'error': '历史 GCP 账本缺失；拒绝隐式清零，请恢复账本或执行明确的重置流程'})
+                    _gcp_ensure_private_directory(GCP_QUOTA_STATE_DIR)
+                    if os.path.lexists(ledger_path):
+                        store = _GCPStateStore(GCP_QUOTA_STATE_DIR)
+                        with store.locked():
+                            old_state = store.load()
+                        old_names = [row[0] for row in old_state.sample.interfaces]
+                        if old_names != candidate['interfaces']:
+                            return self.reply_json(409, {'ok': False,
+                                'error': '已存在的账本使用不同接口；必须先显式重置，不能自动建立新基线'})
+                    else:
+                        _gcp_initialize_state(candidate, GCP_QUOTA_STATE_DIR)
+                    _gcp_save_config(GCP_QUOTA_CONFIG_PATH, candidate)
+                    # Existing baselines can have unaccounted TX since the last
+                    # sample. Never release suspension from cached usage alone.
+                    _gcp_poll_once(GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR,
+                                   _gcp_apply_suspension, identity_reader=_gcp_worker_identity)
+                    return self.reply_json(200, {'ok': True, 'quota': _status_payload(),
+                                                  'message': 'GCP 本机原始 TX 保护已启用'})
+
+                if action == 'disable':
+                    if not config['enabled']:
+                        return self.reply_json(200, {'ok': True, 'quota': _status_payload(), 'message': '保护已关闭'})
+                    if _status_payload().get('suspended'):
+                        return self.reply_json(409, {'ok': False,
+                            'error': '保护仍处于停用状态；不能通过关闭功能解除停服'})
+                    # Account the latest physical counters before permitting disable.
+                    # A cached status is not enough to establish current headroom.
+                    _gcp_poll_once(GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR,
+                                   _gcp_apply_suspension, identity_reader=_gcp_worker_identity)
+                    status = _status_payload()
+                    if status.get('tripped') or status.get('suspended'):
+                        return self.reply_json(409, {'ok': False,
+                            'error': '保护已熔断或状态不确定；不能通过关闭功能解除停服，请先检查并显式重置'})
+                    candidate = dict(config)
+                    candidate['enabled'] = False
+                    _gcp_save_config(GCP_QUOTA_CONFIG_PATH, candidate)
+                    return self.reply_json(200, {'ok': True, 'quota': _status_payload(), 'message': 'GCP 保护已关闭'})
+
+                if not config['enabled'] or config['network_tier'] != 'STANDARD':
+                    return self.reply_json(409, {'ok': False, 'error': '只有已启用且已记录 Standard Tier 的配置可以重置'})
+                confirmed = params.get('confirm_reset')
+                if confirmed is not True and confirmed not in ('true', 'yes', 'RESET_GCP_USAGE'):
+                    return self.reply_json(400, {'ok': False, 'error': '缺少明确的流量账本重置确认'})
+                identity = _gcp_discover()
+                if not _gcp_identity_matches(identity, config['identity']):
+                    _gcp_apply_suspension(True)
+                    return self.reply_json(409, {'ok': False, 'error': '实例身份不一致，拒绝重置账本'})
+                if not 0 < config['tier_checked_at'] <= int(time.time()):
+                    _gcp_apply_suspension(True)
+                    return self.reply_json(409, {'ok': False, 'error': '本机网络等级记录无效，拒绝重置账本'})
+                _gcp_reset_state(config, GCP_QUOTA_STATE_DIR, confirmed=True)
+                _gcp_poll_once(GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR,
+                               _gcp_apply_suspension, identity_reader=_gcp_worker_identity)
+                return self.reply_json(200, {'ok': True, 'quota': _status_payload(),
+                                              'message': '本机原始 TX 账本已显式重置；其他停用原因不受影响'})
+            except PermissionError:
+                return self.reply_json(403, {'ok': False,
+                    'error': '本机保护操作权限不足；请检查节点配置文件权限'})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False, 'error': 'GCP guard operation failed: ' + type(exc).__name__})
+
         def _h_get_node_traffic_quota(self, subpath):
             """GET <prefix>node-traffic-quota：返回节点总流量限额实时配置、用量与熔断状态（仅网页会话可访问）。"""
             if not self.is_authenticated():
@@ -20159,7 +20963,17 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             # 导致 portal_has_update 恒为 False、「更新面板」按钮永远不显示。
             local_bundle = {name: _local_blob_sha(PORTAL_SELF.parent / name)
                             for name in PORTAL_BUNDLE_FILES}
-            bundle_version = portal_bundle_version(local_bundle, _remote_root_shas())
+            # A signed independent node cannot use the legacy six-file
+            # updater. Do not interpret main-branch blob differences as an
+            # authorized product release, or advertise that blocked action.
+            signed_bundle_required = any(os.path.lexists(PORTAL_SELF.parent / name)
+                                         for name in ('gcp_node', 'gcp-node-manager.json'))
+            if signed_bundle_required:
+                bundle_version = portal_bundle_version(local_bundle, {})
+                bundle_version.update(status='signed_bundle_required', has_update=False,
+                                      latest='', changed_files=[], unknown_files=[])
+            else:
+                bundle_version = portal_bundle_version(local_bundle, _remote_root_shas())
             portal_curr = bundle_version['current']
             portal_latest = bundle_version['latest']
             portal_has_update = bundle_version['has_update']
@@ -20176,6 +20990,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 'portal_latest': portal_latest,
                 'portal_has_update': portal_has_update,
                 'portal_update_status': bundle_version['status'],
+                'portal_signed_bundle_required': signed_bundle_required,
                 'portal_bundle': {
                     'files': local_bundle,
                     'status': bundle_version['status'],
@@ -21167,7 +21982,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 and not any(_c.isspace() or ord(_c) < 32 for _c in _u.strip())
             ]
             _raw_reasons = _susp.get('reasons') if isinstance(_susp, dict) else None
-            if isinstance(_raw_reasons, list) and 'local_quota' in _raw_reasons:
+            if isinstance(_raw_reasons, list) and any(_r in ('local_quota', 'gcp_quota') for _r in _raw_reasons):
                 try:
                     for _tu in TRAFFIC_SUSPEND_UNITS:
                         if _tu not in _units and _unit_active(_tu):
@@ -21178,8 +21993,11 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             _failed_units = []
             for _u in _units:
                 try:
-                    subprocess.run(['systemctl', 'stop', _u], capture_output=True, timeout=20)
-                    _stopped_units.append(_u)
+                    _stop_result = subprocess.run(['systemctl', 'stop', _u], capture_output=True, timeout=20)
+                    if _stop_result.returncode == 0:
+                        _stopped_units.append(_u)
+                    else:
+                        _failed_units.append('%s(exit=%d)' % (_u, _stop_result.returncode))
                 except Exception as _u_err:
                     _failed_units.append('%s(%s)' % (_u, type(_u_err).__name__))
             if _stopped_units:
@@ -21196,6 +22014,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
     threading.Thread(target=expiry_access_worker,name="portal-expiry-enforcer",daemon=True).start()
     threading.Thread(target=reality_iplimit_worker,name="portal-reality-iplimit",daemon=True).start()
     threading.Thread(target=node_traffic_quota_worker,name="portal-node-quota-enforcer",daemon=True).start()
+    threading.Thread(target=gcp_traffic_quota_worker,name="portal-gcp-quota-enforcer",daemon=True).start()
 
     # systemd 停止 / 重启 / 关机时先把内存里的计量落盘（2026-11-04 修）：计量每 60 秒
     # 才写一次，旧实现收到 SIGTERM 直接退出，最多丢一分钟流量；关机时 Hy2 / Xray

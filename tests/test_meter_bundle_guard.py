@@ -38,7 +38,13 @@ class MeterBundleGuardTests(unittest.TestCase):
 
     def test_terminal_upgrade_is_all_or_nothing_when_cache_is_stale(self):
         source = (ROOT / 'install.sh').read_text(encoding='utf-8')
-        start = source.index('    REPO="yys9253462-gif/hysteria2-installer"', source.index('elif [[ "$TARGET" == "portal" ]]'))
+        # Extract the production branch independently of repository spelling,
+        # then assert the independent product identity before exercising it.
+        from gcp_node.release import PRODUCT_REPOSITORY
+        branch = source.index('elif [[ "$TARGET" == "portal" ]]')
+        start = source.index('    REPO="', branch)
+        assignment = source[start:source.index('\n', start)]
+        self.assertEqual(assignment, '    REPO="' + PRODUCT_REPOSITORY + '"')
         # 此测试仅验证真实下载/校验段；事务行为由 terminal transaction 测试执行。
         end = source.index('    if [[ "$_file_ok" == "1" ]]; then', start)
         block = source[start:end]
@@ -64,6 +70,7 @@ class MeterBundleGuardTests(unittest.TestCase):
                     entries.append('{"name":"%s","sha":"%s"}' % (name, blob))
                 listing = '[' + ','.join(entries) + ']'
                 stub = '''HY2_DIR="$PWD/target"
+PRODUCT_REPO="''' + PRODUCT_REPOSITORY + '''"
 LISTING=''' + '\'' + listing + '\'' + '''
 curl() {
   local url='' dest=''
@@ -75,6 +82,11 @@ curl() {
       *) shift;;
     esac
   done
+  # The fixture must reject upstream or unrelated source repositories.
+  case "$url" in
+    "https://api.github.com/repos/${PRODUCT_REPO}/"*|"https://raw.githubusercontent.com/${PRODUCT_REPO}/"*|"https://cdn.jsdelivr.net/gh/${PRODUCT_REPO}@"*) ;;
+    *) return 9 ;;
+  esac
   if [[ "$url" == */commits/main ]]; then
     printf '{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
     return
@@ -124,6 +136,28 @@ portal_verify_blobs() { return 0; }
                                         '\n}\nportal_fetch_py "$PWD"\n', root)
                 self.assertEqual(result.returncode == 0, resolve, result.stderr)
                 self.assertEqual((root / 'pinned').exists(), resolve)
+
+    def test_generated_updater_refuses_independent_bundle_before_network(self):
+        source = (ROOT / 'install.sh').read_text(encoding='utf-8')
+        body = source.split("<<'EOUG'\n", 1)[1].split('\nEOUG', 1)[0]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / 'target'
+            target.mkdir()
+            (target / 'gcp_node').mkdir()
+            (target / 'portal.py').write_bytes(b'original')
+            script = root / 'upgrade.sh'
+            body = body.replace('HY2_DIR="/etc/hysteria"', 'HY2_DIR="$TEST_DEST"', 1)
+            # No real download or service command may be invoked in this test.
+            body = body.replace('umask 077', 'umask 077\ncurl(){ echo UNEXPECTED_NETWORK >&2; exit 99; }\nsystemctl(){ echo UNEXPECTED_SERVICE >&2; exit 99; }', 1)
+            script.write_text(body, encoding='utf-8', newline='\n')
+            result = subprocess.run([BASH, str(script), 'portal'],
+                                    env=dict(os.environ, TEST_DEST=target.as_posix()),
+                                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('签名发布包', result.stderr)
+            self.assertNotIn('UNEXPECTED_', result.stderr)
+            self.assertEqual((target / 'portal.py').read_bytes(), b'original')
 
     def test_generated_upgrade_script_syntax(self):
         source = (ROOT / 'install.sh').read_text(encoding='utf-8')

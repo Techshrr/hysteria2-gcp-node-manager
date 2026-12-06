@@ -638,13 +638,14 @@ class UninstallWireproxyOwnershipTests(unittest.TestCase):
             block = block.replace('/etc/hysteria', hy2.as_posix())
             block = block.replace('/etc/systemd/system', units.as_posix())
             block = block.replace('/etc/wireguard', wireguard.as_posix())
-            block = block.replace('/usr/local/bin/wireproxy', binary.as_posix())
-            block = block.replace('/usr/local/bin/wgcf', str(root / 'usr/local/bin/wgcf'))
+            block = block.replace('/usr/local/bin', binary.parent.as_posix())
             script = root / 'wireproxy-cleanup.sh'
             script.write_text('''#!/usr/bin/env bash
 HY2_DIR="$TEST_ROOT/etc/hysteria"
 systemctl() { :; }
-''' + block, encoding='utf-8')
+log_err() { echo "$*" >&2; }
+cleanup() {
+''' + block + '\n}\ncleanup\n', encoding='utf-8')
             subprocess.run([shutil.which('bash'), str(script)], check=True,
                            env=dict(os.environ, TEST_ROOT=str(root)))
             self.assertTrue(unit.exists())

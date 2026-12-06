@@ -78,8 +78,16 @@ fi
 
 echo
 echo "=== 2) 🔴 空闲端口不得误报 ==="
-# 用一个几乎不可能被占的高位端口做反向验证
-_free_port=45999
+# 使用实际 bind(0) 选择空闲端口，不猜测 runner 的固定高位端口。
+free_port() {
+    python3 - <<'PY'
+import socket
+with socket.socket() as s:
+    s.bind(("0.0.0.0", 0))
+    print(s.getsockname()[1])
+PY
+}
+_free_port="$(free_port)" || exit 2
 if [[ -z "$(port_owner tcp $_free_port)" ]]; then
     ok "空闲端口 $_free_port 正确报为空"
 else
@@ -104,27 +112,42 @@ chmod +x "$_tmpbin/ss"
 #占位程序写成独立文件而不是 python3 -c：内层引号嵌套极易把
 # 转义序列（如 \n）提前变成真实换行，直接把 Python 语法写崩、
 # 进程秒退、端口随之释放，于是用例测的其实是"空闲端口"→ 恒绿或恒红皆无意义。
-_hold_port=45987
-_holdscript="$(mktemp -d)/hold.py"
+_hold_port=""
+_holdwork="$(mktemp -d)" || exit 2
+_holdscript="$_holdwork/hold.py"
+_holdlog="$_holdwork/hold.log"
+_holder=""
+cleanup_holder() {
+    if [[ -n "$_holder" ]]; then
+        kill "$_holder" 2>/dev/null || true
+        wait "$_holder" 2>/dev/null || true
+    fi
+    rm -rf -- "$_tmpbin" "$_holdwork"
+}
+trap cleanup_holder EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cat > "$_holdscript" <<'PYEOF'
 import socket, sys, time
 s = socket.socket()
-s.bind(("0.0.0.0", int(sys.argv[1])))
+s.bind(("0.0.0.0", 0))
 s.listen(1)
-sys.stderr.write("held\n")
+sys.stderr.write(str(s.getsockname()[1])+"\n")
 sys.stderr.flush()
 time.sleep(60)
 PYEOF
-python3 "$_holdscript" "$_hold_port" 2>/tmp/_hold.log &
+python3 "$_holdscript" 2>"$_holdlog" &
 _holder=$!
 for _i in $(seq 1 30); do
-    grep -q held /tmp/_hold.log 2>/dev/null && break
-    sleep 0.3
+    _hold_port="$(head -n 1 "$_holdlog" 2>/dev/null || true)"
+    [[ "$_hold_port" =~ ^[0-9]+$ ]] && break
+    kill -0 "$_holder" 2>/dev/null || break
+    sleep 0.1
 done
 if ! kill -0 "$_holder" 2>/dev/null; then
     bad "占位进程已退出（测试自身问题，非被测代码问题），无法执行本用例"
-elif ! grep -q held /tmp/_hold.log 2>/dev/null; then
-    bad "未能占用测试端口 $_hold_port，本用例无法执行"
+elif ! [[ "$_hold_port" =~ ^[0-9]+$ ]]; then
+    bad "未能占用测试端口，本用例无法执行"
 else
     # 🔴 确认端口真的被占住了 —— 前提不成立就别往下测，否则测的是空气
     if [[ -z "$(ss -tln 2>/dev/null | grep ":${_hold_port} ")" ]]; then
@@ -139,9 +162,10 @@ else
         bad "port_owner() 未被正确加载，用例无法验证被测代码（测试自身问题）"
     else
     # 端口被真占着，且 ss 被屏蔽 => 只能靠 python3 兜底识别
+    _free_fallback="$(free_port)" || exit 2
     _prev_path="$PATH"; PATH="$_tmpbin:$PATH"
     who="$(port_owner tcp "$_hold_port")"
-    free_out="$(port_owner tcp 45998)"
+    free_out="$(port_owner tcp "$_free_fallback")"
     PATH="$_prev_path"
     if [[ -n "$who" ]]; then
         ok "ss 失效时仍检出 ${_hold_port} 被占（python3 兜底，报 $who）"
@@ -149,16 +173,15 @@ else
         bad "ss 失效时把「被占」误报成「空闲」—— ACME 会走上必然失败的路"
     fi
     if [[ -z "$free_out" ]]; then
-        ok "ss 失效时空闲端口 45998 仍正确报空（无误报）"
+        ok "ss 失效时空闲端口 $_free_fallback 仍正确报空（无误报）"
     else
         bad "ss 失效时把空闲端口误报为占用: $free_out"
     fi
     fi # 内层：确认端口确实被占
     fi # 函数已加载
 fi
-kill "$_holder" 2>/dev/null || true
-wait "$_holder" 2>/dev/null || true
-rm -rf "$_tmpbin" "$(dirname "$_holdscript")" /tmp/_hold.log
+cleanup_holder
+trap - EXIT INT TERM
 
 echo
 echo "=== 4) 证书复用：必须含完整链（>=2 张）==="

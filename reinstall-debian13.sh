@@ -21,12 +21,10 @@
 # 用法（Alpine 里，root 身份）
 # ---------------------------------------------------------------------------
 #
-#   # 最简单：一条命令，交互式回答两个问题（SSH 端口 / root 密码）
-#   wget -qO- https://raw.githubusercontent.com/yys9253462-gif/hysteria2-installer/main/reinstall-debian13.sh | sh
-#
-#   # 或者先下载再跑（推荐，能看内容、能存起来复用）
-#   wget -O rd13.sh https://raw.githubusercontent.com/yys9253462-gif/hysteria2-installer/main/reinstall-debian13.sh
-#   sh rd13.sh
+#   # 从独立项目已审核的固定源码取得本文件；禁止直接执行远程脚本。
+#   # 仅在明确授权、已完成离线备份的救援环境先做非破坏性检查：
+#   sh reinstall-debian13.sh --check
+#   # 经人工确认后，再使用本地已审核文件进行重装。
 #
 #   # 全自动（无人值守）
 #   PASSWORD='YourPass123' PORT=22 sh rd13.sh --yes

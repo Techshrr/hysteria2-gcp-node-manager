@@ -91,11 +91,23 @@ def _blob_sha(raw):
 
 class CiAndInstallerRateLimitFallbackTests(unittest.TestCase):
     def test_workflows_use_node24_checkout_and_pass_token_to_portal_smoke(self):
-        """工作流应升级检出组件消除弃用告警，且门户拉取冒烟步骤须注入平台令牌。"""
-        self.assertNotIn('actions/checkout@v4', TESTS_YML)
-        self.assertIn('actions/checkout@v5', TESTS_YML)
-        self.assertNotIn('actions/checkout@v4', BUILD_AWG_YML)
-        self.assertIn('actions/checkout@v5', BUILD_AWG_YML)
+        """检出组件使用已核验的 Node 24 版本提交，且冒烟步骤须注入平台令牌。"""
+        approved_checkout = 'fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09'
+        workflows = ROOT / '.github' / 'workflows'
+        for path in sorted(workflows.glob('*.yml')):
+            with self.subTest(workflow=path.name):
+                source = path.read_text(encoding='utf-8')
+                actions = re.findall(r'^\s*(?:-\s*)?uses:\s*([^\s#]+)', source, re.M)
+                self.assertTrue(actions, 'workflow has no action references')
+                checkouts = [a for a in actions if a.startswith('actions/checkout@')]
+                self.assertTrue(checkouts, 'workflow has no checkout action')
+                self.assertTrue(all(a == 'actions/checkout@' + approved_checkout for a in checkouts),
+                                'checkout must use an approved Node 24 immutable commit')
+                for action in actions:
+                    self.assertRegex(action, r'^[^@]+@[0-9a-f]{40}$')
+                self.assertEqual(len(re.findall(r'^\s*persist-credentials:\s*false\s*$', source, re.M)),
+                                 len(checkouts))
+        self.assertRegex(BUILD_AWG_YML, r'(?m)^      publish:\n(?:        [^\n]+\n)*?        default: false$')
 
         smoke_idx = TESTS_YML.index('bash tests/portal-py-fetch-smoke.sh')
         block = TESTS_YML[max(0, smoke_idx - 500):smoke_idx + 80]
