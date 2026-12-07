@@ -54,6 +54,7 @@ class ReleaseBuildTests(unittest.TestCase):
     def test_unsafe_artifact_output_rejected(self):
         parent = self.root/'output'
         parent.mkdir(mode=0o755)
+        parent.chmod(0o755)  # Set the fixture mode even under a private umask.
         with self.assertRaises(ValueError):
             write_release(self.root, self.commit, '0.1.0.dev0', parent)
         self.assertEqual(list(parent.iterdir()), [])

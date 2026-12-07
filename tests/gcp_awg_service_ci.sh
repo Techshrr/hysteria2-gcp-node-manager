@@ -415,7 +415,7 @@ PY
     ip -n "$ns_t" link set "$out_t" up
     ip -n "$ns_t" link set lo up
     ip netns exec "$ns_t" sysctl -qw net.ipv4.ip_forward=0
-    local allowed=198.51.100.2 target hook_up hook_down
+    local allowed=198.51.100.2 target hook_pre hook_up hook_down
     local -a protected=(10.200.0.2 172.16.0.2 192.168.0.2 169.254.169.254 100.64.0.2)
     for target in "$allowed" "${protected[@]}"; do
         if [[ "$target" != "$allowed" ]]; then
@@ -434,12 +434,17 @@ PY
     if ip -n "$ns_t" -4 route get 10.66.66.2 >/dev/null 2>&1; then exit 1; fi
     # Use the actual trusted product-generated hooks, only in server netns.
     [[ "$(grep -c '^PostUp = ' "$state/awg0.conf")" == 1 ]]
-    [[ "$(grep -c '^PostDown = ' "$state/awg0.conf")" == 1 ]]
+    [[ "$(grep -c '^PreUp = ' "$state/awg0.conf")" == 1 ]]
+    [[ "$(grep -c '^PostDown = ' "$state/awg0.conf")" == 2 ]]
+    hook_pre="$(sed -n 's/^PreUp = //p' "$state/awg0.conf" | sed "s/\bawg0\b/$if_s/g")"
     hook_up="$(sed -n 's/^PostUp = //p' "$state/awg0.conf" | sed "s/\bawg0\b/$if_s/g")"
     hook_down="$(sed -n 's/^PostDown = //p' "$state/awg0.conf" | sed "s/\bawg0\b/$if_s/g")"
     [[ -n "$hook_up" && -n "$hook_down" ]]
     ip netns exec "$ns_s" iptables -P FORWARD DROP
     ip netns exec "$ns_s" iptables -S FORWARD > "$lab/forward.before"
+    ip netns exec "$ns_s" iptables -S INPUT > "$lab/input.before"
+    timeout 15 ip netns exec "$ns_s" /bin/bash -ec "$hook_pre"
+    ip netns exec "$ns_s" iptables -C INPUT -i "$if_s" -m comment --comment hy2-awg-peer-input -j DROP
     ip netns exec "$ns_s" iptables -t nat -S POSTROUTING > "$lab/nat.before"
     timeout 15 ip netns exec "$ns_s" /bin/bash -ec "$hook_up" >>"$work/private.log" 2>&1
     [[ "$(ip netns exec "$ns_s" sysctl -n net.ipv4.ip_forward)" == 1 ]]
@@ -533,6 +538,8 @@ PY
     awk -v iface="$if_s" '$3=="ACCEPT" && $7==iface && $1>0 {found++} END {exit !(found==1)}' "$lab/forward.counters"
     awk '$3=="MASQUERADE" && $8=="10.66.66.0/24" && $1>0 {found++} END {exit !(found==1)}' "$lab/nat.counters"
     timeout 15 ip netns exec "$ns_s" /bin/bash -ec "$hook_down" >>"$work/private.log" 2>&1
+    ip netns exec "$ns_s" iptables -S INPUT > "$lab/input.after"
+    cmp "$lab/input.before" "$lab/input.after"
     ip netns exec "$ns_s" iptables -S FORWARD > "$lab/forward.after"
     ip netns exec "$ns_s" iptables -t nat -S POSTROUTING > "$lab/nat.after"
     cmp "$lab/forward.before" "$lab/forward.after"

@@ -121,7 +121,7 @@ GCP foundation 工作流在同仓库开发分支 PR 测试通过后，单独检�
 | `HY2_DP_TOKEN` | 同上，DuckDNS Token |
 | `HY2_LOG_LEVEL` | Hysteria 日志级别：`debug` / `info`（默认）/ `warn` / `error` |
 
-监督器固定启用完整本地包模式和多用户门户。已有节点会在安装前检查中被拒绝覆盖。
+监督器固定设置 `HY2_PRODUCT_BUNDLE_ONLY` 为 1、`HY2_NODE_MODE` 为 2、`HY2_PRESERVE_PORTAL` 为 1。已有节点会在安装前检查中被拒绝覆盖。底层维护脚本另有 `HY2_REGEN_SELF_SIGNED`（重新生成自签证书）及 `HY2_ALLOW_CUSTOM_CORE_REPLACE`（允许替换自定义核心）开关，独立安装入口不转发这两个变量。
 
 ### 用域名申请证书
 
