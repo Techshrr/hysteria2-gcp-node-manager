@@ -27,7 +27,8 @@ def load_writer():
     env = {}
     for n in TREE.body:
         if isinstance(n, ast.Assign) and any(getattr(t, 'id', '') in (
-                'PRIVATE_REJECT_RULES', 'GOST_PRIVATE_BYPASS') for t in n.targets):
+                'PRIVATE_REJECT_RULES', 'GOST_PRIVATE_BYPASS',
+                'GOST_PUBLIC_RESOLVER', 'GOST_PUBLIC_DNS') for t in n.targets):
             exec(compile(ast.Module(body=[copy.deepcopy(n)], type_ignores=[]), '<const>', 'exec'), env)
     env['gost_written_ports'] = []
     env['sys'] = __import__('sys')

@@ -86,6 +86,7 @@ class PortalUpgradeAndUnitAtomicWritesTests(unittest.TestCase):
                     'os': os,
                     'subprocess': SimpleNamespace(run=run_mock),
                     'GOST_SELFCHECK_PATH': selfcheck,
+                    'GOST_SYSTEMD_IP_DENY': portal.GOST_SYSTEMD_IP_DENY,
                     'GOST_SELFCHECK_SCRIPT': '#!/bin/sh\nexit 0\n',
                     'GOST_UNIT_CONTENT': '[Service]\nExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\nExecReload=/bin/kill -HUP $MAINPID\n',
                     '_log_ignored': lambda *a: None,

@@ -7,16 +7,18 @@ import pty
 from pathlib import Path
 import re
 import secrets
+import selectors
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 
-PIN = 'e6580f3fccce4b72e223e7f532a52a2e1a2bef4b'
-MANIFEST = '450cc12dabcc44a9bf30e571f1859c6008999766b83edaabe6d07e80bc86e625'
-BUNDLE = '5a89b6afb51901c23e7c715eaab6802fceeba8b06428269412250306232f1e2f'
+PIN = 'ce4e27c47c18db8c235b1e6e696a01d86a9bbf20'
+MANIFEST = '470995d67c774b70691e59e610da76851b27829b8d996bb22f6fd5b82d4ad6de'
+BUNDLE = '10b38420fb0b2b7010f266902394c54b34211d53027eb93351e622aeb3ab4f73'
 
 
 def require(value, message):
@@ -26,6 +28,40 @@ def require(value, message):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def interactive_entry(entry, env, choice, timeout):
+    master, slave = pty.openpty()
+    deadline = time.monotonic() + timeout
+    args = ['/bin/bash', '-c', 'bash <(cat "$1")', 'entry', str(entry)]
+    prompts = [(b'Select [0/1/2]:', choice.encode('ascii'))]
+    if choice == '1':
+        prompts.append(('请设置节点通信 API Key [回车自动生成]:'.encode(), b''))
+    output = bytearray()
+    try:
+        with subprocess.Popen(args, env=env, stdin=slave, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as proc, selectors.DefaultSelector() as ready:
+            ready.register(proc.stdout, selectors.EVENT_READ)
+            try:
+                while ready.select(max(0, deadline - time.monotonic())):
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if prompts and prompts[0][0] in output:
+                        _, answer = prompts.pop(0)
+                        os.write(master, answer + b'\n')
+                else:
+                    raise TimeoutError('interactive installation timed out; prompts pending=' + str(len(prompts)))
+                status = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        require(not prompts, 'expected interactive prompt missing')
+        return subprocess.CompletedProcess(args, status, bytes(output))
+    finally:
+        os.close(slave)
+        os.close(master)
 
 
 def main():
@@ -71,16 +107,7 @@ def main():
                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
         else:
             require(not args and choice in ('0', '1', '2', 'invalid'), 'invalid menu fixture')
-            master, slave = pty.openpty()
-            try:
-                os.write(master, (choice + '\n').encode('ascii'))
-                # Exercise the same process-substitution invocation as the README.
-                # Use the checked-out bytes, independent of raw CDN propagation.
-                result = subprocess.run(['/bin/bash', '-c', 'bash <(cat "$1")', 'entry', str(entry)],
-                                        env=env, stdin=slave, capture_output=True, timeout=timeout)
-            finally:
-                os.close(slave)
-                os.close(master)
+            result = interactive_entry(entry, env, choice, timeout)
             require(b'Select [0/1/2]:' in result.stdout, 'interactive menu did not appear')
         # Installer stdout can contain credentials; do not publish it.
         match = re.search(rb'^Private work directory: (/tmp/hy2-gcp-candidate\.[A-Za-z0-9]+)$',

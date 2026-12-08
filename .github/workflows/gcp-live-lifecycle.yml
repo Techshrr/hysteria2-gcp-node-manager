@@ -1,0 +1,112 @@
+name: Isolated signed node lifecycle
+
+on:
+  push:
+    branches:
+      - feat/gcp-accounting-foundation
+    paths:
+      - 'gcp_node/**'
+      - 'install.sh'
+      - 'awgctl.sh'
+      - 'portal.py'
+      - 'portal_assets.py'
+      - 'usage-meter-*.py'
+      - 'tests/**'
+      - '.github/workflows/gcp-live-lifecycle.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  real-lifecycle:
+    name: Signed node acceptance (${{ matrix.mode }} / ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [lifecycle, fresh-current, gost-security, xray-security, singbox-security]
+        arch: [amd64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - mode: lifecycle
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout immutable development source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm native host architecture and prerequisites
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          case "$(uname -m)/$EXPECTED_ARCH" in
+            x86_64/amd64|aarch64/arm64) ;;
+            *) echo "Native architecture mismatch" >&2; exit 1 ;;
+          esac
+          test -d /run/systemd/system
+          for tool in python3 openssl nft ip ss curl systemctl; do
+            command -v "$tool" >/dev/null
+          done
+          echo "PASS native $EXPECTED_ARCH runner prerequisites"
+
+      - name: Native ARM64 WARP dependency and real isolated transport
+        if: matrix.arch == 'arm64'
+        run: |
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            /usr/bin/python3 -I -B "$PWD/tests/gcp_warp_transport_ci.py" --expected-arch arm64 --native-only
+
+      - name: Build and sign two real source releases with disposable test key
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -m 700 "$work/builds"
+          if [[ '${{ matrix.mode }}' == xray-security ]]; then
+            # Standard library only; no toolchain or module downloads.
+            GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 \
+              go build -trimpath -o "$work/reality-tls-fixture" tests/reality_tls_fixture.go
+          fi
+          browser_user="$(id -un)"
+          chrome=''
+          chromedriver=''
+          if [[ '${{ matrix.mode }}' == fresh-current ]]; then
+            chrome="$(command -v google-chrome)"
+            chromedriver="$(command -v chromedriver)"
+            "$chrome" --version
+            "$chromedriver" --version
+          fi
+          version="$(python3 -c 'from gcp_node.release import PRODUCT_VERSION; print(PRODUCT_VERSION)')"
+          # This fixed previous development commit contains the full signed
+          # product, but predates the customer migration apply transaction.
+          previous=e65904ba30099fccb9f63fe652a15e92887949ca
+          old="$(python3 -m gcp_node.release_build --repo . --commit "$previous" --version "$version" --parent "$work/builds")"
+          new="$(python3 -m gcp_node.release_build --repo . --commit "$(git rev-parse HEAD)" --version "$version" --parent "$work/builds")"
+          openssl genpkey -algorithm ED25519 -out "$work/test-key.pem"
+          openssl pkey -in "$work/test-key.pem" -pubout -outform DER -out "$work/public.der"
+          for artifact in "$old" "$new"; do
+            openssl pkeyutl -sign -inkey "$work/test-key.pem" -rawin -in "$artifact/manifest.json" -out "$artifact/manifest.sig"
+          done
+          rm -f "$work/test-key.pem"
+          # Only a dedicated GitHub-hosted runner is authorized. The test
+          # creates an ingress fence before installing any network service.
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            HY2_CI_EXPECTED_ARCH="${{ matrix.arch }}" \
+            HY2_CI_REALITY_TLS_FIXTURE="$work/reality-tls-fixture" \
+            HY2_CI_BROWSER_USER="$browser_user" HY2_CI_CHROME="$chrome" \
+            HY2_CI_CHROMEDRIVER="$chromedriver" \
+            /usr/bin/python3 -I -B "$PWD/tests/gcp_live_lifecycle_ci.py" \
+            "$PWD" "$old" "$new" "$work/public.der" "$version" "${{ matrix.mode }}"

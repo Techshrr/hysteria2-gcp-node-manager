@@ -1,4 +1,4 @@
-"""Offline failure injection for portal_ensure_py's six-file publication."""
+"""Offline failure injection for complete portal and GCP package publication."""
 
 import os
 from pathlib import Path
@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "install.sh").read_text(encoding="utf-8")
 BASH = shutil.which("bash") or r"C:\Program Files\Git\bin\bash.exe"
 FILES = sum((re.search(r'^' + name + r'="(.*)"$', SOURCE, re.M).group(1).split()
-             for name in ("PORTAL_FILES", "METER_FILES")), [])
+             for name in ("PORTAL_FILES", "METER_FILES", "GCP_FILES")), [])
 
 
 def function(name):
@@ -34,6 +34,7 @@ def fixture(directory, version):
             text += 'SCRIPT = r"fixture"\n'
         if name.startswith(("usage-meter-core-", "usage-meter-runtime-")):
             text += 'ACCOUNTING_REVISION = "2026-10-12-real-usage-v2"\n'
+        (directory / name).parent.mkdir(parents=True, exist_ok=True)
         (directory / name).write_text(text, encoding="utf-8")
         (directory / name).chmod(0o600 if index % 2 else 0o640)
 
@@ -80,7 +81,8 @@ real_replace = os.replace
 count = 0
 def replace(src, dst):
     global count
-    if os.path.basename(str(dst)) in os.environ["BUNDLE_FILES"].split():
+    rel = os.path.relpath(str(dst), os.environ["DEST"]).replace(os.sep, "/")
+    if rel in os.environ["BUNDLE_FILES"].split():
         count += 1
         if kind == "replace" and count == fail_at:
             raise OSError("injected publication failure")
@@ -119,7 +121,7 @@ exec(compile(code, "bundle-transaction", "exec"))
                 " if [[ \"$CORRUPT_STAGE\" == 1 && \"$install_count\" == 2 ]]; then printf 'def broken(:' > \"${@: -1}\"; fi\n"
                 "}\n"
                 + "\n".join(re.search(r'^' + name + r'=".*"$', SOURCE, re.M).group(0)
-                              for name in ("PORTAL_FILES", "METER_FILES")) + "\n"
+                              for name in ("PORTAL_FILES", "METER_FILES", "GCP_FILES")) + "\n"
                 + function("portal_files_ok") + "\n" + function("portal_ensure_py") + "\n"
                 + function("portal_write_meter_config") + "\n"
                 + function("traffic_stats_secret") + "\n"

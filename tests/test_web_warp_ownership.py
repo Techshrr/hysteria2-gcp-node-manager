@@ -8,6 +8,7 @@
 这里只执行脚本开头的环境检查与归属检查（到写标记为止），路径全部重定向到临时目录，
 不下载、不安装、不碰 systemd。
 """
+import os
 import re
 import shutil
 import subprocess
@@ -90,6 +91,39 @@ class WebWarpOwnershipTests(unittest.TestCase):
         result, marker = self.run_guard(setup)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(marker)
+
+
+    def test_unsafe_evidence_and_unowned_watchdog_are_rejected(self):
+        for kind in ('marker-directory', 'marker-hardlink', 'marker-writable',
+                     'unit-fifo', 'watchdog-symlink', 'watchdog-unowned',
+                     'unsafe-owner-directory'):
+            with self.subTest(kind=kind):
+                def setup(root):
+                    marker = root / 'etc/hysteria/.hy2-warp-owned'
+                    unit = root / 'etc/systemd/system/wireproxy.service'
+                    watchdog = root / 'usr/local/bin/hy2-warp-watchdog.sh'
+                    if kind == 'marker-directory':
+                        marker.mkdir()
+                    elif kind == 'marker-hardlink':
+                        other = root / 'other'
+                        other.write_text('foreign')
+                        os.link(other, marker)
+                    elif kind == 'marker-writable':
+                        marker.write_text('')
+                        marker.chmod(0o666)
+                    elif kind == 'unit-fifo':
+                        os.mkfifo(unit)
+                    elif kind == 'watchdog-symlink':
+                        watchdog.symlink_to(root / 'absent')
+                    elif kind == 'watchdog-unowned':
+                        watchdog.write_text('foreign')
+                    else:
+                        marker.parent.chmod(0o777)
+                result, marker = self.run_guard(setup)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('GUARD-PASSED', result.stdout)
+                if not kind.startswith('marker-'):
+                    self.assertFalse(marker)
 
     def test_uninstall_recognises_what_the_web_install_writes(self):
         """网页脚本写出的 unit 与 wp.conf 必须带卸载认的那两行。"""

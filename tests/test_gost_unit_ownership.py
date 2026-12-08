@@ -66,13 +66,14 @@ class GostSelfcheckTests(unittest.TestCase):
         run = mock.Mock()
         env = load({'Path': fake_path, 'subprocess': mock.Mock(run=run), 'os': portal.os,
                     'GOST_SELFCHECK_PATH': selfcheck, 'GOST_SELFCHECK_SCRIPT': '#!/bin/sh\nexit 0\n',
-                    'GOST_UNIT_CONTENT': 'NEW UNIT', '_log_ignored': lambda *a: None},
+                    'GOST_UNIT_CONTENT': 'NEW UNIT', 'GOST_SYSTEMD_IP_DENY': portal.GOST_SYSTEMD_IP_DENY, '_log_ignored': lambda *a: None},
                    names=('gost_owned', 'ensure_gost_unit', 'write_gost_selfcheck'))
         return env, unit, run
 
     def current_unit(self, selfcheck):
         return ('[Service]\nExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
-                'ExecReload=/bin/kill -HUP $MAINPID\nExecStartPost=%s\n' % selfcheck.as_posix())
+                'ExecReload=/bin/kill -HUP $MAINPID\nExecStartPost=%s\n'
+                'IPAddressDeny=' + ' '.join(portal.PRIVATE_REJECT_RULES) + '\n') % selfcheck.as_posix()
 
     def test_a_deleted_selfcheck_is_put_back_for_a_current_unit(self):
         with tempfile.TemporaryDirectory() as d:
@@ -84,6 +85,18 @@ class GostSelfcheckTests(unittest.TestCase):
             self.assertTrue(selfcheck.is_file(), '自检脚本没被补回，gost 下次启动必然失败')
             self.assertEqual(unit.read_text(encoding='utf-8'), text)
             run.assert_not_called()
+
+    def test_owned_legacy_unit_is_upgraded_when_private_ip_filter_is_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            selfcheck = root / 'lib' / 'hy2-gost-selfcheck'
+            old = ('[Service]\nExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
+                   'ExecReload=/bin/kill -HUP $MAINPID\nExecStartPost=%s\n' % selfcheck.as_posix())
+            env, unit, run = self.env_for(root, selfcheck, old)
+            env['ensure_gost_unit']()
+            self.assertEqual(unit.read_text(encoding='utf-8'), 'NEW UNIT')
+            self.assertTrue(any(call.args[0][:2] == ['systemctl', 'daemon-reload']
+                                for call in run.call_args_list))
 
     def test_unit_is_not_switched_to_a_selfcheck_that_could_not_be_written(self):
         with tempfile.TemporaryDirectory() as d:

@@ -12,6 +12,7 @@
      traffic-speed 摘要并入、低权限 /api/v1 不可达、CLI 状态合并保护（merge_cli_owned_state / refresh / adopt）；
   9. 前端渲染、登录页零泄漏、CSP 哈希、无裸花括号、无内联事件，以及 Node 执行真实 portal.SCRIPT 交互验收。
 """
+from contextlib import nullcontext
 import ast
 import base64
 import copy
@@ -63,7 +64,7 @@ def _extract_serve_closure(names, extra_ns):
     mod = ast.Module(body=nodes, type_ignores=[])
     ast.fix_missing_locations(mod)
     ns = dict(portal.__dict__)
-    ns.update(extra_ns)
+    ns.update(extra_ns, _resume_lock=lambda *a, **kw: nullcontext())
     exec(compile(mod, '<serve-node-quota-test>', 'exec'), ns)
     return ns
 
@@ -83,6 +84,28 @@ def _extract_handler_method(name, extra_ns):
 
 class NodeQuotaPureEngineTests(unittest.TestCase):
     """纯函数计量引擎：三口径、重启、回绕、删用户、短月钳制、累计模式与损坏数据防御。"""
+
+    def test_incomplete_proc_sample_preserves_last_complete_baseline(self):
+        def row(name, tx):
+            return f'{name}: 10 0 0 0 0 0 0 0 {tx} 0 0 0 0 0 0 0\n'
+
+        snapshots = [
+            io.StringIO(row('eth0', 8000) + row('eth1', 2000)),
+            OSError('temporarily unavailable'),
+            io.StringIO(row('eth0', 8010)),
+            io.StringIO(row('eth0', 8015) + row('eth1', 2005)),
+        ]
+        collector = _extract_serve_closure(['node_traffic_counters'], {
+            'node_default_ifaces': lambda: ['eth0', 'eth1'],
+            'open': mock.Mock(side_effect=snapshots),
+            'Path': lambda _: SimpleNamespace(read_text=lambda **kwargs: 'boot-a'),
+        })['node_traffic_counters']
+        q = portal.default_node_traffic_quota()
+        q.update(enabled=True, mode='iface_tx', reset_mode='cumulative', limit_bytes=1000)
+        for i, expected_used in enumerate([0, 0, 0, 20]):
+            q, event = portal.advance_node_traffic_quota(q, collector(), {}, 1700000000 + i)
+            self.assertEqual(q['used_bytes'], expected_used)
+            self.assertFalse(event['over_limit'])
 
     def test_three_modes_and_first_baseline_never_self_locks(self):
         """首次启用网卡口径仅建基线（增量=0），绝不把机器开机历史大流量直接当成当前周期自锁。"""
@@ -634,9 +657,9 @@ class HardTripAntiReviveAndReasonsCoexistenceTests(unittest.TestCase):
 
     def test_worker_has_5s_interval_and_immortal_guard_without_swallowing_exit_signals(self):
         """守护线程源码必须每 5 秒轮询、永生兜底 BaseException，且显式透传 SystemExit/KeyboardInterrupt。"""
-        start = PORTAL_SRC.index('    def node_traffic_quota_worker():')
-        end = PORTAL_SRC.index('        # 每个来源使用实际采样间隔计算速率', start)
-        body = PORTAL_SRC[start:end]
+        node = next(n for n in ast.walk(PORTAL_TREE)
+                    if isinstance(n, ast.FunctionDef) and n.name == 'node_traffic_quota_worker')
+        body = ast.get_source_segment(PORTAL_SRC, node)
         self.assertIn('time.sleep(5)', body)
         self.assertIn('except (SystemExit, KeyboardInterrupt):', body)
         self.assertIn('except BaseException as exc:', body)

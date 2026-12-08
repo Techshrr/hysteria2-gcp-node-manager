@@ -1,0 +1,27 @@
+name: Ordinary node TX and guest reboot
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/gcp-accounting-foundation]
+    paths:
+      - 'portal.py'
+      - 'install.sh'
+      - 'gcp_node/**'
+      - 'tests/node_quota_guest_ci.py'
+      - 'tests/node-quota-reboot.sh'
+      - '.github/workflows/node-quota-reboot.yml'
+permissions:
+  contents: read
+jobs:
+  quota-reboot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Create a disposable QEMU guest and check its signed installation
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ubuntu-cloudimage-keyring
+          bash tests/node-quota-reboot.sh

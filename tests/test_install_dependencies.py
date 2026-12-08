@@ -21,6 +21,21 @@ def fn(name):
 
 @unittest.skipUnless(BASH, 'requires bash')
 class InstallDependenciesTests(unittest.TestCase):
+    def test_missing_nft_blocks_only_core_installation(self):
+        with tempfile.TemporaryDirectory() as td:
+            script = '\n'.join([
+                'log_step() { :; }; log_warn() { :; }; log_err() { echo "$*"; }',
+                'command() { case "$2" in curl|jq|openssl|python3) return 0;; *) return 1;; esac; }',
+                fn('install_dependencies').replace('/usr/sbin/nft', td + '/nft'),
+                'install_dependencies core; echo "CORE=$?"',
+                'install_dependencies; echo "OTHER=$?"',
+            ])
+            out = subprocess.run([BASH, '-c', script], capture_output=True,
+                                 text=True, timeout=10).stdout
+        self.assertIn('CORE=1', out)
+        self.assertIn('nftables', out)
+        self.assertIn('OTHER=0', out)
+
     def test_missing_optional_package_does_not_block_critical_ones(self):
         with tempfile.TemporaryDirectory() as td:
             script = '\n'.join([

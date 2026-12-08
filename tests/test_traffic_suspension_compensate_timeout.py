@@ -1,5 +1,6 @@
 """回归测试：_set_traffic_suspension 保存失败补偿必须隔离超时异常不跳过其余服务，且补偿启动前先 reset-failed、跳过已退役服务。"""
 
+from contextlib import nullcontext
 import copy
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import portal  # noqa: E402
 
 
 def _extract_set_traffic_suspension(ns):
+    ns['_resume_lock'] = lambda *a, **kw: nullcontext()
     src = (ROOT / 'portal.py').read_text(encoding='utf-8')
     start = src.index('    def _set_traffic_suspension(suspend):')
     end = src.index('    # 计量每 5 秒对每个来源采样一次', start)

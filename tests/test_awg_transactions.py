@@ -42,6 +42,43 @@ mkdir -p "$AWG_DIR" "$(dirname "$AWG_SERVICE")" "$(dirname "$AWG_BIN")"
                                   capture_output=True, timeout=20,
                                   encoding='utf-8', errors='replace')
 
+    def test_peer_host_guard_is_installed_before_up_and_removed_after_down(self):
+        result = self.run_shell(r'''
+require_jq() { :; }
+version_line() { echo 2; }
+detect_wan_iface() { echo eth0; }
+meta_get() {
+    case "$1" in
+        port) echo 51888 ;;
+        server_private_key) echo fixture ;;
+    esac
+}
+render_server_config
+installed=0
+iptables() {
+    [[ "$1" != -w ]] || shift
+    [[ "$2" == INPUT ]] || return 0
+    local op="$1"
+    shift 2
+    [[ "$*" == '-i awg0 -m comment --comment hy2-awg-peer-input -j DROP' ]] || return 2
+    case "$op" in
+        -C) [[ "$installed" == 1 ]] ;;
+        -I) [[ "$installed" == 0 ]] && installed=1 ;;
+        -D) [[ "$installed" == 1 ]] && installed=0 ;;
+        *) return 2 ;;
+    esac
+}
+up=$(sed -n 's/^PreUp = //p' "$AWG_CONFIG")
+down=$(sed -n 's/^PostDown = //p' "$AWG_CONFIG")
+eval "$down"
+eval "$up"
+[[ "$installed" == 1 ]]
+eval "$up"
+eval "$down"
+[[ "$installed" == 0 ]]
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_resync_that_fails_to_start_restores_the_working_config(self):
         """resync 写出起不来的配置时要回到旧配置（2026-11-03 修）。
 
@@ -140,6 +177,51 @@ systemctl start "$AWG_SERVICE_NAME"
 awg_transaction_restore
 [[ "$STATE_ACTIVE" == inactive && "$STATE_ENABLED" == disabled ]]
 [[ ! -e "$AWG_SERVICE" ]]
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_fresh_rollback_removes_version_before_new_directory(self):
+        result = self.run_shell(r'''
+rmdir "$AWG_DIR"
+systemctl() {
+    case "$*" in
+        'is-active amneziawg-server') echo inactive; return 3 ;;
+        'is-enabled amneziawg-server') echo not-found; return 1 ;;
+        *) return 0 ;;
+    esac
+}
+awg_transaction_snapshot
+mkdir -p "$AWG_DIR"
+for path in "$AWG_META_FILE" "$AWG_CONFIG" "$AWG_PEERS_FILE" "$AWG_SERVICE" \
+            "$AWG_VERSION_FILE" "$AWG_GO_BIN" "$AWG_BIN" "$AWG_QUICK_BIN"; do
+    printf fixture > "$path"
+done
+awg_transaction_restore
+[[ ! -e "$AWG_DIR" && -z "$AWG_TRANSACTION_DIR" ]]
+for path in "$AWG_SERVICE" "$AWG_GO_BIN" "$AWG_BIN" "$AWG_QUICK_BIN"; do
+    [[ ! -e "$path" ]]
+done
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_fresh_rollback_retains_unknown_files_and_reports_incomplete(self):
+        result = self.run_shell(r'''
+rmdir "$AWG_DIR"
+systemctl() {
+    case "$*" in
+        'is-active amneziawg-server') echo inactive; return 3 ;;
+        'is-enabled amneziawg-server') echo not-found; return 1 ;;
+        *) return 0 ;;
+    esac
+}
+awg_transaction_snapshot
+mkdir -p "$AWG_DIR"
+printf fixture > "$AWG_VERSION_FILE"
+printf keep > "$AWG_DIR/untracked"
+if awg_transaction_restore; then exit 1; fi
+[[ ! -e "$AWG_VERSION_FILE" && "$(cat "$AWG_DIR/untracked")" == keep ]]
+[[ -d "$AWG_TRANSACTION_DIR" ]]
+awg_transaction_finish
 ''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

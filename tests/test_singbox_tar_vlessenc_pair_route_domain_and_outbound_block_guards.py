@@ -103,6 +103,69 @@ class SingboxVlessencRouteAndOutboundBlockGuardTests(unittest.TestCase):
             self.assertFalse(ok2)
             self.assertIn("不允许", msg2, f"含 FIFO 特殊文件的包必须被拒，实际: {msg2}")
 
+    def test_singbox_reviewed_fallback_requires_digest_and_exact_version(self):
+        tag = portal.SINGBOX_FALLBACK_TAG
+        ver = tag.lstrip('v')
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w:gz') as tf:
+            entry = tarfile.TarInfo('sing-box-' + ver + '-linux-amd64/sing-box')
+            entry.size = 4
+            tf.addfile(entry, io.BytesIO(b'ELF!'))
+        payload = buf.getvalue()
+        digest = hashlib.sha256(payload).hexdigest()
+        expected_version = tuple(map(int, ver.split('.')))
+        official = 'https://github.com/SagerNet/sing-box/releases/download/' + tag + '/sing-box-' + ver + '-linux-amd64.tar.gz'
+        for case, blob, version, succeeds in (
+            ('verified', payload, expected_version, True),
+            ('wrong digest', payload + b'corrupt', expected_version, False),
+            ('wrong version', payload, (1, 12, 0), False),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                target = Path(td) / 'sing-box'
+                def fetch(req, timeout=15):
+                    if req.full_url.startswith('https://api.github.com/'):
+                        raise portal.urllib.error.HTTPError(req.full_url, 429, 'rate limited', {}, None)
+                    self.assertIn(req.full_url, (official, 'https://ghfast.top/' + official))
+                    return _FakeResponse(blob)
+                with (
+                    mock.patch.object(portal, 'SINGBOX_FALLBACK_SHA256', {'amd64': digest}),
+                    mock.patch.object(portal, '_singbox_version', side_effect=lambda *args: version if args else None),
+                    mock.patch.object(portal.platform, 'machine', return_value='x86_64'),
+                    mock.patch.object(portal.urllib.request, 'urlopen', side_effect=fetch),
+                    mock.patch.object(portal, 'ANYTLS_BINARY', str(target)),
+                ):
+                    ok, msg = portal.install_singbox()
+                self.assertEqual(ok, succeeds, msg)
+                self.assertEqual(target.exists(), succeeds)
+                self.assertEqual(list(Path(td).glob('*.new.*')), [])
+                if succeeds:
+                    self.assertIn('固定版本', msg)
+                    self.assertEqual(target.read_bytes(), b'ELF!')
+
+    def test_singbox_bad_metadata_never_uses_availability_fallback(self):
+        cases = (
+            _FakeResponse(b'{"tag_name":"v1.14.7","assets":[]}'),
+            _FakeResponse(b'not JSON'),
+            portal.urllib.error.HTTPError('https://api.github.com/', 404, 'missing', {}, None),
+            portal.urllib.error.URLError(portal.ssl.SSLError('verification failure')),
+        )
+        for case in cases:
+            with self.subTest(case=type(case).__name__):
+                def fetch(req, timeout=15):
+                    if isinstance(case, Exception):
+                        raise case
+                    return case
+                with (
+                    mock.patch.object(portal, '_singbox_version', return_value=None),
+                    mock.patch.object(portal.platform, 'machine', return_value='x86_64'),
+                    mock.patch.object(portal.urllib.request, 'urlopen', side_effect=fetch) as opener,
+                    mock.patch.object(portal, '_singbox_fallback_release') as fallback,
+                ):
+                    ok, _ = portal.install_singbox()
+                self.assertFalse(ok)
+                fallback.assert_not_called()
+                self.assertEqual(opener.call_count, 1)
+
     def test_generate_vless_encryption_pair_validates_binary_and_encryption_format(self):
         """generate_vless_encryption_pair 必须拒非法 binary 与畸形 encryption，并将执行异常转为 RuntimeError。"""
         with self.assertRaises(RuntimeError):

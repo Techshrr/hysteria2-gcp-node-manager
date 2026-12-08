@@ -1,4 +1,5 @@
 """回归测试：整机停用恢复 reset-failed 超时隔离、自更新脚本端口/等待界限校验及出站纯 ASCII 端口校验。"""
+from contextlib import nullcontext
 import ast
 import copy
 import subprocess
@@ -21,6 +22,7 @@ def _extract_set_traffic_suspension(data, save_data):
     )
     env = dict(
         portal.__dict__,
+        _resume_lock=lambda *a, **kw: nullcontext(),
         data=data,
         data_lock=threading.RLock(),
         save_data=save_data,

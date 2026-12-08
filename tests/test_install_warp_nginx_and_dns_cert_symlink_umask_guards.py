@@ -41,7 +41,9 @@ class InstallWarpNginxAndDnsCertSymlinkUmaskGuardsTests(unittest.TestCase):
         self.assertIn('_wp_unit_tmp="$(umask 077; mktemp "/etc/systemd/system/wireproxy.service.XXXXXX")"', fn)
         self.assertIn('_wd_svc_tmp="$(umask 077; mktemp "/etc/systemd/system/hy2-warp-watchdog.service.XXXXXX")"', fn)
         self.assertIn('_wd_tmr_tmp="$(umask 077; mktemp "/etc/systemd/system/hy2-warp-watchdog.timer.XXXXXX")"', fn)
-        self.assertIn('--max-filesize 65536 https://api4.ipify.org', fn)
+        self.assertIn('--max-filesize 65536 https://www.cloudflare.com/cdn-cgi/trace', fn)
+        self.assertIn("--noproxy ''", fn)
+        self.assertIn('warp_confirm_transport "$WARP_SOCKS_ADDR"', fn)
 
     def test_setup_cert_via_nginx_and_dns_api_guard_symlinks_and_key_chmod(self):
         """setup_cert_via_nginx 与 setup_cert_via_dns_api 须拒绝悬空/普通符号链接目标，且 Nginx 私钥 chmod 600 失败须中止。"""

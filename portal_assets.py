@@ -436,6 +436,51 @@ footer{display:flex;justify-content:space-between;margin-top:32px;color:#879996;
 @media(max-width: 600px) { .awg-add-form { flex-direction: column; } .awg-add-form .awg-input { width: 100%; } }
 
 /* ===== 节点总流量限额与自动硬熔断卡片（门户 2.78） ===== */
+
+/* ===== GCP Standard Tier 本机出站保护 ===== */
+.gcp-quota-card { background: linear-gradient(180deg, #fbfdff 0%, #f5f9fd 100%); border: 1px solid #d7e4ef; border-left: 4px solid #4285f4; border-radius: 14px; padding: 14px 18px; margin: 0 0 16px; }
+.gcp-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.gcp-head-copy { min-width: 0; flex: 1; }
+.gcp-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.gcp-title-row h3 { margin: 0; color: var(--ink); font-size: 14.5px; font-weight: 800; }
+.gcp-head-copy > p { margin: 4px 0 0; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.gcp-pill { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 999px; padding: 3px 9px; color: var(--muted); background: #f1f5f9; font-size: 11px; font-weight: 750; white-space: nowrap; }
+.gcp-pill.ok { color: #087443; background: #eaf8f0; border-color: #b8e4ca; }
+.gcp-pill.warn { color: #9a5b08; background: #fff7e8; border-color: #f2d59d; }
+.gcp-pill.danger { color: #a52222; background: #fff0ef; border-color: #efc1bd; }
+.gcp-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; margin-top: 13px; }
+.gcp-stat { min-width: 0; padding: 9px 11px; background: #fff; border: 1px solid #e1eaf1; border-radius: 10px; }
+.gcp-stat span { display: block; color: var(--muted); font-size: 10.5px; line-height: 1.4; }
+.gcp-stat strong { display: block; margin-top: 3px; color: var(--ink); font: 800 15px/1.3 ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }
+.gcp-progress-track { height: 7px; margin-top: 10px; background: #e5edf4; border-radius: 999px; overflow: hidden; }
+.gcp-progress-fill { width: 0; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #4285f4, #34a853); transition: width .25s ease, background .2s ease; }
+.gcp-progress-fill.warn { background: linear-gradient(90deg, #f59e0b, #d97706); }
+.gcp-progress-fill.danger { background: linear-gradient(90deg, #ef4444, #dc2626); }
+.gcp-meta { margin-top: 9px; color: var(--muted); font-size: 11.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.gcp-settings { margin-top: 12px; border-top: 1px solid #dce7f0; padding-top: 10px; }
+.gcp-settings > summary { color: #315f8d; cursor: pointer; font-size: 12px; font-weight: 750; list-style-position: inside; }
+.gcp-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; margin-top: 12px; }
+.gcp-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.gcp-field label { color: var(--ink); font-size: 12px; font-weight: 700; }
+.gcp-field input { width: 100%; min-width: 0; height: 39px; padding: 0 11px; border: 1px solid var(--line); border-radius: 9px; color: var(--ink); background: #fff; font-size: 13px; box-sizing: border-box; }
+.gcp-field input:focus { outline: 2px solid rgba(66,133,244,.16); border-color: #4285f4; }
+.gcp-field small { color: var(--muted); font-size: 10.5px; line-height: 1.45; }
+.gcp-warning { margin: 12px 0 0; padding: 9px 11px; border: 1px solid #f0d7a8; border-radius: 9px; background: #fffaf0; color: #81520c; font-size: 11px; line-height: 1.55; }
+.gcp-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.gcp-actions button:disabled { opacity: .55; cursor: not-allowed; }
+.gcp-msg { margin-top: 9px; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.gcp-msg:empty { display: none; }
+.gcp-msg.ok { color: #087443; font-weight: 650; }
+.gcp-msg.err { color: #b42318; font-weight: 650; }
+@media(max-width: 760px) {
+  .gcp-quota-card { padding: 13px 14px; }
+  .gcp-head { flex-direction: column; align-items: stretch; }
+  .gcp-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .gcp-form-grid { grid-template-columns: 1fr; }
+  .gcp-actions { display: grid; grid-template-columns: 1fr 1fr; }
+  .gcp-actions button { min-height: 38px; }
+}
+
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .quota-alert-banner { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; margin: 0 0 18px; padding: 14px 18px; border-radius: 14px; background: #fff1f0; border: 1.5px solid #f5b8b4; color: #8c1d18; box-shadow: 0 6px 18px rgba(207, 60, 60, 0.12); }
 .quota-alert-body { flex: 1; min-width: 220px; }
@@ -3389,12 +3434,16 @@ async function checkVersions(force = false) {
     }
 
     // 面板展示
-    portalVerDisplay.textContent = json.portal_update_status === 'unknown'
-      ? json.portal_current + '（整包检测不完整，无法确认是否最新）'
-      : fmtVer(json.portal_current, json.portal_latest, json.portal_has_update, true);
+    const signedPortal = json.portal_signed_bundle_required === true ||
+      json.portal_update_status === 'signed_bundle_required';
+    portalVerDisplay.textContent = signedPortal
+      ? (json.portal_current || '未知') + '（完整签名发布包 · 禁止旧版在线更新）'
+      : (json.portal_update_status === 'unknown'
+        ? json.portal_current + '（整包检测不完整，无法确认是否最新）'
+        : fmtVer(json.portal_current, json.portal_latest, json.portal_has_update, true));
     if (btnUpdatePortal) {
-      btnUpdatePortal.style.display = json.portal_has_update ? 'inline-flex' : 'none';
-      btnUpdatePortal.onclick = () => doUpgrade('portal');
+      btnUpdatePortal.style.display = !signedPortal && json.portal_has_update ? 'inline-flex' : 'none';
+      btnUpdatePortal.onclick = signedPortal ? null : () => doUpgrade('portal');
     }
 
     // AmneziaWG 引擎展示
@@ -5007,6 +5056,306 @@ if (nqEls.btnReset) {
 }
 
 loadNodeQuota(true);
+
+// ============================================================================
+// GCP Standard Tier 本机原始 TX 出站保护
+// ============================================================================
+const gcpEls = {
+  pill: document.getElementById('gcp-status-pill'),
+  used: document.getElementById('gcp-used'),
+  limit: document.getElementById('gcp-limit'),
+  remaining: document.getElementById('gcp-remaining'),
+  tier: document.getElementById('gcp-tier'),
+  meta: document.getElementById('gcp-meta'),
+  progress: document.getElementById('gcp-progress-bar'),
+  interfaces: document.getElementById('gcp-interfaces'),
+  limitGiB: document.getElementById('gcp-limit-gib'),
+  googleEstimate: document.getElementById('gcp-google-estimate'),
+  googleUsage: document.getElementById('gcp-google-usage'),
+  msg: document.getElementById('gcp-msg'),
+  refresh: document.getElementById('btn-gcp-refresh'),
+  check: document.getElementById('btn-gcp-check'),
+  enable: document.getElementById('btn-gcp-enable'),
+  disable: document.getElementById('btn-gcp-disable'),
+  reset: document.getElementById('btn-gcp-reset'),
+  rename: document.getElementById('btn-gcp-rename'),
+};
+
+let gcpLimitDirty = false;
+let gcpEstimateDirty = false;
+if (gcpEls.googleEstimate) gcpEls.googleEstimate.addEventListener('change', () => { gcpEstimateDirty = true; });
+let gcpCanEnable = false;
+let gcpRename = null;
+if (gcpEls.limitGiB) gcpEls.limitGiB.addEventListener('input', () => { gcpLimitDirty = true; });
+
+function gcpFmtBytes(value) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—';
+  const n = Math.max(0, Number(value));
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let v = n, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return (i === 0 ? String(Math.round(v)) : v.toFixed(2)) + ' ' + units[i];
+}
+
+function gcpSetMsg(message, kind) {
+  if (!gcpEls.msg) return;
+  gcpEls.msg.textContent = message || '';
+  gcpEls.msg.className = 'gcp-msg' + (kind ? (' ' + kind) : '');
+}
+
+function renderGcpQuota(q) {
+  if (!q || typeof q !== 'object') return;
+  const enabled = q.enabled === true;
+  const tripped = q.tripped === true || q.suspended === true;
+  const uncertain = q.uncertain === true || q.status === 'state_error' || q.status === 'baseline_required';
+  const used = q.used_bytes;
+  const limit = q.limit_bytes;
+  const remaining = q.remaining_bytes;
+  const pct = Number.isFinite(Number(q.percent)) ? Math.max(0, Math.min(100, Number(q.percent))) : 0;
+  if (gcpEls.used) gcpEls.used.textContent = gcpFmtBytes(used);
+  if (gcpEls.limit) gcpEls.limit.textContent = gcpFmtBytes(limit);
+  if (gcpEls.remaining) gcpEls.remaining.textContent = gcpFmtBytes(remaining);
+  if (gcpEls.tier) gcpEls.tier.textContent = q.network_tier === 'STANDARD' ? 'STANDARD（本机记录）' : (q.network_tier || '未确认');
+  if (gcpEls.progress) {
+    gcpEls.progress.style.width = (enabled && used !== null ? pct : 0) + '%';
+    gcpEls.progress.className = 'gcp-progress-fill' + (tripped ? ' danger' : (pct >= 80 ? ' warn' : ''));
+  }
+  if (gcpEls.pill) {
+    if (tripped) {
+      gcpEls.pill.textContent = q.suspended === true ? '已记录停服原因' : (uncertain ? '证据不足 · 禁止启动' : '已达保护限额');
+      gcpEls.pill.className = 'gcp-pill danger';
+    } else if (uncertain) {
+      gcpEls.pill.textContent = '状态不确定';
+      gcpEls.pill.className = 'gcp-pill warn';
+    } else if (enabled) {
+      gcpEls.pill.textContent = '实时保护中';
+      gcpEls.pill.className = 'gcp-pill ok';
+    } else if (q.network_tier === 'STANDARD') {
+      gcpEls.pill.textContent = '已记录 · 未启用';
+      gcpEls.pill.className = 'gcp-pill';
+    } else {
+      gcpEls.pill.textContent = '未配置';
+      gcpEls.pill.className = 'gcp-pill';
+    }
+  }
+  const identity = q.identity && typeof q.identity === 'object' ? q.identity : null;
+  let meta = identity
+    ? '项目 ' + (identity.project_id || '—') + ' · 区域 ' + (identity.region || '—')
+      + ' · 可用区 ' + (identity.zone || '—') + ' · 实例 ' + (identity.instance_name || '—')
+    : '尚未识别 Compute Engine 实例或确认网络等级。';
+  if (q.tier_checked_at) {
+    try { meta += ' · 本机网络等级记录于 ' + new Date(Number(q.tier_checked_at) * 1000).toLocaleString(); } catch (_) {}
+  }
+  const ifaces = Array.isArray(q.interfaces) ? q.interfaces.join(', ') : '';
+  const defaults = Array.isArray(q.available_interfaces) ? q.available_interfaces : [];
+  gcpRename = enabled && ifaces && defaults.length && defaults.join(', ') !== ifaces
+    ? { old_interfaces: q.interfaces.join(','), new_interfaces: defaults.join(',') } : null;
+  if (gcpEls.rename) gcpEls.rename.hidden = !gcpRename;
+  if (ifaces) meta += ' · 网卡 ' + ifaces;
+  if (q.status === 'evidence_stale') meta += ' · 本机计量证据过期或主机已重启；可用余量未知';
+  if (q.suspended === true) meta += ' · 当前存在 GCP 熔断原因；正常周期、提高额度或明确重置后按本机策略恢复';
+  if (gcpEls.meta) gcpEls.meta.textContent = meta;
+  if (gcpEls.googleEstimate && !gcpEstimateDirty) gcpEls.googleEstimate.checked = q.google_estimate_enabled === true;
+  if (gcpEls.googleUsage) {
+    const estimated = q.google_estimate_enabled === true;
+    gcpEls.googleUsage.textContent = '原始 TX：' + gcpFmtBytes(q.raw_tx_bytes)
+      + ' · Google 服务网络估算：' + gcpFmtBytes(q.google_estimated_tx_bytes)
+      + (estimated ? (q.google_estimate_available ? '（估算扣减，非账单证明）' : '（新计数不可用，本区间不扣减）') : '（不扣减）');
+  }
+  if (gcpEls.interfaces && !gcpEls.interfaces.value) {
+    const available = Array.isArray(q.available_interfaces) ? q.available_interfaces : [];
+    gcpEls.interfaces.value = ifaces || available.join(',');
+  }
+  if (gcpEls.limitGiB && !gcpLimitDirty && document.activeElement !== gcpEls.limitGiB && q.limit_bytes && Number(q.limit_bytes) > 0) {
+    gcpEls.limitGiB.value = String(Math.round(Number(q.limit_bytes) / (1024 ** 3)));
+  }
+  gcpCanEnable = q.network_tier === 'STANDARD' && !!identity;
+  if (gcpEls.enable) {
+    gcpEls.enable.disabled = !gcpCanEnable;
+    gcpEls.enable.textContent = enabled ? '保存本机额度' : '保存额度并启用保护';
+  }
+  if (gcpEls.disable) gcpEls.disable.disabled = !enabled || tripped || uncertain;
+  if (gcpEls.reset) gcpEls.reset.disabled = !enabled;
+}
+
+async function loadGcpQuota(showMessage) {
+  if (portalSessionExpired) return { ok: false, expired: true };
+  try {
+    const res = await fetch(location.pathname + 'gcp-traffic-quota', { credentials: 'same-origin' });
+    if (res.status === 401) {
+      portalSessionExpired = true;
+      gcpSetMsg('登录已过期，请刷新页面重新登录', 'err');
+      return { ok: false, expired: true };
+    }
+    let json = null;
+    try { json = await res.json(); } catch (_) { json = null; }
+    if (res.ok && json && json.ok && json.quota) {
+      renderGcpQuota(json.quota);
+      if (showMessage) gcpSetMsg('GCP 本机保护状态已刷新', 'ok');
+      return { ok: true, quota: json.quota };
+    }
+    const error = (json && json.error) || ('获取 GCP 状态失败（HTTP ' + res.status + '）');
+    if (showMessage) gcpSetMsg(error, 'err');
+    return { ok: false, error };
+  } catch (err) {
+    const error = '刷新 GCP 状态失败：' + (err && err.message ? err.message : err);
+    if (showMessage) gcpSetMsg(error, 'err');
+    return { ok: false, error };
+  }
+}
+
+async function gcpPost(action, extra) {
+  const body = new URLSearchParams(Object.assign({ action: action }, extra || {}));
+  const res = await fetch(location.pathname + 'gcp-traffic-quota', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+  let json = null;
+  try { json = await res.json(); } catch (_) { json = null; }
+  if (res.status === 401) {
+    portalSessionExpired = true;
+    throw new Error('登录已过期，请刷新页面重新登录');
+  }
+  if (!res.ok || !json || !json.ok) {
+    throw new Error((json && json.error) || ('请求失败（HTTP ' + res.status + '）'));
+  }
+  if (json.quota) renderGcpQuota(json.quota);
+  return json;
+}
+
+if (gcpEls.refresh) {
+  gcpEls.refresh.addEventListener('click', async () => {
+    gcpEls.refresh.disabled = true;
+    try { await loadGcpQuota(true); }
+    finally { gcpEls.refresh.disabled = false; }
+  });
+}
+if (gcpEls.check) {
+  gcpEls.check.addEventListener('click', async () => {
+    let confirmed = false;
+    try {
+      confirmed = typeof showConfirm === 'function'
+        ? await showConfirm({
+            title: '确认本机网络等级',
+            text: '请先自行在 Google Cloud 控制台核实此实例的外部网络等级为 Standard。系统只记录你的确认，不登录 Google、不读取账号令牌、不调用云 API。',
+            confirmText: '已核实 Standard', isWarn: true
+          })
+        : window.confirm('是否已自行核实此实例使用 Standard Tier？系统不读取 Google 账号凭据。');
+    } catch (_) { confirmed = false; }
+    if (!confirmed) return;
+    gcpEls.check.disabled = true;
+    gcpSetMsg('正在识别本机实例并保存网络等级记录…', '');
+    try {
+      const result = await gcpPost('check', { confirm_standard: 'true' });
+      gcpSetMsg(result.message || 'GCP 实例已识别，Standard 已记录', 'ok');
+      await loadGcpQuota(false);
+    } catch (err) { gcpSetMsg(err.message || String(err), 'err'); }
+    finally { gcpEls.check.disabled = false; }
+  });
+}
+if (gcpEls.enable) {
+  gcpEls.enable.addEventListener('click', async () => {
+    if (gcpEls.enable.disabled) return;
+    let confirmed = false;
+    try {
+      confirmed = typeof showConfirm === 'function'
+        ? await showConfirm({
+            title: '保存 GCP 本机出站保护额度',
+            text: '修改额度保留已有账本；达到上限或计量不确定时停服。' + (gcpEls.googleEstimate && gcpEls.googleEstimate.checked ? '已选择 Google 服务网络估算扣减：不是逐产品免费证明，可能与账单不同。' : '全部原始 TX 计入限额。'),
+            icon: '⚠️', confirmText: '启用本机保护', isWarn: true
+          })
+        : window.confirm('启用后达到上限或计量不确定时将自动停止全部对外代理服务，是否继续？');
+    } catch (_) { confirmed = false; }
+    if (!confirmed) return;
+    gcpEls.enable.disabled = true;
+    gcpSetMsg('正在保存本机额度，已有账本将保留…', '');
+    try {
+      const result = await gcpPost('enable', {
+        interfaces: gcpEls.interfaces ? gcpEls.interfaces.value.trim() : '',
+        limit_gib: gcpEls.limitGiB ? gcpEls.limitGiB.value.trim() : '195',
+        google_estimate: gcpEls.googleEstimate && gcpEls.googleEstimate.checked ? 'true' : 'false'
+      });
+      gcpLimitDirty = false;
+      gcpEstimateDirty = false;
+      gcpSetMsg(result.message || 'GCP 本机保护已启用', 'ok');
+      await loadGcpQuota(false);
+    } catch (err) { gcpSetMsg(err.message || String(err), 'err'); }
+    finally { gcpEls.enable.disabled = !gcpCanEnable; }
+  });
+}
+if (gcpEls.disable) {
+  gcpEls.disable.addEventListener('click', async () => {
+    if (gcpEls.disable.disabled) return;
+    let confirmed = false;
+    try {
+      confirmed = typeof showConfirm === 'function'
+        ? await showConfirm({
+            title: '关闭 GCP 本机保护',
+            text: '仅当当前没有熔断或不确定状态时才能关闭。已有计量账本会保留，不会自动清零。',
+            icon: '⚠️', confirmText: '关闭保护', isWarn: true
+          })
+        : window.confirm('关闭 GCP 本机保护？');
+    } catch (_) { confirmed = false; }
+    if (!confirmed) return;
+    gcpEls.disable.disabled = true;
+    try {
+      const result = await gcpPost('disable');
+      gcpSetMsg(result.message || 'GCP 本机保护已关闭', 'ok');
+      await loadGcpQuota(false);
+    } catch (err) { gcpSetMsg(err.message || String(err), 'err'); }
+    finally { gcpEls.disable.disabled = false; }
+  });
+}
+if (gcpEls.rename) {
+  gcpEls.rename.addEventListener('click', async () => {
+    const request = gcpRename;
+    if (!request || gcpEls.rename.disabled) return;
+    const text = '确认默认出口由 ' + request.old_interfaces + ' 改名为 ' + request.new_interfaces
+      + '？系统将核对同次启动的接口标识和 TX 计数，保留历史用量及停服原因。';
+    gcpEls.rename.disabled = true;
+    try {
+      const confirmed = typeof showConfirm === 'function'
+        ? await showConfirm({ title: '迁移出口网卡', text, confirmText: '确认迁移', isWarn: true })
+        : window.confirm(text);
+      if (!confirmed) return;
+      const result = await gcpPost('rename', Object.assign({ confirm_rename: 'RENAME_GCP_INTERFACES' }, request));
+      if (gcpEls.interfaces) gcpEls.interfaces.value = request.new_interfaces;
+      gcpSetMsg(result.message, 'ok');
+    } catch (err) { gcpSetMsg(err.message || String(err), 'err'); }
+    finally { gcpEls.rename.disabled = false; }
+  });
+}
+if (gcpEls.reset) {
+  gcpEls.reset.addEventListener('click', async () => {
+    if (gcpEls.reset.disabled) return;
+    let confirmed = false;
+    try {
+      confirmed = typeof showConfirm === 'function'
+        ? await showConfirm({
+            title: '显式重置 GCP 本机计量账本',
+            text: '这会把当前网卡计数器设为新基线并清零本机累计 TX；如果处于 GCP 熔断状态，代理服务将在保存成功后恢复（其他停用原因仍生效）。',
+            icon: '🧹', confirmText: '确认重置账本', isDanger: true
+          })
+        : window.confirm('确认清零本机计量账本并可能恢复代理服务？');
+    } catch (_) { confirmed = false; }
+    if (!confirmed) return;
+    gcpEls.reset.disabled = true;
+    gcpSetMsg('正在核对本机身份并重置账本…', '');
+    try {
+      const result = await gcpPost('reset', { confirm_reset: 'true' });
+      gcpSetMsg(result.message || 'GCP 本机账本已重置', 'ok');
+      await loadGcpQuota(false);
+    } catch (err) { gcpSetMsg(err.message || String(err), 'err'); }
+    finally { gcpEls.reset.disabled = false; }
+  });
+}
+
+loadGcpQuota(false);
+setInterval(() => {
+  if (!document.hidden) loadGcpQuota(false);
+}, 15000);
+
 """
 
 # ============================================================================

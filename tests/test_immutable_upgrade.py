@@ -12,6 +12,9 @@ class ImmutableUpgradeTests(unittest.TestCase):
         fn=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='_fetch_repo_file')
         import re
         env={'urllib':urllib,'AWG_REPO':'yys9253462-gif/hysteria2-installer','re':re}
+        # The production function resolves its product source through this module helper.
+        # Keep the legacy AWG_REPO injection explicit in this isolated AST regression.
+        env['_product_repository'] = lambda: env['AWG_REPO']
         exec(compile(ast.Module(body=[fn],type_ignores=[]),'fetch-ref','exec'),env)
         urls=[]
         class Response:

@@ -142,6 +142,8 @@ class RuntimeWorkersCountersAndGostConfigGuardsTests(unittest.TestCase):
                 'proxy_services': portal.proxy_services,
                 '_valid_port': portal._valid_port,
                 'GOST_PRIVATE_BYPASS': portal.GOST_PRIVATE_BYPASS,
+                'GOST_PUBLIC_RESOLVER': portal.GOST_PUBLIC_RESOLVER,
+                'GOST_PUBLIC_DNS': portal.GOST_PUBLIC_DNS,
                 'PRIVATE_REJECT_RULES': portal.PRIVATE_REJECT_RULES,
                 'gost_written_ports': gost_ports,
                 'atomic_write_private': fake_atomic_write,
@@ -152,6 +154,27 @@ class RuntimeWorkersCountersAndGostConfigGuardsTests(unittest.TestCase):
         self.assertEqual(gost_ports, [1081, 8080], '小数端口 1080.9 必须被拒绝')
         services = written['cfg']['services']
         self.assertEqual(len(services), 2)
+        bypass = next(item for item in written['cfg']['bypasses']
+                      if item.get('name') == portal.GOST_PRIVATE_BYPASS)
+        for host in ('metadata.google.internal', 'metadata.google.internal.',
+                     'metadata.goog', 'metadata.goog.', '*.google.internal'):
+            self.assertIn(host, bypass['matchers'])
+        self.assertIn('169.254.0.0/16', bypass['matchers'])
+        self.assertIn('fc00::/7', bypass['matchers'])
+        self.assertEqual([item['resolver'] for item in services], [portal.GOST_PUBLIC_RESOLVER] * 2)
+        self.assertEqual(written['cfg']['resolvers'], [{
+            'name': portal.GOST_PUBLIC_RESOLVER,
+            'nameservers': [{'addr': addr} for addr in portal.GOST_PUBLIC_DNS],
+        }])
+        # GOST runs as root: domain bypass alone cannot stop arbitrary DNS rebinding.
+        # Require the complete private-range cgroup filter in both unit writers.
+        installer = (ROOT / 'install.sh').read_text(encoding='utf-8')
+        unit_start = installer.index('Description=GOST Proxy Service')
+        unit_end = installer.index('WantedBy=multi-user.target', unit_start)
+        installer_unit = installer[unit_start:unit_end]
+        expected_deny = 'IPAddressDeny=' + ' '.join(portal.PRIVATE_REJECT_RULES)
+        self.assertIn(expected_deny, installer_unit)
+        self.assertIn(expected_deny, portal.GOST_UNIT_CONTENT)
         self.assertEqual(services[0]['handler']['auth'], {'username': '', 'password': ''})
         self.assertEqual(services[1]['handler']['auth'], {'username': 'alice', 'password': 'secret'})
 

@@ -3,7 +3,7 @@
 import ast
 import json
 import re
-import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -36,26 +36,21 @@ class TestGostSelfcheckSyncAndWarpInstallGuards(unittest.TestCase):
         """install.sh 与 portal.py 中的 GOST_SELFCHECK_SCRIPT 必须逐字节一致。"""
         self.assertEqual(_extract_install_selfcheck(), _extract_portal_selfcheck())
 
-    def test_selfcheck_survives_disabled_ipv6_corrupt_entries_and_uses_monotonic(self):
-        """GOST 自检脚本在禁 IPv6 内核、含脏 services 项、越界/5000位端口与墙钟场景下必须健壮运行。"""
+    def test_selfcheck_survives_probe_failure_corrupt_entries_and_uses_monotonic(self):
+        """监听表不可读、脏 services 项、越界/超长端口及墙钟变化不能导致自检崩溃。"""
         code = _extract_portal_selfcheck()
         self.assertIn('time.monotonic()', code, '自检超时必须使用 time.monotonic() 免疫墙钟回拨')
 
         ns = {}
         exec(compile(code, '<gost_selfcheck>', 'exec'), ns)
 
-        # 1) 纯 IPv4 内核：创建 AF_INET6 socket 直接抛 OSError，不能让 listening() 未捕获崩溃
-        real_socket = socket.socket
-
-        def fake_socket(fam, *a, **kw):
-            if fam == socket.AF_INET6:
-                raise OSError('Address family not supported by protocol')
-            s = mock.MagicMock()
-            s.connect_ex.return_value = 111
-            return s
-
-        with mock.patch.object(ns['socket'], 'socket', side_effect=fake_socket):
-            self.assertFalse(ns['listening'](1080), 'AF_INET6 创建抛 OSError 时 listening() 应平滑返回 False')
+        # 1) 监听表读取失败时必须返回 False，而非误报健康。
+        # 自检现在不建立网络连接，因此不再依赖 IPv6 socket。
+        self.assertNotIn('socket', ns)
+        for error in (OSError('ss unavailable'), subprocess.TimeoutExpired('ss', 2)):
+            with self.subTest(error=type(error).__name__), \
+                 mock.patch.object(ns['subprocess'], 'run', side_effect=error):
+                self.assertFalse(ns['listening'](1080))
 
         # 2) 含非 dict 脏项、端口 0、99999、5000 位超长数字，不应抛 AttributeError/ValueError，且无合法端口返回 0
         with tempfile.TemporaryDirectory() as td:
