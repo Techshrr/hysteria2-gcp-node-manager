@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import unittest
 import json
 import hashlib
+from unittest.mock import patch
 
 from gcp_node.release_update import (
     DROPIN, DROPIN_DATA, PROXY_DROPIN_DATA, PROXY_HOLD, JOURNAL, MAINTENANCE,
@@ -184,6 +185,27 @@ class SystemdMaintenanceTests(unittest.TestCase):
     def test_offline_validation_imports_real_portal(self):
         from gcp_node.release_update import offline_validate
         self.assertTrue(offline_validate(Path(__file__).resolve().parents[1]))
+
+    def test_local_address_guard_is_idempotent_and_persists_on_rollback(self):
+        from gcp_node.release_update import LOCAL_FIB_COMMANDS
+        unit = 'hysteria-server.service'
+        path = self.systemd / unit
+        path.write_text('[Unit]\nDescription=Hysteria 2 Server Service\n'
+                        '[Service]\nType=simple\nUser=root\nWorkingDirectory=/etc/hysteria\n'
+                        'ExecStart=' + UNITS[unit] + '\n')
+        self.maintenance.enter()
+        source = Path(__file__).resolve().parents[1] / 'gcp_node' / 'release_update.py'
+        candidate = {'gcp_node/release_update.py': source.read_bytes()}
+        with patch('gcp_node.release_update.os.access', return_value=True):
+            self.maintenance._migrate_startup_guards(candidate)
+            installed = path.read_bytes()
+            self.assertEqual(installed.count(LOCAL_FIB_COMMANDS), 1)
+            self.assertIn(b'After=nftables.service\n', installed)
+            self.maintenance._migrate_startup_guards(candidate)
+            self.maintenance._migrate_startup_guards({})
+        self.assertEqual(path.read_bytes(), installed)
+        self.assertTrue(self.maintenance.quiesced())
+        self.assertEqual(self.states[unit], 'inactive')
 
     def leave_to_hold(self):
         self.maintenance.enter()

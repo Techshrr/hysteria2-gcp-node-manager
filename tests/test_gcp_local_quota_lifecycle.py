@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import ast
 import copy
 from datetime import datetime, timezone
@@ -64,7 +65,7 @@ class LocalQuotaLifecycleTests(unittest.TestCase):
             def save():
                 (root / 'portal.json').write_text(json.dumps(data))
 
-            ns = dict(os=os, data=data, data_lock=threading.RLock(),
+            ns = dict(_resume_lock=lambda *a, **kw: nullcontext(), os=os, data=data, data_lock=threading.RLock(),
                       traffic_suspend_lock=threading.Lock(), _suspend_call_ctx={'reason': 'controller'},
                       copy=copy, time=SimpleNamespace(time=lambda: current[0]), re=re,
                       TRAFFIC_SUSPEND_REASONS=('controller', 'local_quota', 'gcp_quota'),

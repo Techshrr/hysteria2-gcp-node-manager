@@ -945,6 +945,9 @@ install_dependencies() {
     fi
     if (( ${#_pm[@]} > 0 )); then
         "${_pm[@]}" curl jq openssl ca-certificates python3 tar             || for _pkg in curl jq openssl ca-certificates python3 tar; do "${_pm[@]}" "$_pkg" || true; done
+        if [[ "${1:-}" == core ]] && [[ ! -x /usr/sbin/nft ]]; then
+            "${_pm[@]}" nftables || true
+        fi
         for _pkg in wget iptables qrencode $([[ "${_pm[0]}" == apk ]] && echo bash); do
             "${_pm[@]}" "$_pkg" >/dev/null 2>&1 || true
         done
@@ -960,6 +963,10 @@ install_dependencies() {
     #   缺 jq / openssl / python3 直接中止；qrencode 只影响二维码，降级继续。
     local missing_critical=() missing_soft=()
     local bin
+    if [[ "${1:-}" == core && ! -x /usr/sbin/nft ]]; then
+        log_err "Hysteria 本机地址防护需要 /usr/sbin/nft。请安装 nftables 软件包后重试。"
+        return 1
+    fi
     for bin in curl jq openssl python3; do
         command -v "$bin" >/dev/null 2>&1 || missing_critical+=("$bin")
     done
@@ -4055,6 +4062,7 @@ Documentation=https://v2.hysteria.network/
 After=network.target network-online.target
 Wants=network-online.target
 After=hysteria-portal.service
+After=nftables.service
 Wants=hysteria-portal.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
@@ -4065,7 +4073,13 @@ User=root
 WorkingDirectory=${HY2_DIR}
 # Apply the same local GCP evidence check on every core start, including boot.
 # A never-configured node stays compatible with installations without GCP code.
-ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); p='/etc/hysteria/portal.json'; local=hasattr(__import__('portal'), 'enforce_local_quota_startup') if os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned') else False; __import__('portal').enforce_local_quota_startup(unit='%p') if local else None; old=__import__('json').loads(open(p, 'rb').read(8388609)) if not local and (os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned')) else {}; sys.exit('Persisted node suspension') if old.get('traffic_suspend', {}).get('suspended', False) is not False or old.get('node_traffic_quota', {}).get('tripped', False) is not False else None; __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
+ExecStartPre=/usr/sbin/nft create table inet hy2_local_\${INVOCATION_ID}
+ExecStartPre=/usr/sbin/nft 'add chain inet hy2_local_\${INVOCATION_ID} outbound { type filter hook output priority 10; policy accept; }'
+ExecStartPre=/usr/sbin/nft 'add rule inet hy2_local_\${INVOCATION_ID} outbound ct direction reply return'
+ExecStartPre=/usr/sbin/nft 'add rule inet hy2_local_\${INVOCATION_ID} outbound socket cgroupv2 level 2 "system.slice/hysteria-server.service" ip daddr != 127.0.0.0/8 fib daddr type local counter reject with icmpx type admin-prohibited'
+ExecStartPre=/usr/sbin/nft 'add rule inet hy2_local_\${INVOCATION_ID} outbound socket cgroupv2 level 2 "system.slice/hysteria-server.service" ip6 daddr != ::1 fib daddr type local counter reject with icmpx type admin-prohibited'
+ExecStopPost=-/usr/sbin/nft delete table inet hy2_local_\${INVOCATION_ID}
 ExecStart=${HY2_BIN} server -c ${HY2_CONFIG}
 Restart=on-failure
 RestartSec=10
@@ -6413,7 +6427,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); p='/etc/hysteria/portal.json'; local=hasattr(__import__('portal'), 'enforce_local_quota_startup') if os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned') else False; __import__('portal').enforce_local_quota_startup(unit='%p') if local else None; old=__import__('json').loads(open(p, 'rb').read(8388609)) if not local and (os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned')) else {}; sys.exit('Persisted node suspension') if old.get('traffic_suspend', {}).get('suspended', False) is not False or old.get('node_traffic_quota', {}).get('tripped', False) is not False else None; __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
 ExecStart=${GOST_BIN} -C ${GOST_CONFIG} -R 30s
 # 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件
 ExecReload=/bin/kill -HUP \$MAINPID
@@ -7674,7 +7688,7 @@ flow_install() {
         backup_state_before_reconfigure || return 1
     fi
     require_systemd_247 || return 1
-    install_dependencies
+    install_dependencies core || return 1
     get_public_ip
     local _step_rc=0
     install_binary || _step_rc=$?
@@ -7807,7 +7821,7 @@ flow_reconfigure() {
         _old_sub="$(jq -r '.subscription_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
     fi
     require_systemd_247 || return 1
-    install_dependencies
+    install_dependencies core || return 1
     get_public_ip
     local _step_rc=0
     setup_certificates || _step_rc=$?
@@ -8122,7 +8136,7 @@ check_fresh_host(inherited_lock=9)' "$(dirname -- "${BASH_SOURCE[0]}")" 9>&"$_IN
                 PRESERVE_PORTAL="${HY2_PRESERVE_PORTAL:-1}"
             fi
             require_systemd_247 || exit 1
-            install_dependencies
+            install_dependencies core || exit 1
             get_public_ip || exit 1
             install_binary
             # 已装机且没有显式指定证书方式时，沿用现有证书 —— 绝不在

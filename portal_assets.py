@@ -5078,12 +5078,14 @@ const gcpEls = {
   enable: document.getElementById('btn-gcp-enable'),
   disable: document.getElementById('btn-gcp-disable'),
   reset: document.getElementById('btn-gcp-reset'),
+  rename: document.getElementById('btn-gcp-rename'),
 };
 
 let gcpLimitDirty = false;
 let gcpEstimateDirty = false;
 if (gcpEls.googleEstimate) gcpEls.googleEstimate.addEventListener('change', () => { gcpEstimateDirty = true; });
 let gcpCanEnable = false;
+let gcpRename = null;
 if (gcpEls.limitGiB) gcpEls.limitGiB.addEventListener('input', () => { gcpLimitDirty = true; });
 
 function gcpFmtBytes(value) {
@@ -5145,6 +5147,10 @@ function renderGcpQuota(q) {
     try { meta += ' · 本机网络等级记录于 ' + new Date(Number(q.tier_checked_at) * 1000).toLocaleString(); } catch (_) {}
   }
   const ifaces = Array.isArray(q.interfaces) ? q.interfaces.join(', ') : '';
+  const defaults = Array.isArray(q.available_interfaces) ? q.available_interfaces : [];
+  gcpRename = enabled && ifaces && defaults.length && defaults.join(', ') !== ifaces
+    ? { old_interfaces: q.interfaces.join(','), new_interfaces: defaults.join(',') } : null;
+  if (gcpEls.rename) gcpEls.rename.hidden = !gcpRename;
   if (ifaces) meta += ' · 网卡 ' + ifaces;
   if (q.status === 'evidence_stale') meta += ' · 本机计量证据过期或主机已重启；可用余量未知';
   if (q.suspended === true) meta += ' · 当前存在 GCP 熔断原因；正常周期、提高额度或明确重置后按本机策略恢复';
@@ -5299,6 +5305,25 @@ if (gcpEls.disable) {
       await loadGcpQuota(false);
     } catch (err) { gcpSetMsg(err.message || String(err), 'err'); }
     finally { gcpEls.disable.disabled = false; }
+  });
+}
+if (gcpEls.rename) {
+  gcpEls.rename.addEventListener('click', async () => {
+    const request = gcpRename;
+    if (!request || gcpEls.rename.disabled) return;
+    const text = '确认默认出口由 ' + request.old_interfaces + ' 改名为 ' + request.new_interfaces
+      + '？系统将核对同次启动的接口标识和 TX 计数，保留历史用量及停服原因。';
+    gcpEls.rename.disabled = true;
+    try {
+      const confirmed = typeof showConfirm === 'function'
+        ? await showConfirm({ title: '迁移出口网卡', text, confirmText: '确认迁移', isWarn: true })
+        : window.confirm(text);
+      if (!confirmed) return;
+      const result = await gcpPost('rename', Object.assign({ confirm_rename: 'RENAME_GCP_INTERFACES' }, request));
+      if (gcpEls.interfaces) gcpEls.interfaces.value = request.new_interfaces;
+      gcpSetMsg(result.message, 'ok');
+    } catch (err) { gcpSetMsg(err.message || String(err), 'err'); }
+    finally { gcpEls.rename.disabled = false; }
   });
 }
 if (gcpEls.reset) {

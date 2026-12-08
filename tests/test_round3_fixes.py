@@ -7,6 +7,7 @@
 - 同时在线 IP 限制把「仍连着但超过 180 秒没重新鉴权」的设备算进去
 - awgctl 修改类命令互斥
 """
+from contextlib import nullcontext
 import ast
 import copy
 import io
@@ -60,7 +61,7 @@ class SuspensionResumeTest(unittest.TestCase):
                 raise subprocess.TimeoutExpired(cmd, 20)
             ok = not (cmd[1] == 'start' and cmd[2] in failing)
             return SimpleNamespace(returncode=0 if ok else 1, stdout='active\n')
-        env = {'data': data, 'data_lock': threading.RLock(), 'save_data': mock.Mock(),
+        env = {'_resume_lock': lambda *a, **kw: nullcontext(), 'data': data, 'data_lock': threading.RLock(), 'save_data': mock.Mock(),
                're': re, 'subprocess': SimpleNamespace(run=run, SubprocessError=subprocess.SubprocessError), 'time': time,
                'TRAFFIC_SUSPEND_REASONS': portal.TRAFFIC_SUSPEND_REASONS,
                '_log_ignored': mock.Mock(),

@@ -191,6 +191,14 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: PYTHONPATH="$PWD" python3 tests/gcp_systemd_ci_smoke.py
 
+      - name: Preserve GCP accounting across a real interface rename
+        run: |
+          set -euo pipefail
+          ns="gcp-rename-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          sudo -n ip netns add "$ns"
+          trap 'sudo -n ip netns delete "$ns"' EXIT
+          sudo -n ip netns exec "$ns" /usr/bin/python3 -I -B "$PWD/tests/gcp_interface_rename_netns.py" --isolated-netns
+
       - name: Real systemd WARP runtime transaction and interruption smoke
         run: |
           sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \

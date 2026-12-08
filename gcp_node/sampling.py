@@ -135,16 +135,52 @@ def default_egress_interfaces(*, ipv4=Path('/proc/net/route'),
     return sorted(names)
 
 
+class DefaultInterfacesChanged(RuntimeError):
+    def __init__(self, available, message='GCP configured interfaces differ from default egress'):
+        super().__init__(message)
+        self.available = available
+
+
 def read_guard_sample(names, *, route_reader=default_egress_interfaces,
                       sample_reader=read_sample):
     """Refuse incomplete or changing default-route coverage before accounting."""
     expected = sorted(names)
-    if route_reader() != expected:
-        raise RuntimeError('GCP configured interfaces differ from default egress')
-    result = sample_reader(names)
-    if route_reader() != expected:
-        raise RuntimeError('default egress changed during GCP sampling')
+    actual = route_reader()
+    if actual != expected:
+        raise DefaultInterfacesChanged(actual)
+    try:
+        result = sample_reader(names)
+    except FileNotFoundError:
+        actual = route_reader()
+        if actual != expected:
+            raise DefaultInterfacesChanged(actual) from None
+        raise
+    actual = route_reader()
+    if actual != expected:
+        raise DefaultInterfacesChanged(actual, 'default egress changed during GCP sampling')
     return result
+
+
+def renamed_cursor(previous, current):
+    """Verify a complete same-boot ifindex mapping, retaining the original TX cursor."""
+    by_index = {index: (name, tx) for name, index, tx in current.interfaces}
+    names = {r[0] for r in current.interfaces}
+    mono_delta = (current.monotonic_ns - previous.monotonic_ns) / 1_000_000_000
+    wall_delta = current.timestamp - previous.timestamp
+    if (previous.boot_id != current.boot_id or wall_delta < 0 or mono_delta <= 0
+            or abs(wall_delta - mono_delta) > max(30.0, mono_delta * 0.001)
+            or len(current.interfaces) != len(previous.interfaces)
+            or len(by_index) != len(names)
+            or {row[1] for row in previous.interfaces} != set(by_index)):
+        raise ValueError('无法验证同次启动下全部出口的接口标识和计数器连续性')
+    rows = []
+    for old_name, index, tx in previous.interfaces:
+        new_name, current_tx = by_index[index]
+        if current_tx < tx or (old_name in names and new_name != old_name):
+            raise ValueError('接口计数回退或接口名称与标识冲突')
+        rows.append((new_name, index, tx))
+    # Google counters use sorted device names. No new estimate across a rename.
+    return replace(previous, interfaces=tuple(sorted(rows)), google=None)
 
 
 @dataclass(frozen=True)

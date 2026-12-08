@@ -5,6 +5,7 @@
 没停，用户继续超量使用；units 被写成字符串时逐字符 systemctl stop，
 既停不掉服务又留下错误的停用记录。
 """
+from contextlib import nullcontext
 import ast
 import copy
 import sys
@@ -64,7 +65,7 @@ class TrafficSuspendStateTests(unittest.TestCase):
     def test_unit_suspended_never_raises_on_corrupt_state(self):
         env = load()
         data = {'traffic_suspend': {'suspended': True, 'units': ['xray']}}
-        env.update(data=data, data_lock=threading.RLock())
+        env.update(_resume_lock=lambda *a, **kw: nullcontext(), data=data, data_lock=threading.RLock())
         self.assertTrue(env['unit_suspended']('xray'))
         self.assertFalse(env['unit_suspended']('x'))
         env['data'] = {'traffic_suspend': {'suspended': True, 'units': 'xray'}}

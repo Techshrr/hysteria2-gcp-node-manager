@@ -308,6 +308,16 @@ SELFHEAL_UNIT = 'hy2-cert-selfheal.service'
 SELFHEAL_EXEC = '/usr/local/bin/hy2-cert-selfheal.sh'
 DROPIN = '90-hy2-signed-maintenance.conf'
 GCP_START_DROPIN = '91-hy2-gcp-startup-guard.conf'
+# Self-contained across signed rollback. systemd assigns a fresh invocation ID
+# and runs ExecStopPost even when a pre-start command fails. The cgroup match
+# scopes the rules to Hysteria, and the FIB lookup follows address changes.
+LOCAL_FIB_COMMANDS = b"""ExecStartPre=/usr/sbin/nft create table inet hy2_local_${INVOCATION_ID}
+ExecStartPre=/usr/sbin/nft 'add chain inet hy2_local_${INVOCATION_ID} outbound { type filter hook output priority 10; policy accept; }'
+ExecStartPre=/usr/sbin/nft 'add rule inet hy2_local_${INVOCATION_ID} outbound ct direction reply return'
+ExecStartPre=/usr/sbin/nft 'add rule inet hy2_local_${INVOCATION_ID} outbound socket cgroupv2 level 2 "system.slice/hysteria-server.service" ip daddr != 127.0.0.0/8 fib daddr type local counter reject with icmpx type admin-prohibited'
+ExecStartPre=/usr/sbin/nft 'add rule inet hy2_local_${INVOCATION_ID} outbound socket cgroupv2 level 2 "system.slice/hysteria-server.service" ip6 daddr != ::1 fib daddr type local counter reject with icmpx type admin-prohibited'
+ExecStopPost=-/usr/sbin/nft delete table inet hy2_local_${INVOCATION_ID}
+"""
 GCP_START_DATA = (
     '# Managed GCP quota startup guard; fail closed on missing evidence.\n'
     '[Service]\n'
@@ -703,6 +713,27 @@ class SystemdMaintenance:
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             return False
 
+    def _migrate_local_address_guard(self, files):
+        if b'\nLOCAL_FIB_COMMANDS = ' not in files.get('gcp_node/release_update.py', b''):
+            return
+        unit = 'hysteria-server.service'
+        path = self.units_root / unit
+        raw, mode = _read(path, 1024 * 1024)
+        if LOCAL_FIB_COMMANDS in raw:
+            return
+        if not os.access('/usr/sbin/nft', os.X_OK):
+            raise RuntimeError('nftables is required for the Hysteria local address guard')
+        start = ('ExecStart=' + UNITS[unit] + '\n').encode('ascii')
+        if (raw.count(start) != 1 or b'hy2_local_' in raw
+                or b'Description=Hysteria 2 Server Service\n' not in raw
+                or b'[Service]\nType=simple\nUser=root\nWorkingDirectory=/etc/hysteria\n' not in raw):
+            raise ValueError('unrecognized Hysteria service for local address guard')
+        raw = raw.replace(b'[Service]\n', b'After=nftables.service\n\n[Service]\n', 1)
+        _replace(path, raw.replace(start, LOCAL_FIB_COMMANDS + start), mode)
+        _must_run(self.run, 'daemon-reload')
+        if not self.quiesced():
+            raise RuntimeError('maintenance not quiescent after local address guard provisioning')
+
     def _migrate_startup_guards(self, files):
         """Provision or migrate owned guards only while persistent maintenance holds.
 
@@ -713,6 +744,7 @@ class SystemdMaintenance:
         and retry after an interruption.
         """
         units = self._owned_units(require_gate=True)
+        self._migrate_local_address_guard(files)
         gates = [self._gate_path(unit).parent / GCP_START_DROPIN
                  for unit in units if unit != PORTAL_UNIT]
         gates = [path for path in gates if os.path.lexists(path)]

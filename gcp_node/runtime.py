@@ -4,6 +4,7 @@ This is a conservative per-instance physical-TX cap, not a billing-account
 balance and not a billable-SKU classifier. It never exempts traffic.
 """
 import contextlib
+from dataclasses import replace
 import fcntl
 import json
 import time
@@ -16,7 +17,7 @@ import tempfile
 from .accounting import CycleLedger, DEFAULT_LIMIT_BYTES, GIB
 from .compute_api import NetworkTierStatus
 from .discovery import ComputeIdentity
-from .sampling import CycleState, read_guard_sample, read_google_estimate_sample
+from .sampling import CycleState, read_guard_sample, read_google_estimate_sample, renamed_cursor
 from .state_store import StateStore, poll
 
 MAX_CONFIG = 65536
@@ -89,8 +90,19 @@ def _validate_identity(identity):
         raise ValueError('GCP zone and region do not match')
 
 
+def _validate_interfaces(interfaces):
+    if type(interfaces) is not list or len(interfaces) > MAX_INTERFACES:
+        raise ValueError('invalid GCP interface allowlist')
+    if any(not isinstance(name, str) or not _IFACE.fullmatch(name)
+           or name in ('.', '..', 'lo') for name in interfaces):
+        raise ValueError('invalid GCP interface name')
+    if interfaces != sorted(set(interfaces)):
+        raise ValueError('GCP interfaces must be unique and sorted')
+
+
 def validate_config(config):
-    if type(config) is not dict or set(config) not in (_CONFIG_FIELDS, _CONFIG_FIELDS | {'google_estimate_enabled'}):
+    optional = {'google_estimate_enabled', 'pending_interface_rename'}
+    if type(config) is not dict or set(config) - optional != _CONFIG_FIELDS:
         raise ValueError('invalid GCP config schema')
     if type(config['schema']) is not int or config['schema'] != 1:
         raise ValueError('unsupported GCP config schema')
@@ -99,13 +111,12 @@ def validate_config(config):
     if type(config['enabled']) is not bool:
         raise ValueError('enabled must be boolean')
     interfaces = config['interfaces']
-    if type(interfaces) is not list or len(interfaces) > MAX_INTERFACES:
-        raise ValueError('invalid GCP interface allowlist')
-    if any(not isinstance(name, str) or not _IFACE.fullmatch(name)
-           or name in ('.', '..', 'lo') for name in interfaces):
-        raise ValueError('invalid GCP interface name')
-    if interfaces != sorted(set(interfaces)):
-        raise ValueError('GCP interfaces must be unique and sorted')
+    _validate_interfaces(interfaces)
+    if 'pending_interface_rename' in config:
+        names = config['pending_interface_rename']
+        _validate_interfaces(names)
+        if not config['enabled'] or names == interfaces or len(names) != len(interfaces):
+            raise ValueError('invalid pending GCP interface rename')
     limit = config['limit_bytes']
     if type(limit) is not int or not 1 <= limit <= MAX_LIMIT_BYTES:
         raise ValueError('GCP limit must be a positive byte count no greater than 1 TiB')
@@ -256,6 +267,41 @@ def _quota_trip(config, state):
     return state.ledger.uncertain or _quota_used(config, state) >= config['limit_bytes']
 
 
+def migrate_interface_names(config_path, state_directory, expected, names, identity, *,
+                            sample_reader=read_guard_sample):
+    """Caller holds policy_transaction. Keep the historical TX cursor for the next poll."""
+    config = load_config(config_path)
+    _validate_interfaces(expected)
+    _validate_interfaces(names)
+    if (not config['enabled'] or not identity_matches(identity, config['identity'])
+            or not expected or expected == names or len(expected) != len(names)):
+        raise ValueError('不能验证已启用保护的实例或改名前后的接口列表')
+    pending = config.get('pending_interface_rename')
+    if (config['interfaces'] not in (expected, names) or
+            pending is not None and (pending != names or config['interfaces'] != expected)):
+        raise ValueError('接口配置已变化，请刷新后重试')
+    store = StateStore(state_directory)
+    with store.locked():
+        prior = store.load()
+        previous = prior.sample
+        old_names = [row[0] for row in previous.interfaces]
+        if old_names != config['interfaces'] and not (pending == names and old_names == names):
+            raise ValueError('账本与配置的接口列表不一致')
+        current = sample_reader(names)  # Checks all defaults before and after sampling.
+        if [r[0] for r in current.interfaces] != names:
+            raise ValueError('默认出口在采样时发生变化')
+        cursor = renamed_cursor(previous, current)
+        if config['interfaces'] == names:
+            return  # A completed request may be safely retried.
+        if pending is None:
+            save_config(config_path, dict(config, pending_interface_rename=names))
+        if old_names != names:
+            store.save(replace(prior, sample=cursor))
+        final = dict(config, interfaces=names)
+        final.pop('pending_interface_rename', None)
+        save_config(config_path, final)
+
+
 def startup_check(config_path, state_directory, *, sample_reader=read_guard_sample, clock=time.time):
     """Check a prospective current TX sample without rewriting the ledger.
 
@@ -265,6 +311,8 @@ def startup_check(config_path, state_directory, *, sample_reader=read_guard_samp
     A caller must not interpret a pass as account-wide free usage.
     """
     config = load_config(config_path)
+    if 'pending_interface_rename' in config:
+        raise RuntimeError('GCP interface rename pending')
     if not config['enabled']:
         return {'enabled': False, 'prospective_used_bytes': None}
     now = int(clock())
@@ -308,6 +356,12 @@ def enforce_optional_startup_guard(*, config_path=Path('/etc/hysteria/gcp-node-m
                                    state_directory=Path('/etc/hysteria/gcp-node-manager-state')):
     """Allow a never-configured node; any retained GCP evidence requires validation."""
     try:
+        # Signed upgrades retain their historical base unit. Its owned
+        # drop-in must enforce the ordinary-node trip on those units too.
+        portal_path = Path(config_path).parent / 'portal.json'
+        if os.path.lexists(portal_path):
+            from portal import enforce_local_quota_startup
+            enforce_local_quota_startup(portal_path)
         present = []
         for path in (config_path, state_directory):
             try:
@@ -360,6 +414,8 @@ def poll_once(config_path, state_directory, suspend_callback, *,
     """One durable sample. Any collector, identity, state or lock failure trips protection."""
     try:
         config = load_config(config_path)
+        if 'pending_interface_rename' in config:
+            raise RuntimeError('GCP interface rename pending')
         if not config['enabled']:
             return None
         if config['network_tier'] != 'STANDARD' or config['identity'] is None:
@@ -372,7 +428,7 @@ def poll_once(config_path, state_directory, suspend_callback, *,
                     raise RuntimeError('GCP instance identity changed')
             return _collect_sample(config, sample_reader, prepare=True)
 
-        state = poll(StateStore(state_directory), collect)
+        state = poll(StateStore(state_directory), collect, rename_sample_reader=sample_reader)
     except Exception:
         try:
             suspend_callback(True)
@@ -443,6 +499,10 @@ def read_status(config_path, state_directory, *, clock=time.time, boot_reader=_r
         result.update({'status': 'state_error', 'tripped': True, 'uncertain': True})
         return result
     result = quota_status(config, state)
+    if 'pending_interface_rename' in config:
+        result.update(status='interface_rename_pending', tripped=True, uncertain=True,
+                      remaining_bytes=None, google_estimate_available=False)
+        return result
     # Keep the last known usage for diagnosis. A stale or previous-boot
     # sample must not advertise healthy monitoring or usable headroom.
     # This status is read-only; the independent worker owns stop operations.

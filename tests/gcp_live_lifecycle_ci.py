@@ -163,6 +163,41 @@ def local_socks_connect(sock, address, port):
     recv_exact(sock, 2)
 
 
+@contextlib.contextmanager
+def routed_fixture_listener(address):
+    """Create the permitted peer in a second network stack on this runner."""
+    ip = '/usr/sbin/ip'
+    token = secrets.token_hex(4)
+    namespace, host, peer = 'hy2-ci-' + token, 'hy2h' + token, 'hy2p' + token
+    cmd(ip, 'netns', 'add', namespace)
+    try:
+        # Create the pair inside the namespace first. Deleting the namespace
+        # also removes its peer and connected route on every failure path.
+        cmd(ip, '-n', namespace, 'link', 'add', peer, 'type', 'veth', 'peer', 'name', host)
+        cmd(ip, '-n', namespace, 'link', 'set', host, 'netns', str(os.getpid()))
+        cmd(ip, 'address', 'add', '192.0.2.14/30', 'dev', host)
+        cmd(ip, 'link', 'set', host, 'up')
+        cmd(ip, '-n', namespace, 'address', 'add', address + '/30', 'dev', peer)
+        cmd(ip, '-n', namespace, 'link', 'set', peer, 'up')
+        route = cmd(ip, '-4', 'route', 'get', address).split()
+        require(route[:3] == [address.encode('ascii'), b'dev', host.encode('ascii')],
+                'fixture target must be routed over the isolated veth')
+        with open('/proc/self/ns/net', 'rb', buffering=0) as original, \
+                open('/run/netns/' + namespace, 'rb', buffering=0) as isolated:
+            os.setns(isolated.fileno(), 0)
+            try:
+                target = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            finally:
+                os.setns(original.fileno(), 0)
+        with target:
+            target.bind((address, 0))
+            target.listen(1)
+            target.settimeout(5)
+            yield target
+    finally:
+        cmd(ip, 'netns', 'delete', namespace)
+
+
 def test_real_connection(root, work, label, *, user_id='admin_master'):
     portal = read_json(root, 'portal.json')
     meta = read_json(root, 'client_meta.json')
@@ -204,44 +239,33 @@ def test_real_connection(root, work, label, *, user_id='admin_master'):
             diagnostics['client_listener_ready'] = True
 
             address = '192.0.2.13'
-            cmd('/usr/sbin/ip', 'address', 'add', address + '/32', 'dev', 'lo')
-            try:
-                route = cmd('/usr/sbin/ip', '-4', 'route', 'get', address).split()
-                require(route[:2] == [b'local', address.encode('ascii')] and
-                        b'dev' in route and route[route.index(b'dev') + 1] == b'lo',
-                        'fixture route is not confined to this host')
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as target:
-                    target.bind((address, 0))
-                    target.listen(1)
-                    target.settimeout(5)
-                    with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:
-                        local_socks_connect(sock, address, target.getsockname()[1])
-                        with target.accept()[0] as peer:
-                            peer.settimeout(5)
-                            request_payload = secrets.token_bytes(32)
-                            response_payload = secrets.token_bytes(32)
-                            sock.sendall(request_payload)
-                            require(recv_exact(peer, len(request_payload)) == request_payload,
-                                    'local fixture request payload mismatch')
-                            peer.sendall(response_payload)
-                            require(recv_exact(sock, len(response_payload)) == response_payload,
-                                    'local fixture response payload mismatch')
-                            diagnostics['local_transfer_passed'] = True
+            with routed_fixture_listener(address) as target:
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:
+                    local_socks_connect(sock, address, target.getsockname()[1])
+                    with target.accept()[0] as peer:
+                        peer.settimeout(5)
+                        request_payload = secrets.token_bytes(32)
+                        response_payload = secrets.token_bytes(32)
+                        sock.sendall(request_payload)
+                        require(recv_exact(peer, len(request_payload)) == request_payload,
+                                'local fixture request payload mismatch')
+                        peer.sendall(response_payload)
+                        require(recv_exact(sock, len(response_payload)) == response_payload,
+                                'local fixture response payload mismatch')
+                        diagnostics['local_transfer_passed'] = True
 
-                            def online():
-                                if proc.poll() is not None:
-                                    raise RuntimeError('real Hysteria client exited early')
-                                count = json_request(19996, '/online',
-                                                     headers={'Authorization': meter['secret']})
-                                diagnostics['stats_response_received'] = isinstance(count, dict)
-                                require(isinstance(count, dict), 'invalid online stats response')
-                                matched = type(count.get(user_id)) is int and count[user_id] > 0
-                                diagnostics['expected_user_online'] = matched
-                                return matched
+                        def online():
+                            if proc.poll() is not None:
+                                raise RuntimeError('real Hysteria client exited early')
+                            count = json_request(19996, '/online',
+                                                 headers={'Authorization': meter['secret']})
+                            diagnostics['stats_response_received'] = isinstance(count, dict)
+                            require(isinstance(count, dict), 'invalid online stats response')
+                            matched = type(count.get(user_id)) is int and count[user_id] > 0
+                            diagnostics['expected_user_online'] = matched
+                            return matched
 
-                            wait_for(online, 'actual QUIC authenticated client online')
-            finally:
-                cmd('/usr/sbin/ip', 'address', 'del', address + '/32', 'dev', 'lo')
+                        wait_for(online, 'actual QUIC authenticated client online')
             # The destination is a synthetic listener on this test host only.
             # The server ACL must deny a client's request to reach it.
             with socket.socket() as target:
@@ -279,6 +303,128 @@ def test_real_connection(root, work, label, *, user_id='admin_master'):
                 proc.wait(timeout=5)
     print('PASS ' + label + ': real QUIC bidirectional local transfer, authenticated online stats, '
           'negative auth, loopback ACL rejection', flush=True)
+
+
+def exercise_local_address_guard():
+    """Check the live unit's output policy with two disposable UDP sinks."""
+    unit = 'hysteria-server.service'
+    cgroup = cmd('systemctl', 'show', '--value', '-p', 'ControlGroup', unit).decode().strip()
+    require(cgroup == '/system.slice/' + unit, 'unexpected core control group')
+    invocation = cmd('systemctl', 'show', '--value', '-p', 'InvocationID', unit).decode().strip()
+    require(len(invocation) == 32 and all(c in '0123456789abcdef' for c in invocation),
+            'unexpected core invocation ID')
+    table = 'hy2_local_' + invocation
+
+    def counters():
+        listing = json.loads(cmd('/usr/sbin/nft', '-j', 'list', 'table', 'inet', table))
+        return [expr['counter']['packets'] for entry in listing['nftables']
+                for expr in entry.get('rule', {}).get('expr', []) if 'counter' in expr]
+
+    for index, (address, prefix, family) in enumerate((
+            ('192.0.2.57', '/32', socket.AF_INET), ('2001:db8::57', '/128', socket.AF_INET6))):
+        cmd('ip', 'addr', 'add', address + prefix, 'dev', 'lo')
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as sink:
+                sink.bind((address, 0))
+                sink.settimeout(1)
+                endpoint = sink.getsockname()
+                with socket.socket(family, socket.SOCK_DGRAM) as control:
+                    control.sendto(b'control', endpoint)
+                require(sink.recv(16) == b'control', 'unrelated caller could not reach local fixture')
+                before = counters()
+                require(len(before) == 2, 'core lacks both FIB rules')
+                # Move only this short-lived sender before it creates a socket.
+                # The installed service, its listeners and its config stay untouched.
+                child = os.fork()
+                if child == 0:
+                    try:
+                        Path('/sys/fs/cgroup' + cgroup + '/cgroup.procs').write_text(str(os.getpid()))
+                        with socket.socket(family, socket.SOCK_DGRAM) as probe:
+                            try:
+                                probe.sendto(b'guard', endpoint)
+                            except OSError:
+                                # Some kernels surface the reject immediately.
+                                # Its counter and the sink independently verify the result.
+                                pass
+                    except BaseException:
+                        os._exit(1)
+                    os._exit(0)
+                require(os.waitpid(child, 0)[1] == 0, 'core cgroup probe failed')
+                require(counters()[index] > before[index], 'local route missed the core FIB rule')
+                try:
+                    sink.recv(16)
+                except TimeoutError:
+                    pass
+                else:
+                    raise RuntimeError('guarded datagram reached local fixture')
+        finally:
+            cmd('ip', 'addr', 'del', address + prefix, 'dev', 'lo')
+    print('PASS dynamic IPv4 and IPv6 local egress denied only for core cgroup', flush=True)
+
+
+def exercise_client_ip_limit(root, work):
+    """Use real QUIC source addresses on a private local route for admission tests."""
+    portal = read_json(root, 'portal.json')
+    meta = read_json(root, 'client_meta.json')
+    meter = read_json(root, 'usage-meter-config.json')['hysteria']
+    uid = 'ip_limit_' + secrets.token_hex(6)
+    password = secrets.token_hex(24)
+    cert = ssl.PEM_cert_to_DER_cert((root / 'cert/server.crt').read_text())
+    pin = hashlib.sha256(cert).hexdigest()
+
+    def manage(action, **fields):
+        result = json_request(portal['port'], '/api/v1/users/' + action,
+                              body=dict(fields, user_id=uid),
+                              headers={'Authorization': 'Bearer ' + portal['api_key']})
+        require(result.get('ok') is True, 'IP limit fixture management failed')
+
+    def online():
+        stats = json_request(19996, '/online', headers={'Authorization': meter['secret']})
+        return stats.get(uid, 0)
+
+    with contextlib.ExitStack() as cleanup:
+        manage('create', password=password, ip_limit=1)
+        cleanup.callback(manage, 'delete')
+        configs = []
+        for address, prefix, family in (('192.0.2.41', '/32', socket.AF_INET),
+                                        ('2001:db8::42', '/128', socket.AF_INET6)):
+            cmd('ip', 'address', 'add', address + prefix, 'dev', 'lo')
+            cleanup.callback(cmd, 'ip', 'address', 'del', address + prefix, 'dev', 'lo')
+            with socket.socket(family, socket.SOCK_DGRAM) as probe:
+                probe.connect((address, meta['listen_port']))
+                require(probe.getsockname()[0] == address,
+                        'QUIC fixture must have two distinct kernel-selected sources')
+            host = '[' + address + ']' if family == socket.AF_INET6 else address
+            config = {'server': host + ':' + str(meta['listen_port']), 'auth': password,
+                      'tls': {'sni': meta['server_name'], 'insecure': True, 'pinSHA256': pin},
+                      'obfs': {'type': 'salamander', 'salamander': {'password': meta['obfs_password']}},
+                      'socks5': {'listen': host + ':' + str(free_port(socket.SOCK_STREAM))}}
+            path = work / ('client-' + family.name + '.json')
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            configs.append(path)
+
+        def start(path):
+            proc = subprocess.Popen(['/usr/local/bin/hysteria', 'client', '-c', str(path)],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            def stop():
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+            cleanup.callback(stop)
+            return proc
+
+        first = start(configs[0])
+        wait_for(lambda: online() == 1, 'first QUIC source authenticated')
+        denied = start(configs[1])
+        require(denied.wait(timeout=20) != 0 and first.poll() is None and online() == 1,
+                'second QUIC source must be denied while the first remains connected')
+        manage('update', ip_limit=2)
+        second = start(configs[1])
+        wait_for(lambda: online() == 2, 'both QUIC sources authenticated after raising limit')
+        require(first.poll() is None and second.poll() is None, 'QUIC source lost after limit increase')
+    print('PASS simultaneous IPv4/IPv6 QUIC clients: second denied at one, both admitted at two', flush=True)
 
 
 def exercise_data_recovery(maintenance, selected, version, root, work, original):
@@ -2160,6 +2306,10 @@ def main():
                         'external ingress fence was lost during GOST acceptance')
                 return
             if mode == 'fresh-current':
+                phase = 'current fresh install: dynamic local address guard'
+                exercise_local_address_guard()
+                phase = 'current fresh install: simultaneous QUIC source addresses'
+                exercise_client_ip_limit(root, work)
                 phase = 'current fresh install: portal HTTP management'
                 exercise_portal_http(root)
                 phase = 'current fresh install: real browser management'
@@ -2220,6 +2370,8 @@ def main():
                 require(credential_state(root) == before, 'host config or credentials changed')
                 phase = label + ': real connection and authentication'
                 test_real_connection(root, work, label)
+                phase = label + ': dynamic local address guard'
+                exercise_local_address_guard()
                 if label == 'upgrade':
                     if actual_arch == 'arm64':
                         phase = 'native ARM64 real portal HTTP management'

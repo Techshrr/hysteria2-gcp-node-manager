@@ -12,6 +12,7 @@
      traffic-speed 摘要并入、低权限 /api/v1 不可达、CLI 状态合并保护（merge_cli_owned_state / refresh / adopt）；
   9. 前端渲染、登录页零泄漏、CSP 哈希、无裸花括号、无内联事件，以及 Node 执行真实 portal.SCRIPT 交互验收。
 """
+from contextlib import nullcontext
 import ast
 import base64
 import copy
@@ -63,7 +64,7 @@ def _extract_serve_closure(names, extra_ns):
     mod = ast.Module(body=nodes, type_ignores=[])
     ast.fix_missing_locations(mod)
     ns = dict(portal.__dict__)
-    ns.update(extra_ns)
+    ns.update(extra_ns, _resume_lock=lambda *a, **kw: nullcontext())
     exec(compile(mod, '<serve-node-quota-test>', 'exec'), ns)
     return ns
 

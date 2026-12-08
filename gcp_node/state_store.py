@@ -12,7 +12,7 @@ import stat
 import tempfile
 
 from .accounting import CycleLedger
-from .sampling import CycleState, Sample
+from .sampling import CycleState, DefaultInterfacesChanged, Sample, renamed_cursor
 
 MAX_STATE = 65536
 
@@ -114,7 +114,7 @@ class StateStore:
                 pass
 
 
-def poll(store, collect):
+def poll(store, collect, *, rename_sample_reader=None):
     """Read/advance/save under one lock; return state only after durable write.
 
     Collector errors latch uncertainty. Load/save/locking errors propagate:
@@ -124,6 +124,21 @@ def poll(store, collect):
         previous = store.load()
         try:
             state = previous.advance(collect())
+        except DefaultInterfacesChanged as error:
+            # A verified rename blocks enforcement until operator confirmation.
+            # The retained cursor can still account for the entire interval.
+            try:
+                if (rename_sample_reader is None
+                        or len(error.available) != len(previous.sample.interfaces)):
+                    raise ValueError('rename evidence unavailable')
+                candidate = rename_sample_reader(error.available)
+                if [row[0] for row in candidate.interfaces] != error.available:
+                    raise ValueError('default interfaces changed again')
+                renamed_cursor(previous.sample, candidate)
+            except Exception:
+                state = previous.failed()
+            else:
+                raise  # Caller suspends. No new baseline or durable uncertainty.
         except Exception:
             state = previous.failed()
         store.save(state)

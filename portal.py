@@ -85,6 +85,7 @@ try:
         identity_matches as _gcp_identity_matches,
         initialize_state as _gcp_initialize_state,
         load_config as _gcp_load_config,
+        migrate_interface_names as _gcp_migrate_interface_names,
         poll_once as _gcp_poll_once,
         policy_transaction as _gcp_policy_transaction,
         PolicyBusy as _GCPPolicyBusy,
@@ -374,7 +375,7 @@ GOST_UNIT_CONTENT = (
     '\n'
     '[Service]\n'
     'Type=simple\n'
-    "ExecStartPre=/usr/bin/python3 -I -B -c \"import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None\"\n"
+    "ExecStartPre=/usr/bin/python3 -I -B -c \"import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); p='/etc/hysteria/portal.json'; local=hasattr(__import__('portal'), 'enforce_local_quota_startup') if os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned') else False; __import__('portal').enforce_local_quota_startup(unit='%p') if local else None; old=__import__('json').loads(open(p, 'rb').read(8388609)) if not local and (os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned')) else {}; sys.exit('Persisted node suspension') if old.get('traffic_suspend', {}).get('suspended', False) is not False or old.get('node_traffic_quota', {}).get('tripped', False) is not False else None; __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None\"\n"
     'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
     '# 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件\n'
     'ExecReload=/bin/kill -HUP $MAINPID\n'
@@ -3722,6 +3723,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
           <button class="button primary" type="button" id="btn-gcp-enable">保存额度并启用保护</button>
           <button class="nq-ghost-btn" type="button" id="btn-gcp-disable">关闭保护</button>
           <button class="button danger" type="button" id="btn-gcp-reset">显式重置账本</button>
+          <button class="button" type="button" id="btn-gcp-rename" hidden>迁移已改名的出口网卡</button>
         </div>
         <div class="gcp-msg" id="gcp-msg" role="status" aria-live="polite"></div>
       </details>
@@ -7232,7 +7234,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); p='/etc/hysteria/portal.json'; local=hasattr(__import__('portal'), 'enforce_local_quota_startup') if os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned') else False; __import__('portal').enforce_local_quota_startup(unit='%p') if local else None; old=__import__('json').loads(open(p, 'rb').read(8388609)) if not local and (os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned')) else {}; sys.exit('Persisted node suspension') if old.get('traffic_suspend', {}).get('suspended', False) is not False or old.get('node_traffic_quota', {}).get('tripped', False) is not False else None; __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
 ExecStart=/usr/local/bin/sing-box run -c /etc/hysteria/anytls.json
 Restart=on-failure
 RestartSec=3
@@ -7734,7 +7736,7 @@ After=network.target
 [Service]
 Type=simple
 User=root
-ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); p='/etc/hysteria/portal.json'; local=hasattr(__import__('portal'), 'enforce_local_quota_startup') if os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned') else False; __import__('portal').enforce_local_quota_startup(unit='%p') if local else None; old=__import__('json').loads(open(p, 'rb').read(8388609)) if not local and (os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned')) else {}; sys.exit('Persisted node suspension') if old.get('traffic_suspend', {}).get('suspended', False) is not False or old.get('node_traffic_quota', {}).get('tripped', False) is not False else None; __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
 ExecStart=/usr/local/bin/xray run -c /etc/hysteria/xray.json
 Restart=always
 RestartSec=3
@@ -10797,6 +10799,61 @@ def recover_xray_service_on_start(data, data_lock, apply_access, suspended,
     return '；'.join(notes)
 
 
+@contextlib.contextmanager
+def _resume_lock(unit, *, create=False, directory=Path('/run')):
+    if unit not in ('hysteria-server', 'gost', 'xray', 'hy2-anytls', 'hy2-tuic', 'amneziawg-server'):
+        raise ValueError('unknown proxy unit')
+    flags = (os.O_CREAT | os.O_RDWR) if create else os.O_RDONLY
+    fd = os.open(directory / ('hy2-resume-' + unit + '.lock'),
+                 flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError('unsafe resume lock')
+        if create:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def enforce_local_quota_startup(path=Path('/etc/hysteria/portal.json'), *, unit=None,
+                                directory=Path('/run')):
+    """Allow a held proxy only during its final, explicitly authorized resume."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 8 * 1024 * 1024:
+                raise ValueError
+            payload = stream.read(8 * 1024 * 1024 + 1)
+            if len(payload) > 8 * 1024 * 1024:
+                raise ValueError
+        data = json.loads(payload)
+        tripped = data.get('node_traffic_quota', {}).get('tripped', False)
+        suspended = data.get('traffic_suspend', {}).get('suspended', False)
+        if type(tripped) is not bool or type(suspended) is not bool:
+            raise ValueError
+        if not (suspended or tripped):
+            return
+        if unit is None:
+            # Historical signed units call the optional gate without a unit
+            # argument. Use the kernel's cgroup membership for that process.
+            memberships = {line.rsplit('/', 1)[-1].removesuffix('.service')
+                           for line in Path('/proc/self/cgroup').read_text().splitlines()
+                           if line.endswith('.service')}
+            unit, = memberships
+        with _resume_lock(unit, directory=directory) as fd:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+        raise ValueError
+    except Exception:
+        raise SystemExit('Local node quota prevents proxy startup') from None
+
+
 def repair_missing_api_key(portal_path, data):
     """Keep portal.json and portal-access.json on one API key after repair."""
     portal_path = Path(portal_path)
@@ -11380,7 +11437,8 @@ def serve(path):
                     except (OSError, subprocess.SubprocessError) as rf_exc:
                         _log_ignored('traffic_resume_reset_failed', rf_exc)
                     try:
-                        r = subprocess.run(['systemctl', 'start', u], capture_output=True, timeout=20)
+                        with _resume_lock(u, create=True):
+                            r = subprocess.run(['systemctl', 'start', u], capture_output=True, timeout=20)
                         results[u] = r.returncode == 0
                     except Exception:
                         results[u] = False
@@ -20332,8 +20390,8 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 form = parse_qs(raw_body, keep_blank_values=True)
                 params = {key: (value[0] if value else '') for key, value in form.items()}
             action = params.get('action')
-            if not isinstance(action, str) or action.strip().lower() not in ('check', 'enable', 'disable', 'reset'):
-                return self.reply_json(400, {'ok': False, 'error': '仅支持 check / enable / disable / reset'})
+            if not isinstance(action, str) or action.strip().lower() not in ('check', 'enable', 'disable', 'reset', 'rename'):
+                return self.reply_json(400, {'ok': False, 'error': '仅支持 check / enable / disable / reset / rename'})
             action = action.strip().lower()
             if hasattr(self, '_extend_deadline'):
                 self._extend_deadline(120)
@@ -20377,6 +20435,23 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                         'error': 'GCP 配置缺失但历史状态仍存在；拒绝重建，请恢复可信配置与账本'})
                 config = (_gcp_load_config(GCP_QUOTA_CONFIG_PATH)
                           if os.path.lexists(GCP_QUOTA_CONFIG_PATH) else _gcp_default_config())
+
+                if action == 'rename':
+                    if params.get('confirm_rename') != 'RENAME_GCP_INTERFACES':
+                        return self.reply_json(400, {'ok': False, 'error': '请明确确认保账本迁移出口网卡'})
+                    old, new = params.get('old_interfaces'), params.get('new_interfaces')
+                    if not isinstance(old, str) or not isinstance(new, str):
+                        return self.reply_json(400, {'ok': False, 'error': '请提供改名前后的默认出口列表'})
+                    try:
+                        _gcp_migrate_interface_names(
+                            GCP_QUOTA_CONFIG_PATH, GCP_QUOTA_STATE_DIR, old.split(','),
+                            new.split(','), _gcp_discover())
+                    except (ValueError, RuntimeError, BlockingIOError) as exc:
+                        return self.reply_json(409, {'ok': False, 'error': '无法迁移出口网卡：' + str(exc)})
+                    return self.reply_json(200, {'ok': True, 'quota': _status_payload(),
+                        'message': '已迁移出口网卡并保留历史账本；后续采样从原 TX 游标继续累计'})
+                if 'pending_interface_rename' in config:
+                    return self.reply_json(409, {'ok': False, 'error': '出口迁移中断，请先重试相同的网卡迁移'})
 
                 if action == 'check':
                     identity = _gcp_discover()
@@ -20457,7 +20532,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                         old_names = [row[0] for row in old_state.sample.interfaces]
                         if old_names != candidate['interfaces']:
                             return self.reply_json(409, {'ok': False,
-                                'error': '已存在的账本使用不同接口；必须先显式重置，不能自动建立新基线'})
+                                'error': '已存在的账本使用不同接口；同次启动的网卡改名请使用保账本迁移'})
                     else:
                         _gcp_initialize_state(candidate, GCP_QUOTA_STATE_DIR)
                     _gcp_save_config(GCP_QUOTA_CONFIG_PATH, candidate)
