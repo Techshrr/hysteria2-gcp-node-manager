@@ -310,9 +310,10 @@ DROPIN = '90-hy2-signed-maintenance.conf'
 GCP_START_DROPIN = '91-hy2-gcp-startup-guard.conf'
 # Self-contained across signed rollback. systemd assigns a fresh invocation ID
 # and runs ExecStopPost even when a pre-start command fails. The cgroup match
-# scopes the rules to Hysteria, and the FIB lookup follows address changes.
+# scopes the rules to Hysteria. Inspect the local route after conntrack
+# classifies replies but before the port-hopping OUTPUT rules redirect traffic.
 LOCAL_FIB_COMMANDS = b"""ExecStartPre=/usr/sbin/nft create table inet hy2_local_${INVOCATION_ID}
-ExecStartPre=/usr/sbin/nft 'add chain inet hy2_local_${INVOCATION_ID} outbound { type filter hook output priority 10; policy accept; }'
+ExecStartPre=/usr/sbin/nft 'add chain inet hy2_local_${INVOCATION_ID} outbound { type filter hook output priority -150; policy accept; }'
 ExecStartPre=/usr/sbin/nft 'add rule inet hy2_local_${INVOCATION_ID} outbound ct direction reply return'
 ExecStartPre=/usr/sbin/nft 'add rule inet hy2_local_${INVOCATION_ID} outbound socket cgroupv2 level 2 "system.slice/hysteria-server.service" ip daddr != 127.0.0.0/8 fib daddr type local counter reject with icmpx type admin-prohibited'
 ExecStartPre=/usr/sbin/nft 'add rule inet hy2_local_${INVOCATION_ID} outbound socket cgroupv2 level 2 "system.slice/hysteria-server.service" ip6 daddr != ::1 fib daddr type local counter reject with icmpx type admin-prohibited'
@@ -724,12 +725,19 @@ class SystemdMaintenance:
         if not os.access('/usr/sbin/nft', os.X_OK):
             raise RuntimeError('nftables is required for the Hysteria local address guard')
         start = ('ExecStart=' + UNITS[unit] + '\n').encode('ascii')
-        if (raw.count(start) != 1 or b'hy2_local_' in raw
+        if (raw.count(start) != 1
                 or b'Description=Hysteria 2 Server Service\n' not in raw
                 or b'[Service]\nType=simple\nUser=root\nWorkingDirectory=/etc/hysteria\n' not in raw):
             raise ValueError('unrecognized Hysteria service for local address guard')
-        raw = raw.replace(b'[Service]\n', b'After=nftables.service\n\n[Service]\n', 1)
-        _replace(path, raw.replace(start, LOCAL_FIB_COMMANDS + start), mode)
+        previous = LOCAL_FIB_COMMANDS.replace(b'output priority -150;', b'output priority 10;')
+        if raw.count(previous) == 1:
+            raw = raw.replace(previous, LOCAL_FIB_COMMANDS)
+        elif b'hy2_local_' in raw:
+            raise ValueError('unrecognized Hysteria local address guard')
+        else:
+            raw = raw.replace(b'[Service]\n', b'After=nftables.service\n\n[Service]\n', 1)
+            raw = raw.replace(start, LOCAL_FIB_COMMANDS + start)
+        _replace(path, raw, mode)
         _must_run(self.run, 'daemon-reload')
         if not self.quiesced():
             raise RuntimeError('maintenance not quiescent after local address guard provisioning')

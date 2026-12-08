@@ -375,7 +375,8 @@ GOST_UNIT_CONTENT = (
     '\n'
     '[Service]\n'
     'Type=simple\n'
-    "ExecStartPre=/usr/bin/python3 -I -B -c \"import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); p='/etc/hysteria/portal.json'; local=hasattr(__import__('portal'), 'enforce_local_quota_startup') if os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned') else False; __import__('portal').enforce_local_quota_startup(unit='%p') if local else None; old=__import__('json').loads(open(p, 'rb').read(8388609)) if not local and (os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned')) else {}; sys.exit('Persisted node suspension') if old.get('traffic_suspend', {}).get('suspended', False) is not False or old.get('node_traffic_quota', {}).get('tripped', False) is not False else None; __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None\"\n"
+    "ExecStartPre=/usr/bin/python3 -I -B -c \"import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None\"\n"
+    "ExecStartPre=/usr/bin/python3 -I -B -c \"from pathlib import Path; import os, sys; node=Path('/etc/hysteria'); sys.path.insert(0, str(node)); installed=any(os.path.lexists(node/n) for n in ('portal.json', 'portal.py', '.hy2-installer-owned')); portal=__import__('portal') if installed else None; check=getattr(portal, 'enforce_local_quota_startup', None); check(unit='%p') if check else sys.exit('Unsafe legacy node policy') if installed and __import__('gcp_node.release_update', fromlist=['proxy_release_policy']).proxy_release_policy(node) else None\"\n"
     'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
     '# 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件\n'
     'ExecReload=/bin/kill -HUP $MAINPID\n'
@@ -7234,7 +7235,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); p='/etc/hysteria/portal.json'; local=hasattr(__import__('portal'), 'enforce_local_quota_startup') if os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned') else False; __import__('portal').enforce_local_quota_startup(unit='%p') if local else None; old=__import__('json').loads(open(p, 'rb').read(8388609)) if not local and (os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned')) else {}; sys.exit('Persisted node suspension') if old.get('traffic_suspend', {}).get('suspended', False) is not False or old.get('node_traffic_quota', {}).get('tripped', False) is not False else None; __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
+ExecStartPre=/usr/bin/python3 -I -B -c "from pathlib import Path; import os, sys; node=Path('/etc/hysteria'); sys.path.insert(0, str(node)); installed=any(os.path.lexists(node/n) for n in ('portal.json', 'portal.py', '.hy2-installer-owned')); portal=__import__('portal') if installed else None; check=getattr(portal, 'enforce_local_quota_startup', None); check(unit='%p') if check else sys.exit('Unsafe legacy node policy') if installed and __import__('gcp_node.release_update', fromlist=['proxy_release_policy']).proxy_release_policy(node) else None"
 ExecStart=/usr/local/bin/sing-box run -c /etc/hysteria/anytls.json
 Restart=on-failure
 RestartSec=3
@@ -7736,7 +7738,8 @@ After=network.target
 [Service]
 Type=simple
 User=root
-ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); p='/etc/hysteria/portal.json'; local=hasattr(__import__('portal'), 'enforce_local_quota_startup') if os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned') else False; __import__('portal').enforce_local_quota_startup(unit='%p') if local else None; old=__import__('json').loads(open(p, 'rb').read(8388609)) if not local and (os.path.lexists(p) or os.path.lexists('/etc/hysteria/.hy2-installer-owned')) else {}; sys.exit('Persisted node suspension') if old.get('traffic_suspend', {}).get('suspended', False) is not False or old.get('node_traffic_quota', {}).get('tripped', False) is not False else None; __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
+ExecStartPre=/usr/bin/python3 -I -B -c "import os, sys; sys.exit('Signed node operation holds proxy startup') if any(os.path.lexists(p) for p in ('/etc/hysteria/.signed-portal-maintenance.json', '/etc/hysteria/.signed-portal-update.json', '/etc/hysteria/.signed-portal-proxy-hold.json')) else None; sys.path.insert(0, '/etc/hysteria'); __import__('gcp_node.runtime', fromlist=['enforce_startup_guard']).enforce_startup_guard() if any(os.path.lexists(p) for p in ('/etc/hysteria/gcp-node-manager.json', '/etc/hysteria/gcp-node-manager-state')) else None"
+ExecStartPre=/usr/bin/python3 -I -B -c "from pathlib import Path; import os, sys; node=Path('/etc/hysteria'); sys.path.insert(0, str(node)); installed=any(os.path.lexists(node/n) for n in ('portal.json', 'portal.py', '.hy2-installer-owned')); portal=__import__('portal') if installed else None; check=getattr(portal, 'enforce_local_quota_startup', None); check(unit='%p') if check else sys.exit('Unsafe legacy node policy') if installed and __import__('gcp_node.release_update', fromlist=['proxy_release_policy']).proxy_release_policy(node) else None"
 ExecStart=/usr/local/bin/xray run -c /etc/hysteria/xray.json
 Restart=always
 RestartSec=3
@@ -10815,7 +10818,10 @@ def _resume_lock(unit, *, create=False, directory=Path('/run')):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield fd
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError as exc:
+            _log_ignored('proxy_resume_lock_close', exc)
 
 
 def enforce_local_quota_startup(path=Path('/etc/hysteria/portal.json'), *, unit=None,
@@ -11401,17 +11407,27 @@ def serve(path):
                     if _u not in units and _unit_active(_u):
                         units.append(_u)
                         _active_before_stop.add(_u)
-            for u in units:
-                try:
-                    r = subprocess.run(['systemctl', 'stop', u], capture_output=True, timeout=20)
-                    results[u] = r.returncode == 0
-                except Exception:
-                    results[u] = False
             # 保留所有被选中停用的服务名，便于后续恢复时按原状拉起；
             # 停服失败的服务会在 results 中单独反馈并由外层或守护线程重试。
             new_state = {'suspended': True, 'units': list(units),
                          'since': state.get('since') or int(time.time()),
                          'reasons': _next_reasons}
+            try:
+                if _reason == 'local_quota':
+                    # Persist the trip and original active units together
+                    # before shutdown can interrupt the stop sequence.
+                    with data_lock:
+                        data['traffic_suspend'] = new_state
+                    save_data()
+            finally:
+                for u in units:
+                    try:
+                        r = subprocess.run(['systemctl', 'stop', u], capture_output=True, timeout=20)
+                        results[u] = r.returncode == 0
+                    except Exception:
+                        results[u] = False
+            if _reason == 'local_quota':
+                return new_state, results
         else:
             _next_reasons = [_r for _r in _cur_reasons if _r != _reason]
             if _next_reasons:

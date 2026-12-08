@@ -42,7 +42,7 @@ qemu-system-x86_64 "${accel[@]}" -smp 2 -m 2048 -display none -monitor none \
     -drive file=seed.img,format=raw,if=virtio,readonly=on \
     -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:22281-:22 &
 vm_pid=$!
-guest=(ssh -T -p 22281 -i ci-key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=3
+guest=(ssh -T -p 22281 -i ci-key -o Compression=no -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=3
        -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/known_hosts" ubuntu@127.0.0.1)
 wait_guest() {
     local old=${1:-} boot

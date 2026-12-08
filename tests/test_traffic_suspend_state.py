@@ -65,7 +65,7 @@ class TrafficSuspendStateTests(unittest.TestCase):
     def test_unit_suspended_never_raises_on_corrupt_state(self):
         env = load()
         data = {'traffic_suspend': {'suspended': True, 'units': ['xray']}}
-        env.update(_resume_lock=lambda *a, **kw: nullcontext(), data=data, data_lock=threading.RLock())
+        env.update(data=data, data_lock=threading.RLock())
         self.assertTrue(env['unit_suspended']('xray'))
         self.assertFalse(env['unit_suspended']('x'))
         env['data'] = {'traffic_suspend': {'suspended': True, 'units': 'xray'}}
@@ -87,7 +87,7 @@ class ResumeSkipsRetiredProtocolsTests(unittest.TestCase):
             ok = not (cmd[1] == 'start' and cmd[2] == 'hy2-anytls')  # 配置已删，起不来
             return sp.CompletedProcess(cmd, 0 if ok else 1)
         env = load()
-        env.update(data=data, data_lock=threading.RLock(), copy=copy, time=__import__('time'),
+        env.update(_resume_lock=lambda *a, **kw: nullcontext(), data=data, data_lock=threading.RLock(), copy=copy, time=__import__('time'),
                    subprocess=mock.Mock(run=fake_run, SubprocessError=sp.SubprocessError), save_data=lambda: None,
                    _log_ignored=mock.Mock(),
                    AtomicWriteDurabilityError=type('E', (Exception,), {}),

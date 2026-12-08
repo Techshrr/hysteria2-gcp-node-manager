@@ -325,7 +325,9 @@ def exercise_local_address_guard():
         cmd('ip', 'addr', 'add', address + prefix, 'dev', 'lo')
         try:
             with socket.socket(family, socket.SOCK_DGRAM) as sink:
-                sink.bind((address, 0))
+                # Local UDP in the hopping range is redirected to Hysteria,
+                # including traffic from this unrelated positive control.
+                sink.bind((address, free_port(socket.SOCK_DGRAM, outside_hopping=True)))
                 sink.settimeout(1)
                 endpoint = sink.getsockname()
                 with socket.socket(family, socket.SOCK_DGRAM) as control:

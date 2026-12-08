@@ -359,7 +359,9 @@ def enforce_optional_startup_guard(*, config_path=Path('/etc/hysteria/gcp-node-m
         # Signed upgrades retain their historical base unit. Its owned
         # drop-in must enforce the ordinary-node trip on those units too.
         portal_path = Path(config_path).parent / 'portal.json'
-        if os.path.lexists(portal_path):
+        if (os.path.lexists(portal_path) or
+                os.path.lexists(portal_path.parent / '.hy2-installer-owned') or
+                os.path.lexists(portal_path.parent / 'portal.py')):
             from portal import enforce_local_quota_startup
             enforce_local_quota_startup(portal_path)
         present = []
