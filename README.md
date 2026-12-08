@@ -26,7 +26,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Techshrr/hysteria2-gcp-node-
 
 自动化隔离安装需显式传入 `--apply-fresh --isolated-host`；只校验可传 `--stage-only`。无需 Google 账号授权。
 
-开发分支入口固定到 `013d69ee34189e03e9f0cae9a53c4cd8b659e264`。该入口脚本的 SHA-256 为 `a61e8b0d4d074031185ef549cd0f565686bca9dda510ed99c5ceb2f4a8099b48`。上面的 main 命令仍安装以下公开版本。
+开发分支入口固定到 `ce4e27c47c18db8c235b1e6e696a01d86a9bbf20`。该入口脚本的 SHA-256 为 `56e376f8b93b0bc3def58f3edbfd45f505e426da8c89119efed2bee3df4094a0`。上面的 main 命令仍安装以下公开版本。
 
 ### 固定源码与验收
 
